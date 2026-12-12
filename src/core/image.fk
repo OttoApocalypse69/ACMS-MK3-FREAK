@@ -1,0 +1,221 @@
+-- acms::image: a plain RGBA pixel buffer. Port of acms-core/src/image.rs.
+--
+-- An Image is a size plus a heap vector of packed colours, row by row, top to bottom.
+-- Copies of the shape share pixels; img_clone makes a separate picture and img_free
+-- gives the pixels back.
+use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_base, hp_at, hp_put, hp_clone, hp_free, hp_equal, hp_fill}
+use self::geom::{Rect, Point, rect, rect_size, rect_empty, rect_intersect, rect_union, rect_translated, rect_right, rect_bottom, rect_is_empty}
+
+shape Image {
+    w: int
+    h: int
+    px: int
+}
+
+-- A fully transparent image.
+task img_new(w: int, h: int) -> Image {
+    give back Image { w: w, h: h, px: hp_new(w * h, 0) }
+}
+
+-- An image filled with one colour.
+task img_filled(w: int, h: int, c: int) -> Image {
+    give back Image { w: w, h: h, px: hp_new(w * h, c) }
+}
+
+task img_none() -> Image {
+    give back Image { w: 0, h: 0, px: 0 }
+}
+
+task img_free(img: Image) -> void {
+    hp_free(img.px)
+}
+
+task img_clone(img: Image) -> Image {
+    give back Image { w: img.w, h: img.h, px: hp_clone(img.px) }
+}
+
+task img_bounds(img: Image) -> Rect {
+    give back rect_size(img.w, img.h)
+}
+
+task img_is_empty(img: Image) -> bool {
+    give back img.w * img.h == 0
+}
+
+-- Bytes of pixel data held, for memory accounting (4 per pixel, as in the original).
+task img_byte_size(img: Image) -> int {
+    give back img.w * img.h * 4
+}
+
+-- The pixel at (x, y); transparent outside the image.
+task img_get(img: Image, x: int, y: int) -> int {
+    if x < 0 or y < 0 or x >= img.w or y >= img.h { give back 0 }
+    give back hp_get(img.px, y * img.w + x)
+}
+
+-- Sets the pixel at (x, y); does nothing outside the image.
+task img_set(img: Image, x: int, y: int, c: int) -> void {
+    if x < 0 or y < 0 or x >= img.w or y >= img.h { give back }
+    hp_set(img.px, y * img.w + x, c)
+}
+
+task img_fill(img: Image, c: int) -> void {
+    hp_fill(img.px, c)
+}
+
+task img_equal(a: Image, b: Image) -> bool {
+    give back a.w == b.w and a.h == b.h and hp_equal(a.px, b.px)
+}
+
+-- How many pixels hold exactly this colour.
+task img_count(img: Image, c: int) -> int {
+    pilot base = hp_base(img.px)
+    pilot mut n = 0
+    for each i in 0..(img.w * img.h) {
+        if hp_at(base + i) == c { n = n + 1 }
+    }
+    give back n
+}
+
+-- Builds an image from R, G, B, A bytes. The none image (px 0) if the length does not match.
+task img_from_rgba_bytes(w: int, h: int, bytes: ByteBuffer) -> Image {
+    pilot mut src = bytes
+    if src.length() != w * h * 4 { give back img_none() }
+    pilot img = img_new(w, h)
+    pilot base = hp_base(img.px)
+    src.seek(0)
+    for each i in 0..(w * h) {
+        pilot r = src.read_byte()
+        pilot g = src.read_byte()
+        pilot b = src.read_byte()
+        pilot a = src.read_byte()
+        hp_put(base + i, (r << 24) | (g << 16) | (b << 8) | a)
+    }
+    give back img
+}
+
+task img_to_rgba_bytes(img: Image) -> ByteBuffer {
+    pilot n = img.w * img.h
+    pilot mut out = ByteBuffer::with_capacity(n * 4)
+    pilot base = hp_base(img.px)
+    for each i in 0..n {
+        pilot c = hp_at(base + i)
+        out.write_byte((c >> 24) & 255)
+        out.write_byte((c >> 16) & 255)
+        out.write_byte((c >> 8) & 255)
+        out.write_byte(c & 255)
+    }
+    give back out
+}
+
+-- A copy of `r`. Parts of `r` outside the image come out transparent.
+task img_crop(img: Image, r: Rect) -> Image {
+    pilot out = img_new(r.w, r.h)
+    pilot shared = rect_intersect(r, img_bounds(img))
+    pilot sb = hp_base(img.px)
+    pilot ob = hp_base(out.px)
+    for each y in shared.y..rect_bottom(shared) {
+        pilot src = sb + y * img.w + shared.x
+        pilot dst = ob + (y - r.y) * r.w + (shared.x - r.x)
+        for each i in 0..shared.w { hp_put(dst + i, hp_at(src + i)) }
+    }
+    give back out
+}
+
+-- Copies `src` into `img` with its top-left corner at (ax, ay), replacing what was there.
+-- Parts that fall outside are dropped.
+task img_blit(img: Image, src: Image, ax: int, ay: int) -> void {
+    pilot shared = rect_intersect(rect_translated(img_bounds(src), ax, ay), img_bounds(img))
+    pilot db = hp_base(img.px)
+    pilot sb = hp_base(src.px)
+    for each y in shared.y..rect_bottom(shared) {
+        pilot dst = db + y * img.w + shared.x
+        pilot from = sb + (y - ay) * src.w + (shared.x - ax)
+        for each i in 0..shared.w { hp_put(dst + i, hp_at(from + i)) }
+    }
+}
+
+-- The smallest rectangle containing every pixel that is not fully transparent.
+task img_content_bounds(img: Image) -> Rect {
+    pilot base = hp_base(img.px)
+    pilot mut bounds = rect_empty()
+    for each y in 0..img.h {
+        pilot row = base + y * img.w
+        pilot mut first = -1
+        pilot mut last = -1
+        for each x in 0..img.w {
+            if (hp_at(row + x) & 255) != 0 {
+                if first < 0 { first = x }
+                last = x
+            }
+        }
+        if first >= 0 { bounds = rect_union(bounds, rect(first, y, last - first + 1, 1)) }
+    }
+    give back bounds
+}
+
+-- Mirrored left to right.
+task img_flipped_horizontal(img: Image) -> Image {
+    pilot out = img_new(img.w, img.h)
+    for each y in 0..img.h {
+        for each x in 0..img.w { img_set(out, x, y, img_get(img, img.w - 1 - x, y)) }
+    }
+    give back out
+}
+
+-- Mirrored top to bottom.
+task img_flipped_vertical(img: Image) -> Image {
+    pilot out = img_new(img.w, img.h)
+    for each y in 0..img.h {
+        for each x in 0..img.w { img_set(out, x, y, img_get(img, x, img.h - 1 - y)) }
+    }
+    give back out
+}
+
+-- Turned a quarter clockwise; width and height swap.
+task img_rotated_clockwise(img: Image) -> Image {
+    pilot out = img_new(img.h, img.w)
+    for each y in 0..img.w {
+        for each x in 0..img.h { img_set(out, x, y, img_get(img, y, img.h - 1 - x)) }
+    }
+    give back out
+}
+
+-- Turned a quarter anticlockwise; width and height swap.
+task img_rotated_anticlockwise(img: Image) -> Image {
+    pilot out = img_new(img.h, img.w)
+    for each y in 0..img.w {
+        for each x in 0..img.h { img_set(out, x, y, img_get(img, img.w - 1 - y, x)) }
+    }
+    give back out
+}
+
+-- Resized to any size with nearest-neighbour sampling, which keeps pixels hard-edged.
+task img_scaled_to(img: Image, w: int, h: int) -> Image {
+    pilot out = img_new(w, h)
+    pilot mut dw = w
+    pilot mut dh = h
+    if dw < 1 { dw = 1 }
+    if dh < 1 { dh = 1 }
+    for each y in 0..h {
+        pilot sy = y * img.h / dh
+        for each x in 0..w { img_set(out, x, y, img_get(img, x * img.w / dw, sy)) }
+    }
+    give back out
+}
+
+-- Nearest-neighbour upscale by a whole factor.
+task img_scaled_up(img: Image, factor: int) -> Image {
+    pilot mut f = factor
+    if f < 1 { f = 1 }
+    pilot out = img_new(img.w * f, img.h * f)
+    pilot ob = hp_base(out.px)
+    pilot sb = hp_base(img.px)
+    pilot ow = out.w
+    for each y in 0..out.h {
+        pilot srow = sb + (y / f) * img.w
+        pilot orow = ob + y * ow
+        for each x in 0..ow { hp_put(orow + x, hp_at(srow + x / f)) }
+    }
+    give back out
+}
