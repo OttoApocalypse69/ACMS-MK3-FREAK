@@ -1,0 +1,351 @@
+-- acms::compositor: flattens the layers of one frame into a single image. Port of
+-- acms-core/src/compositor.rs.
+--
+-- An overlay is a stroke that is still being drawn, shown as if it were already part of
+-- its cel: a layer, a frame and a stroke buffer (buffer 0 = no overlay).
+use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_free, hp_release, hp_with_capacity, hp_base, hp_at, hp_put}
+use self::table::{im_new, im_len, im_get, im_put, im_remove, im_clear, im_free, im_cap, im_slot_used, im_slot_val, im_has}
+use self::color::{rgb, rgba, color_r, color_g, color_b, color_a, color_over, color_normalized}
+use self::geom::{Rect, rect, rect_size, rect_empty, rect_is_empty, rect_intersect, rect_union, rect_right, rect_bottom, rect_area, rect_eq}
+use self::image::{Image, img_new, img_free, img_get, img_set, img_blit, img_bounds}
+use self::layer::{layer_id, layer_has_pixels, layer_opacity, layer_blend, walk_len, walk_layer, walk_shown, BLEND_NORMAL, BLEND_MULTIPLY, BLEND_SCREEN, BLEND_OVERLAY, BLEND_ADD}
+use self::sprite::{sprite_walk, sprite_bounds, sprite_cel, sprite_frame_count, cel_rect, cel_image}
+use self::strokebuf::{sb_get, sb_bounds}
+
+-- Most frames an onion skin shows on either side.
+pilot MAX_ONION_FRAMES = 8
+
+-- a * b / 255, rounded.
+task cmul(a: int, b: int) -> int {
+    give back (a * b + 127) / 255
+}
+
+-- A colour with its alpha scaled by a layer opacity (0 to 255).
+task with_opacity(c: int, opacity: int) -> int {
+    pilot alpha = cmul(c & 255, opacity)
+    if alpha == 0 { give back 0 }
+    give back (c & 0xFFFFFF00) | alpha
+}
+
+-- One colour channel of src blended with the same channel of dst, ignoring alpha.
+task blend_channel(mode: int, s: int, d: int) -> int {
+    pilot mut v = s
+    if mode == BLEND_MULTIPLY {
+        v = cmul(s, d)
+    } else if mode == BLEND_SCREEN {
+        v = s + d - cmul(s, d)
+    } else if mode == BLEND_OVERLAY {
+        -- Multiply where what is below is dark, screen where it is light.
+        if d < 128 { v = cmul(2 * s, d) } else { v = 255 - cmul(2 * (255 - s), 255 - d) }
+    } else if mode == BLEND_ADD {
+        v = s + d
+    }
+    if v > 255 { give back 255 }
+    give back v
+}
+
+-- src drawn on top of dst with a blend mode. The blend only shows where there is something
+-- below: on a transparent backdrop every mode looks like normal, and on a translucent one
+-- it is mixed in proportionally.
+task blend(mode: int, src: int, dst: int) -> int {
+    pilot below = dst & 255
+    if mode == BLEND_NORMAL or below == 0 or (src & 255) == 0 { give back color_over(src, dst) }
+    pilot r = cmul(color_r(src), 255 - below) + cmul(blend_channel(mode, color_r(src), color_r(dst)), below)
+    pilot g = cmul(color_g(src), 255 - below) + cmul(blend_channel(mode, color_g(src), color_g(dst)), below)
+    pilot b = cmul(color_b(src), 255 - below) + cmul(blend_channel(mode, color_b(src), color_b(dst)), below)
+    give back color_over(rgba(r & 255, g & 255, b & 255, src & 255), dst)
+}
+
+-- One layer's part in flattening a rectangle: eight slots of a pass vector.
+pilot PS_STRIDE = 8
+pilot PS_CEL = 0
+pilot PS_OVERLAY = 1
+pilot PS_OPACITY = 2
+pilot PS_BLEND = 3
+pilot PS_X = 4
+pilot PS_Y = 5
+pilot PS_W = 6
+pilot PS_H = 7
+
+-- Paints one pass onto `out` (a pixel vector standing for rect r).
+task paint_pass(passes: int, p: int, out: int, r: Rect, ov_buf: int) -> void {
+    pilot at = p * PS_STRIDE
+    pilot cel = hp_get(passes, at + PS_CEL)
+    pilot has_overlay = hp_get(passes, at + PS_OVERLAY) != 0
+    pilot opacity = hp_get(passes, at + PS_OPACITY)
+    pilot mode = hp_get(passes, at + PS_BLEND)
+    pilot covered = rect(hp_get(passes, at + PS_X), hp_get(passes, at + PS_Y), hp_get(passes, at + PS_W), hp_get(passes, at + PS_H))
+    pilot covers = mode == BLEND_NORMAL and opacity == 255
+    pilot mut cr = rect_empty()
+    pilot mut cel_px = 0
+    if cel > 0 {
+        cr = cel_rect(cel)
+        cel_px = cel_image(cel).px
+    }
+    pilot width = r.w
+    for each y in covered.y..rect_bottom(covered) {
+        pilot out_row = hp_base(out) + (y - r.y) * width
+        pilot cel_has_row = cel > 0 and y >= cr.y and y < rect_bottom(cr)
+        if not has_overlay {
+            if cel_has_row {
+                -- Without a stroke in the way, the two rows are walked side by side.
+                pilot mut left = covered.x
+                if cr.x > left { left = cr.x }
+                pilot mut right = rect_right(covered)
+                if rect_right(cr) < right { right = rect_right(cr) }
+                pilot cel_row = hp_base(cel_px) + (y - cr.y) * cr.w
+                for each x in left..right {
+                    pilot mut c = hp_at(cel_row + x - cr.x)
+                    if opacity != 255 { c = with_opacity(c, opacity) }
+                    if (c & 255) != 0 {
+                        pilot o = out_row + x - r.x
+                        pilot below = hp_at(o)
+                        if (below & 255) == 0 or (covers and (c & 255) == 255) {
+                            hp_put(o, c)
+                        } else {
+                            hp_put(o, blend(mode, c, below))
+                        }
+                    }
+                }
+            }
+        } else {
+            for each x in covered.x..rect_right(covered) {
+                pilot stroke = sb_get(ov_buf, x, y)
+                pilot mut c = -1
+                if stroke >= 0 {
+                    c = stroke
+                } else if cel_has_row and x >= cr.x and x < rect_right(cr) {
+                    c = hp_at(hp_base(cel_px) + (y - cr.y) * cr.w + x - cr.x)
+                }
+                if c >= 0 {
+                    if opacity != 255 { c = with_opacity(c, opacity) }
+                    if (c & 255) != 0 {
+                        pilot o = hp_base(out) + (y - r.y) * width + x - r.x
+                        pilot below = hp_at(o)
+                        -- On nothing, and when it hides what is below, the colour stands as
+                        -- it is; blend would work out the same.
+                        if (below & 255) == 0 or ((c & 255) == 255 and mode == BLEND_NORMAL) {
+                            hp_put(o, c)
+                        } else {
+                            hp_put(o, blend(mode, c, below))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+-- Flattens a canvas rectangle of one frame. The result is r-sized; anything outside the
+-- canvas is transparent. Layers are painted bottom to top, each with its opacity and blend
+-- mode. A hidden layer, or one inside a hidden group, is skipped. The overlay (a stroke
+-- buffer, or 0) is shown on layer ov_layer in frame ov_frame. The caller frees the image.
+task compose_rect(s: int, frame: int, ov_layer: int, ov_frame: int, ov_buf: int, r: Rect) -> Image {
+    pilot visible = rect_intersect(r, sprite_bounds(s))
+    pilot passes = hp_with_capacity(PS_STRIDE * 4)
+    pilot walk = sprite_walk(s)
+    for each i in 0..walk_len(walk) {
+        pilot l = walk_layer(walk, i)
+        if layer_has_pixels(l) and walk_shown(walk, i) and layer_opacity(l) != 0 {
+            pilot id = layer_id(l)
+            pilot cel = sprite_cel(s, id, frame)
+            pilot overlay = ov_buf > 0 and ov_layer == id and ov_frame == frame
+            pilot mut cr = rect_empty()
+            if cel > 0 { cr = cel_rect(cel) }
+            pilot mut orr = rect_empty()
+            if overlay { orr = sb_bounds(ov_buf) }
+            pilot covered = rect_intersect(rect_union(cr, orr), visible)
+            if not rect_is_empty(covered) {
+                hp_push(passes, cel)
+                if overlay { hp_push(passes, 1) } else { hp_push(passes, 0) }
+                hp_push(passes, layer_opacity(l))
+                hp_push(passes, layer_blend(l))
+                hp_push(passes, covered.x)
+                hp_push(passes, covered.y)
+                hp_push(passes, covered.w)
+                hp_push(passes, covered.h)
+            }
+        }
+    }
+    hp_free(walk)
+    pilot out = img_new(r.w, r.h)
+    for each p in 0..(hp_len(passes) / PS_STRIDE) { paint_pass(passes, p, out.px, r, ov_buf) }
+    hp_free(passes)
+    give back out
+}
+
+-- Flattens a whole frame. The caller frees the image.
+task compose(s: int, frame: int) -> Image {
+    give back compose_rect(s, frame, 0, 0, 0, sprite_bounds(s))
+}
+
+task onion_mix(a: int, b: int) -> int {
+    give back (a + b) / 2
+}
+
+-- The onion skin for one frame: the frames before and after it, flattened, tinted and
+-- faded, nearer ones on top. Canvas-sized. Frames that do not exist are left out; the
+-- animation is not wrapped around. `before`/`after` frames are shown, the nearest at
+-- `opacity` (0 to 255), further ones fainter; with `tint` earlier frames lean red and later
+-- ones blue.
+task onion_skin(s: int, frame: int, before: int, after: int, opacity: int, tint: bool) -> Image {
+    pilot bounds = sprite_bounds(s)
+    pilot out = img_new(bounds.w, bounds.h)
+    pilot count = sprite_frame_count(s)
+    pilot mut reach = before
+    if after > reach { reach = after }
+    if reach > MAX_ONION_FRAMES { reach = MAX_ONION_FRAMES }
+    pilot mut distance = reach
+    while distance >= 1 {
+        for each side in 0..2 {
+            pilot mut shown_frame = -1
+            pilot mut shown = before
+            pilot mut tint_color = rgb(235, 60, 70)
+            if side == 0 {
+                if distance <= before and frame - distance >= 0 { shown_frame = frame - distance }
+            } else {
+                shown = after
+                tint_color = rgb(60, 120, 240)
+                if distance <= after and frame + distance < count { shown_frame = frame + distance }
+            }
+            if shown_frame >= 0 {
+                pilot flat = compose(s, shown_frame)
+                pilot mut capped = shown
+                if capped > MAX_ONION_FRAMES { capped = MAX_ONION_FRAMES }
+                pilot mut div = capped
+                if div < 1 { div = 1 }
+                -- Fading evenly: with three frames shown, they get 3/3, 2/3 and 1/3.
+                pilot strength = opacity * (capped - distance + 1) / div
+                for each y in 0..bounds.h {
+                    for each x in 0..bounds.w {
+                        pilot px = img_get(flat, x, y)
+                        if (px & 255) != 0 {
+                            pilot mut c = px
+                            if tint {
+                                -- Half its own colour, half the tint: the drawing stays readable.
+                                c = rgba(onion_mix(color_r(px), color_r(tint_color)), onion_mix(color_g(px), color_g(tint_color)), onion_mix(color_b(px), color_b(tint_color)), px & 255)
+                            }
+                            img_set(out, x, y, color_over(with_opacity(c, strength), img_get(out, x, y)))
+                        }
+                    }
+                }
+                img_free(flat)
+            }
+        }
+        distance = distance - 1
+    }
+    give back out
+}
+
+-- Most memory the pictures of frames other than the one shown may take.
+pilot KEPT_FRAME_BYTES = 134217728
+
+-- The flattened picture of one frame, kept up to date by recomposing only what changed.
+-- The pictures of frames shown earlier are kept too, for as long as the sprite stays as it
+-- is, so that playing an animation flattens every frame once and not once per loop.
+-- A heap record [w, h, px, frame, valid, clean, revision (-1 = untold), kept], kept being
+-- an int map from a frame to the pixels of its picture (all canvas-sized).
+pilot FC_W = 0
+pilot FC_H = 1
+pilot FC_PX = 2
+pilot FC_FRAME = 3
+pilot FC_VALID = 4
+pilot FC_CLEAN = 5
+pilot FC_REVISION = 6
+pilot FC_KEPT = 7
+
+task frame_cache_new() -> int {
+    pilot c = hp_new(8, 0)
+    hp_set(c, FC_REVISION, -1)
+    hp_set(c, FC_KEPT, im_new())
+    give back c
+}
+
+task fc_drop_kept(c: int) -> void {
+    pilot kept = hp_get(c, FC_KEPT)
+    for each i in 0..im_cap(kept) {
+        if im_slot_used(kept, i) { hp_free(im_slot_val(kept, i)) }
+    }
+    im_clear(kept)
+}
+
+task frame_cache_free(c: int) -> void {
+    fc_drop_kept(c)
+    im_free(hp_get(c, FC_KEPT))
+    hp_free(hp_get(c, FC_PX))
+    hp_free(c)
+}
+
+-- How many pictures of other frames are kept.
+task frame_cache_kept(c: int) -> int {
+    give back im_len(hp_get(c, FC_KEPT))
+}
+
+-- Forgets the picture, e.g. because a different sprite is shown. The next refresh
+-- recomposes all of it.
+task frame_cache_invalidate(c: int) -> void {
+    hp_set(c, FC_VALID, 0)
+    fc_drop_kept(c)
+    hp_set(c, FC_REVISION, -1)
+}
+
+-- Says which state of the sprite the next refresh will be given: a number that changes
+-- whenever the sprite does. The pictures of other frames are only kept while it stays the
+-- same. Without this call none are kept.
+task frame_cache_note_revision(c: int, revision: int) -> void {
+    if hp_get(c, FC_REVISION) != revision {
+        fc_drop_kept(c)
+        hp_set(c, FC_REVISION, revision)
+    }
+}
+
+-- The flattened frame as of the last refresh, shared with the cache.
+task frame_cache_image(c: int) -> Image {
+    give back Image { w: hp_get(c, FC_W), h: hp_get(c, FC_H), px: hp_get(c, FC_PX) }
+}
+
+-- Brings the picture up to date. `damage` is the canvas area that changed since the last
+-- call. Gives back the area of the picture that was redrawn: all of it the first time or
+-- when the frame changed, otherwise the damaged part.
+task frame_cache_refresh(c: int, s: int, frame: int, ov_layer: int, ov_frame: int, ov_buf: int, damage: Rect) -> Rect {
+    pilot bounds = sprite_bounds(s)
+    pilot same_size = hp_get(c, FC_W) == bounds.w and hp_get(c, FC_H) == bounds.h
+    if not same_size { fc_drop_kept(c) }
+    pilot kept = hp_get(c, FC_KEPT)
+    if hp_get(c, FC_VALID) == 0 or hp_get(c, FC_FRAME) != frame or not same_size {
+        pilot mut next = 0
+        if ov_buf == 0 and im_has(kept, frame) {
+            next = im_get(kept, frame, 0)
+            im_remove(kept, frame)
+        } else {
+            next = compose_rect(s, frame, ov_layer, ov_frame, ov_buf, bounds).px
+        }
+        pilot previous = hp_get(c, FC_PX)
+        pilot prev_bytes = hp_get(c, FC_W) * hp_get(c, FC_H) * 4
+        -- The frame that was shown is kept for when it comes round again.
+        pilot room = (im_len(kept) + 1) * prev_bytes <= KEPT_FRAME_BYTES
+        if hp_get(c, FC_VALID) != 0 and hp_get(c, FC_CLEAN) != 0 and hp_get(c, FC_REVISION) >= 0 and same_size and previous > 0 {
+            if not room { fc_drop_kept(c) }
+            pilot old = im_get(kept, hp_get(c, FC_FRAME), 0)
+            if old > 0 { hp_free(old) }
+            im_put(kept, hp_get(c, FC_FRAME), previous)
+        } else {
+            hp_free(previous)
+        }
+        hp_set(c, FC_PX, next)
+        hp_set(c, FC_W, bounds.w)
+        hp_set(c, FC_H, bounds.h)
+        hp_set(c, FC_FRAME, frame)
+        hp_set(c, FC_VALID, 1)
+        if ov_buf == 0 { hp_set(c, FC_CLEAN, 1) } else { hp_set(c, FC_CLEAN, 0) }
+        give back bounds
+    }
+    if ov_buf == 0 { hp_set(c, FC_CLEAN, 1) } else { hp_set(c, FC_CLEAN, 0) }
+    pilot area = rect_intersect(damage, bounds)
+    if not rect_is_empty(area) {
+        pilot part = compose_rect(s, frame, ov_layer, ov_frame, ov_buf, area)
+        img_blit(frame_cache_image(c), part, area.x, area.y)
+        img_free(part)
+    }
+    give back area
+}
