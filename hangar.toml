@@ -11,9 +11,12 @@ heap = "src/core/heap.fk"
 color = "src/core/color.fk"
 geom = "src/core/geom.fk"
 image = "src/core/image.fk"
+line = "src/core/line.fk"
+selection = "src/core/selection.fk"
 
 [tests]
 heap = "tests/heap_test.fk"
 color = "tests/color_test.fk"
 geom = "tests/geom_test.fk"
 image = "tests/image_test.fk"
+selection = "tests/selection_test.fk"

@@ -1,0 +1,115 @@
+-- Port of the tests in acms-core/src/selection.rs.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::heap::{hp_len, hp_get}
+use self::color::{rgb}
+use self::geom::{rect, rect_text}
+use self::image::{img_new, img_set}
+use self::line::{pts_new, pts_push}
+use self::selection::{Mask, mask_from_rect, mask_full, mask_empty, mask_bounds, mask_contains, mask_is_empty, mask_count, mask_combined, mask_inverted, mask_translated, mask_from_polygon, mask_similar, mask_outline, mask_from_image, mask_to_image, mask_equal, COMBINE_REPLACE, COMBINE_ADD, COMBINE_SUBTRACT, COMBINE_INTERSECT}
+
+task row(m: Mask, y: int) -> word {
+    pilot mut out = ""
+    for each x in 0..m.w {
+        if mask_contains(m, x, y) { out = out + "#" } else { out = out + "." }
+    }
+    give back out
+}
+
+task rows(m: Mask) -> word {
+    pilot mut out = ""
+    for each y in 0..m.h {
+        if y > 0 { out = out + "/" }
+        out = out + row(m, y)
+    }
+    give back out
+}
+
+-- The outline's segments as "x0,y0-x1,y1" sorted like the Rust test (by a.x, a.y, b.x, b.y).
+task outline_text(m: Mask) -> word {
+    pilot o = mask_outline(m)
+    pilot n = hp_len(o) / 4
+    pilot mut keys: List<int> = [0]
+    keys.clear()
+    for each i in 0..n {
+        keys.push(((hp_get(o, i * 4) * 64 + hp_get(o, i * 4 + 1)) * 64 + hp_get(o, i * 4 + 2)) * 64 + hp_get(o, i * 4 + 3))
+    }
+    -- insertion sort, the lists are tiny
+    for each i in 1..n {
+        pilot mut j = i
+        while j > 0 and keys[j - 1] > keys[j] {
+            pilot t = keys[j]
+            keys[j] = keys[j - 1]
+            keys[j - 1] = t
+            j = j - 1
+        }
+    }
+    pilot mut out = ""
+    for each k in keys {
+        if out != "" { out = out + " " }
+        out = out + word_from_int(k / 262144) + "," + word_from_int((k / 4096) % 64) + "-" + word_from_int((k / 64) % 64) + "," + word_from_int(k % 64)
+    }
+    give back out
+}
+
+task main() {
+    -- rectangles_are_clipped_to_the_canvas
+    pilot m = mask_from_rect(4, 3, rect(2, -1, 5, 3))
+    test_assert_word("clipped rows", "..##/..##/....", rows(m))
+    test_assert_word("clipped bounds", "2,0 2x2", rect_text(mask_bounds(m)))
+    test_assert("outside", not mask_contains(m, 9, 9))
+    test_assert("off canvas", mask_is_empty(mask_from_rect(4, 3, rect(10, 10, 2, 2))))
+    test_assert_int("full", 4, mask_count(mask_full(2, 2)))
+
+    -- combining
+    pilot a = mask_from_rect(4, 1, rect(0, 0, 3, 1))
+    pilot b = mask_from_rect(4, 1, rect(2, 0, 2, 1))
+    test_assert_word("replace", "..##", rows(mask_combined(a, b, COMBINE_REPLACE)))
+    test_assert_word("add", "####", rows(mask_combined(a, b, COMBINE_ADD)))
+    test_assert_word("subtract", "##..", rows(mask_combined(a, b, COMBINE_SUBTRACT)))
+    test_assert_word("intersect", "..#.", rows(mask_combined(a, b, COMBINE_INTERSECT)))
+    test_assert_word("inverted", "...#", rows(mask_inverted(a)))
+    test_assert("inverted twice", mask_equal(mask_inverted(mask_inverted(a)), a))
+
+    -- translating_loses_what_leaves_the_canvas
+    pilot t = mask_from_rect(4, 2, rect(0, 0, 2, 2))
+    test_assert_word("translated", "..../...#", rows(mask_translated(t, 3, 1)))
+    test_assert("translated away", mask_is_empty(mask_translated(t, 9, 0)))
+
+    -- polygons_fill_their_inside_and_include_their_outline
+    pilot tri = pts_new()
+    pts_push(tri, 0, 0)
+    pts_push(tri, 6, 0)
+    pts_push(tri, 0, 6)
+    pilot p = mask_from_polygon(8, 8, tri)
+    test_assert("triangle corners", mask_contains(p, 1, 1) and mask_contains(p, 6, 0) and mask_contains(p, 0, 6))
+    test_assert("triangle inside", mask_contains(p, 3, 3) and not mask_contains(p, 5, 5) and not mask_contains(p, 7, 0))
+    pilot stroke = pts_new()
+    pts_push(stroke, 1, 1)
+    pts_push(stroke, 4, 1)
+    test_assert_word("lasso line", ".####.", row(mask_from_polygon(6, 3, stroke), 1))
+    test_assert("empty lasso", mask_is_empty(mask_from_polygon(4, 4, pts_new())))
+
+    -- similar_pixels_contiguous_or_everywhere
+    pilot red = rgb(200, 0, 0)
+    pilot nearly = rgb(205, 4, 0)
+    pilot img = img_new(5, 1)
+    img_set(img, 0, 0, red)
+    img_set(img, 1, 0, nearly)
+    img_set(img, 4, 0, red)
+    test_assert_word("exact", "#....", rows(mask_similar(img, 0, 0, 0, true)))
+    test_assert_word("tolerant", "##...", rows(mask_similar(img, 0, 0, 5, true)))
+    test_assert_word("everywhere", "##..#", rows(mask_similar(img, 0, 0, 5, false)))
+    test_assert_word("empty area", "..##.", rows(mask_similar(img, 2, 0, 0, true)))
+    test_assert("outside start", mask_is_empty(mask_similar(img, 9, 9, 0, true)))
+
+    -- outline_joins_runs_into_long_segments
+    pilot o = mask_from_rect(8, 8, rect(2, 3, 4, 2))
+    test_assert_word("outline", "2,3-2,5 2,3-6,3 2,5-6,5 6,3-6,5", outline_text(o))
+    test_assert_int("empty outline", 0, hp_len(mask_outline(mask_empty(4, 4))))
+    test_assert_int("edge outline", 16, hp_len(mask_outline(mask_full(2, 2))))
+
+    -- images_and_masks_convert_both_ways
+    pilot r = mask_from_rect(4, 4, rect(1, 1, 2, 1))
+    test_assert("round trip", mask_equal(mask_from_image(mask_to_image(r)), r))
+    say "selection: ok"
+}

@@ -1,0 +1,336 @@
+-- acms::selection: a mask saying which canvas pixels tools may change.
+-- Port of acms-core/src/selection.rs.
+--
+-- A Mask is a canvas size plus a heap vector: slots 0..3 hold the bounds of the selected
+-- pixels (x, y, w, h), then one 0/1 slot per pixel, row by row.
+use self::heap::{hp_new, hp_get, hp_set, hp_base, hp_at, hp_put, hp_free, hp_clone, hp_equal, hp_len}
+use self::geom::{Rect, rect, rect_empty, rect_union, rect_is_empty, rect_contains, rect_bottom, rect_right}
+use self::image::{Image, img_new, img_get, img_set}
+use self::line::{pts_new, pts_push, pts_len, pts_x, pts_y, line_into}
+use self::heap::{hp_with_capacity, hp_push, hp_pop}
+
+-- How a new selection combines with the one that is already there.
+pilot COMBINE_REPLACE = 0
+pilot COMBINE_ADD = 1
+pilot COMBINE_SUBTRACT = 2
+pilot COMBINE_INTERSECT = 3
+
+-- Slots before the first pixel bit.
+pilot MASK_HEAD = 4
+
+shape Mask {
+    w: int
+    h: int
+    v: int
+}
+
+task mask_empty(w: int, h: int) -> Mask {
+    pilot v = hp_new(MASK_HEAD + w * h, 0)
+    give back Mask { w: w, h: h, v: v }
+}
+
+task mask_none() -> Mask {
+    give back Mask { w: 0, h: 0, v: 0 }
+}
+
+task mask_is_none(m: Mask) -> bool {
+    give back m.v == 0
+}
+
+task mask_free(m: Mask) -> void {
+    hp_free(m.v)
+}
+
+task mask_clone(m: Mask) -> Mask {
+    give back Mask { w: m.w, h: m.h, v: hp_clone(m.v) }
+}
+
+task mask_bounds(m: Mask) -> Rect {
+    if m.v == 0 { give back rect_empty() }
+    give back rect(hp_get(m.v, 0), hp_get(m.v, 1), hp_get(m.v, 2), hp_get(m.v, 3))
+}
+
+task mask_set_bounds(m: Mask, r: Rect) -> void {
+    hp_set(m.v, 0, r.x)
+    hp_set(m.v, 1, r.y)
+    hp_set(m.v, 2, r.w)
+    hp_set(m.v, 3, r.h)
+}
+
+task mask_is_empty(m: Mask) -> bool {
+    give back m.v == 0 or hp_get(m.v, 2) == 0 or hp_get(m.v, 3) == 0
+}
+
+task mask_contains(m: Mask, x: int, y: int) -> bool {
+    if x < 0 or y < 0 or x >= m.w or y >= m.h { give back false }
+    give back hp_get(m.v, MASK_HEAD + y * m.w + x) != 0
+}
+
+-- Sets one bit; growing the bounds when it selects.
+task mask_put(m: Mask, x: int, y: int, bit: bool) -> void {
+    if x < 0 or y < 0 or x >= m.w or y >= m.h { give back }
+    if bit {
+        hp_set(m.v, MASK_HEAD + y * m.w + x, 1)
+        mask_set_bounds(m, rect_union(mask_bounds(m), rect(x, y, 1, 1)))
+    } else {
+        hp_set(m.v, MASK_HEAD + y * m.w + x, 0)
+    }
+}
+
+-- Recomputes the bounds from the bits, after bits were written directly.
+task mask_refresh_bounds(m: Mask) -> void {
+    pilot base = hp_base(m.v) + MASK_HEAD
+    pilot mut left = m.w
+    pilot mut top = m.h
+    pilot mut right = -1
+    pilot mut bottom = -1
+    for each y in 0..m.h {
+        pilot row = base + y * m.w
+        for each x in 0..m.w {
+            if hp_at(row + x) != 0 {
+                if x < left { left = x }
+                if x > right { right = x }
+                if y < top { top = y }
+                bottom = y
+            }
+        }
+    }
+    if right < 0 {
+        mask_set_bounds(m, rect_empty())
+    } else {
+        mask_set_bounds(m, rect(left, top, right - left + 1, bottom - top + 1))
+    }
+}
+
+task mask_full(w: int, h: int) -> Mask {
+    pilot m = mask_empty(w, h)
+    pilot base = hp_base(m.v) + MASK_HEAD
+    for each i in 0..(w * h) { hp_put(base + i, 1) }
+    if w > 0 and h > 0 { mask_set_bounds(m, rect(0, 0, w, h)) }
+    give back m
+}
+
+-- The part of `r` that lies on the canvas.
+task mask_from_rect(w: int, h: int, r: Rect) -> Mask {
+    pilot m = mask_empty(w, h)
+    pilot base = hp_base(m.v) + MASK_HEAD
+    for each y in 0..h {
+        for each x in 0..w {
+            if rect_contains(r, x, y) { hp_put(base + y * w + x, 1) }
+        }
+    }
+    mask_refresh_bounds(m)
+    give back m
+}
+
+-- The pixels inside a closed outline (a point list), plus the outline itself, so that
+-- even a thin lasso selects what it was drawn over. Even-odd rule at pixel centres.
+task mask_from_polygon(w: int, h: int, points: int) -> Mask {
+    pilot m = mask_empty(w, h)
+    pilot n = pts_len(points)
+    if n == 0 { give back m }
+    pilot base = hp_base(m.v) + MASK_HEAD
+    for each y in 0..h {
+        pilot py = y.to_num() + 0.5
+        for each x in 0..w {
+            pilot px = x.to_num() + 0.5
+            pilot mut inside = false
+            for each i in 0..n {
+                pilot j = (i + 1) % n
+                pilot ax = pts_x(points, i).to_num() + 0.5
+                pilot ay = pts_y(points, i).to_num() + 0.5
+                pilot bx = pts_x(points, j).to_num() + 0.5
+                pilot by = pts_y(points, j).to_num() + 0.5
+                if (ay > py) != (by > py) {
+                    if px < (bx - ax) * (py - ay) / (by - ay) + ax { inside = not inside }
+                }
+            }
+            if inside { hp_put(base + y * w + x, 1) }
+        }
+    }
+    pilot edge = pts_new()
+    for each i in 0..n {
+        pilot j = (i + 1) % n
+        line_into(edge, pts_x(points, i), pts_y(points, i), pts_x(points, j), pts_y(points, j))
+    }
+    pilot base2 = hp_base(m.v) + MASK_HEAD
+    for each k in 0..pts_len(edge) {
+        pilot x = pts_x(edge, k)
+        pilot y = pts_y(edge, k)
+        if x >= 0 and y >= 0 and x < w and y < h { hp_put(base2 + y * w + x, 1) }
+    }
+    hp_free(edge)
+    mask_refresh_bounds(m)
+    give back m
+}
+
+task sel_abs(v: int) -> int {
+    if v < 0 { give back 0 - v }
+    give back v
+}
+
+task sel_close(c: int, target: int, tolerance: int) -> bool {
+    if sel_abs(((c >> 24) & 255) - ((target >> 24) & 255)) > tolerance { give back false }
+    if sel_abs(((c >> 16) & 255) - ((target >> 16) & 255)) > tolerance { give back false }
+    if sel_abs(((c >> 8) & 255) - ((target >> 8) & 255)) > tolerance { give back false }
+    give back sel_abs((c & 255) - (target & 255)) <= tolerance
+}
+
+-- The pixels of a canvas-sized image that look like the one at (sx, sy): no channel differs
+-- by more than `tolerance`. With `contiguous`, only those connected to the start.
+task mask_similar(img: Image, sx: int, sy: int, tolerance: int, contiguous: bool) -> Mask {
+    pilot w = img.w
+    pilot h = img.h
+    pilot m = mask_empty(w, h)
+    if sx < 0 or sy < 0 or sx >= w or sy >= h { give back m }
+    pilot target = img_get(img, sx, sy)
+    if not contiguous {
+        for each y in 0..h {
+            for each x in 0..w {
+                if sel_close(img_get(img, x, y), target, tolerance) { hp_set(m.v, MASK_HEAD + y * w + x, 1) }
+            }
+        }
+        mask_refresh_bounds(m)
+        give back m
+    }
+    pilot stack = hp_with_capacity(64)
+    hp_push(stack, sx)
+    hp_push(stack, sy)
+    while hp_len(stack) > 0 {
+        pilot y = hp_pop(stack)
+        pilot x = hp_pop(stack)
+        if x >= 0 and y >= 0 and x < w and y < h {
+            if hp_get(m.v, MASK_HEAD + y * w + x) == 0 and sel_close(img_get(img, x, y), target, tolerance) {
+                hp_set(m.v, MASK_HEAD + y * w + x, 1)
+                hp_push(stack, x + 1)
+                hp_push(stack, y)
+                hp_push(stack, x - 1)
+                hp_push(stack, y)
+                hp_push(stack, x)
+                hp_push(stack, y + 1)
+                hp_push(stack, x)
+                hp_push(stack, y - 1)
+            }
+        }
+    }
+    hp_free(stack)
+    mask_refresh_bounds(m)
+    give back m
+}
+
+-- The selected pixels are the visible pixels of a canvas-sized image.
+task mask_from_image(img: Image) -> Mask {
+    pilot m = mask_empty(img.w, img.h)
+    for each y in 0..img.h {
+        for each x in 0..img.w {
+            if (img_get(img, x, y) & 255) != 0 { hp_set(m.v, MASK_HEAD + y * img.w + x, 1) }
+        }
+    }
+    mask_refresh_bounds(m)
+    give back m
+}
+
+-- A canvas-sized image that is opaque white where the mask is set.
+task mask_to_image(m: Mask) -> Image {
+    pilot img = img_new(m.w, m.h)
+    for each y in 0..m.h {
+        for each x in 0..m.w {
+            if mask_contains(m, x, y) { img_set(img, x, y, 0xFFFFFFFF) }
+        }
+    }
+    give back img
+}
+
+task mask_equal(a: Mask, b: Mask) -> bool {
+    give back a.w == b.w and a.h == b.h and hp_equal(a.v, b.v)
+}
+
+-- How many pixels are selected.
+task mask_count(m: Mask) -> int {
+    pilot base = hp_base(m.v) + MASK_HEAD
+    pilot mut n = 0
+    for each i in 0..(m.w * m.h) {
+        if hp_at(base + i) != 0 { n = n + 1 }
+    }
+    give back n
+}
+
+-- This selection changed by a new one. Both must be for the same canvas size.
+task mask_combined(old: Mask, new: Mask, how: int) -> Mask {
+    pilot m = mask_empty(old.w, old.h)
+    for each y in 0..old.h {
+        for each x in 0..old.w {
+            pilot a = mask_contains(old, x, y)
+            pilot b = mask_contains(new, x, y)
+            pilot mut bit = b
+            if how == COMBINE_ADD { bit = a or b }
+            if how == COMBINE_SUBTRACT { bit = a and not b }
+            if how == COMBINE_INTERSECT { bit = a and b }
+            if bit { hp_set(m.v, MASK_HEAD + y * old.w + x, 1) }
+        }
+    }
+    mask_refresh_bounds(m)
+    give back m
+}
+
+task mask_inverted(old: Mask) -> Mask {
+    pilot m = mask_empty(old.w, old.h)
+    for each y in 0..old.h {
+        for each x in 0..old.w {
+            if not mask_contains(old, x, y) { hp_set(m.v, MASK_HEAD + y * old.w + x, 1) }
+        }
+    }
+    mask_refresh_bounds(m)
+    give back m
+}
+
+-- The same shape moved by (dx, dy); what leaves the canvas is lost.
+task mask_translated(old: Mask, dx: int, dy: int) -> Mask {
+    pilot m = mask_empty(old.w, old.h)
+    for each y in 0..old.h {
+        for each x in 0..old.w {
+            if mask_contains(old, x - dx, y - dy) { hp_set(m.v, MASK_HEAD + y * old.w + x, 1) }
+        }
+    }
+    mask_refresh_bounds(m)
+    give back m
+}
+
+-- The border of the selection as segments between pixel corners, a heap vector of
+-- (x0, y0, x1, y1) quads: horizontal runs first, then vertical ones. Runs are joined.
+task mask_outline(m: Mask) -> int {
+    pilot out = hp_with_capacity(16)
+    pilot b = mask_bounds(m)
+    if rect_is_empty(b) { give back out }
+    pilot right = rect_right(b)
+    pilot bottom = rect_bottom(b)
+    for each y in b.y..(bottom + 1) {
+        pilot mut run = -2147483649
+        for each x in b.x..(right + 1) {
+            pilot edge = x < right and mask_contains(m, x, y - 1) != mask_contains(m, x, y)
+            if edge and run == -2147483649 { run = x }
+            if not edge and run != -2147483649 {
+                hp_push(out, run)
+                hp_push(out, y)
+                hp_push(out, x)
+                hp_push(out, y)
+                run = -2147483649
+            }
+        }
+    }
+    for each x in b.x..(right + 1) {
+        pilot mut run = -2147483649
+        for each y in b.y..(bottom + 1) {
+            pilot edge = y < bottom and mask_contains(m, x - 1, y) != mask_contains(m, x, y)
+            if edge and run == -2147483649 { run = y }
+            if not edge and run != -2147483649 {
+                hp_push(out, x)
+                hp_push(out, run)
+                hp_push(out, x)
+                hp_push(out, y)
+                run = -2147483649
+            }
+        }
+    }
+    give back out
+}
