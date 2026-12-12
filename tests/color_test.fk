@@ -1,0 +1,62 @@
+-- Port of the tests in acms-core/src/color.rs.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::color::{rgba, rgb, color_r, color_g, color_b, color_a, color_normalized, color_from_hex, color_to_hex, color_over, COLOR_TRANSPARENT, COLOR_BLACK}
+
+-- The general rule, written out again without the opaque shortcut.
+task general(src: int, src_a: int, dst: int) -> int {
+    pilot dst_weight = 255 * (255 - src_a)
+    pilot out_a = src_a * 255 + dst_weight
+    pilot sum = src * src_a * 255 + dst * dst_weight
+    give back (sum + out_a / 2) / out_a
+}
+
+task main() {
+    -- blending_onto_an_opaque_colour_takes_the_same_values_as_the_general_rule
+    for each src_a in 0..256 {
+        for each src in 0..256 {
+            pilot mut dst = 0
+            while dst <= 255 {
+                pilot above = rgba(src, 255 - src, src ^ 0x5A, src_a)
+                pilot below = rgb(dst, dst ^ 0xA5, 255 - dst)
+                pilot over = color_over(above, below)
+                pilot expected = rgb(general(color_r(above), src_a, color_r(below)), general(color_g(above), src_a, color_g(below)), general(color_b(above), src_a, color_b(below)))
+                if over != expected {
+                    test_assert_word("over on opaque", color_to_hex(expected), color_to_hex(over))
+                }
+                dst = dst + 3
+            }
+        }
+    }
+
+    -- hex_round_trips
+    pilot opaque = rgb(0x12, 0xAB, 0xEF)
+    test_assert_word("to_hex opaque", "#12ABEF", color_to_hex(opaque))
+    test_assert_int("from_hex with #", opaque, color_from_hex("#12ABEF"))
+    test_assert_int("from_hex lower case", opaque, color_from_hex("12abef"))
+    pilot translucent = rgba(1, 2, 3, 0x80)
+    test_assert_word("to_hex translucent", "#01020380", color_to_hex(translucent))
+    test_assert_int("from_hex padded", translucent, color_from_hex(" #01020380 "))
+
+    -- bad_hex_is_rejected
+    pilot bad: List<word> = ["", "#", "#12345", "#1234567", "#GGGGGG", "#12345é", "red"]
+    for each text in bad { test_assert_int("bad hex " + text, -1, color_from_hex(text)) }
+
+    -- normalizing_only_touches_fully_transparent_colours
+    test_assert_int("normalized clear", COLOR_TRANSPARENT, color_normalized(rgba(9, 9, 9, 0)))
+    test_assert_int("normalized kept", rgba(9, 9, 9, 1), color_normalized(rgba(9, 9, 9, 1)))
+
+    -- over_with_opaque_or_transparent_source
+    pilot red = rgb(255, 0, 0)
+    pilot blue = rgb(0, 0, 255)
+    test_assert_int("red over blue", red, color_over(red, blue))
+    test_assert_int("clear over blue", blue, color_over(COLOR_TRANSPARENT, blue))
+    test_assert_int("red over clear", red, color_over(red, COLOR_TRANSPARENT))
+    test_assert_int("clear over clear", COLOR_TRANSPARENT, color_over(COLOR_TRANSPARENT, COLOR_TRANSPARENT))
+
+    -- over_blends_half_transparent_source
+    pilot half_white = rgba(255, 255, 255, 128)
+    test_assert_int("half white on black", rgb(128, 128, 128), color_over(half_white, COLOR_BLACK))
+    test_assert_int("half white on nothing", half_white, color_over(half_white, COLOR_TRANSPARENT))
+    test_assert_int("half white on itself", rgba(255, 255, 255, 192), color_over(half_white, half_white))
+    say "color: ok"
+}
