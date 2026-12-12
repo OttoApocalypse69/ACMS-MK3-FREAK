@@ -1,0 +1,108 @@
+-- acms::geom: integer points and rectangles in sprite pixel coordinates.
+-- Port of acms-core/src/geom.rs. Coordinates keep the original's i32 range and saturate
+-- at its ends, so extreme rectangles behave exactly as in the Rust editor.
+
+pilot I32_MAX = 2147483647
+pilot I32_MIN = -2147483648
+pilot U32_MAX = 4294967295
+
+shape Point {
+    x: int
+    y: int
+}
+
+-- A rectangle of whole pixels. It is empty when its width or height is zero.
+shape Rect {
+    x: int
+    y: int
+    w: int
+    h: int
+}
+
+task point(x: int, y: int) -> Point {
+    give back Point { x: x, y: y }
+}
+
+task rect(x: int, y: int, w: int, h: int) -> Rect {
+    give back Rect { x: x, y: y, w: w, h: h }
+}
+
+task rect_empty() -> Rect {
+    give back Rect { x: 0, y: 0, w: 0, h: 0 }
+}
+
+-- A rectangle at the origin.
+task rect_size(w: int, h: int) -> Rect {
+    give back Rect { x: 0, y: 0, w: w, h: h }
+}
+
+task geom_clamp_i32(v: int) -> int {
+    if v > I32_MAX { give back I32_MAX }
+    if v < I32_MIN { give back I32_MIN }
+    give back v
+}
+
+-- The rectangle covering columns left..right and rows top..bottom.
+task rect_from_edges(left: int, top: int, right: int, bottom: int) -> Rect {
+    if right <= left or bottom <= top { give back rect_empty() }
+    give back Rect { x: left, y: top, w: right - left, h: bottom - top }
+}
+
+task rect_is_empty(r: Rect) -> bool {
+    give back r.w == 0 or r.h == 0
+}
+
+-- One past the last column. Saturates at the largest coordinate.
+task rect_right(r: Rect) -> int {
+    give back geom_clamp_i32(r.x + r.w)
+}
+
+-- One past the last row.
+task rect_bottom(r: Rect) -> int {
+    give back geom_clamp_i32(r.y + r.h)
+}
+
+task rect_area(r: Rect) -> int {
+    give back r.w * r.h
+}
+
+task rect_contains(r: Rect, x: int, y: int) -> bool {
+    give back x >= r.x and x < rect_right(r) and y >= r.y and y < rect_bottom(r)
+}
+
+task rect_eq(a: Rect, b: Rect) -> bool {
+    give back a.x == b.x and a.y == b.y and a.w == b.w and a.h == b.h
+}
+
+task geom_max(a: int, b: int) -> int {
+    if a > b { give back a }
+    give back b
+}
+
+task geom_min(a: int, b: int) -> int {
+    if a < b { give back a }
+    give back b
+}
+
+-- The part both rectangles cover; empty if they do not overlap.
+task rect_intersect(a: Rect, b: Rect) -> Rect {
+    if rect_is_empty(a) or rect_is_empty(b) { give back rect_empty() }
+    give back rect_from_edges(geom_max(a.x, b.x), geom_max(a.y, b.y), geom_min(rect_right(a), rect_right(b)), geom_min(rect_bottom(a), rect_bottom(b)))
+}
+
+-- The smallest rectangle covering both. An empty rectangle contributes nothing.
+task rect_union(a: Rect, b: Rect) -> Rect {
+    if rect_is_empty(a) { give back b }
+    if rect_is_empty(b) { give back a }
+    give back rect_from_edges(geom_min(a.x, b.x), geom_min(a.y, b.y), geom_max(rect_right(a), rect_right(b)), geom_max(rect_bottom(a), rect_bottom(b)))
+}
+
+-- The same rectangle moved by (dx, dy).
+task rect_translated(r: Rect, dx: int, dy: int) -> Rect {
+    give back Rect { x: geom_clamp_i32(r.x + dx), y: geom_clamp_i32(r.y + dy), w: r.w, h: r.h }
+}
+
+-- "x,y wxh", for test messages and logs.
+task rect_text(r: Rect) -> word {
+    give back word_from_int(r.x) + "," + word_from_int(r.y) + " " + word_from_int(r.w) + "x" + word_from_int(r.h)
+}

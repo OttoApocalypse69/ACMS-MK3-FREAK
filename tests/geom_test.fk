@@ -1,0 +1,48 @@
+-- Port of the tests in acms-core/src/geom.rs.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::geom::{Rect, rect, rect_size, rect_empty, rect_from_edges, rect_is_empty, rect_right, rect_bottom, rect_area, rect_contains, rect_intersect, rect_union, rect_translated, rect_text, I32_MAX, I32_MIN, U32_MAX}
+
+task same(label: word, expected: Rect, actual: Rect) -> void {
+    test_assert_word(label, rect_text(expected), rect_text(actual))
+}
+
+task main() {
+    -- extreme_coordinates_saturate_instead_of_overflowing
+    pilot far = rect(I32_MAX - 1, I32_MIN, U32_MAX, 4)
+    test_assert_int("far right", I32_MAX, rect_right(far))
+    test_assert_int("far bottom", I32_MIN + 4, rect_bottom(far))
+    test_assert_int("far translated", I32_MAX, rect_translated(far, 10, -10).x)
+    pilot wide = rect_from_edges(I32_MIN, 0, I32_MAX, 1)
+    test_assert_int("wide width", U32_MAX, wide.w)
+    test_assert("far misses", rect_is_empty(rect_intersect(rect_size(8, 8), far)))
+
+    -- edges_and_containment
+    pilot r = rect(2, 3, 4, 5)
+    test_assert_int("right", 6, rect_right(r))
+    test_assert_int("bottom", 8, rect_bottom(r))
+    test_assert("contains top-left", rect_contains(r, 2, 3))
+    test_assert("contains bottom-right", rect_contains(r, 5, 7))
+    test_assert("right edge outside", not rect_contains(r, 6, 7))
+    test_assert("left of it outside", not rect_contains(r, 1, 3))
+    test_assert_int("area", 20, rect_area(r))
+
+    -- intersect
+    pilot a = rect(0, 0, 10, 10)
+    same("overlap", rect(5, 5, 5, 5), rect_intersect(a, rect(5, 5, 10, 10)))
+    same("overlap negative", rect(0, 0, 2, 2), rect_intersect(a, rect(-5, -5, 7, 7)))
+    same("touching", rect_empty(), rect_intersect(a, rect(10, 0, 5, 5)))
+    same("with empty", rect_empty(), rect_intersect(a, rect_empty()))
+
+    -- union_ignores_empty_rectangles
+    pilot u = rect(0, 0, 2, 2)
+    pilot b = rect(5, -1, 1, 1)
+    same("union", rect(0, -1, 6, 3), rect_union(u, b))
+    same("union with empty", u, rect_union(u, rect(100, 100, 0, 5)))
+    same("empty union", b, rect_union(rect_empty(), b))
+
+    -- from_edges_collapses_inverted_rectangles
+    same("zero width", rect_empty(), rect_from_edges(3, 3, 3, 9))
+    same("inverted", rect_empty(), rect_from_edges(5, 0, 2, 9))
+    same("negative", rect(-2, -2, 3, 2), rect_from_edges(-2, -2, 1, 0))
+    say "geom: ok"
+}

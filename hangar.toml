@@ -9,7 +9,9 @@ license_file = "LICENSE-MIT"
 [modules]
 heap = "src/core/heap.fk"
 color = "src/core/color.fk"
+geom = "src/core/geom.fk"
 
 [tests]
 heap = "tests/heap_test.fk"
 color = "tests/color_test.fk"
+geom = "tests/geom_test.fk"
