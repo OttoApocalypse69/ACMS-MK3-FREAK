@@ -1,0 +1,160 @@
+-- acms::strokebuf: the preview buffer of a stroke, the pixels it has changed so far
+-- without touching the sprite. Port of StrokeBuffer in acms-core/src/stroke.rs.
+--
+-- It covers the whole canvas so that it can be reused from one stroke to the next. A heap
+-- record: the canvas rect, a pixel vector, a touched vector (0/1), the bounds of every
+-- touched pixel (they only ever grow during a stroke), the area that changed since the
+-- last sb_take_dirty, and a journal (0 when off) noting the index of every pixel written.
+use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_free, hp_clone, hp_with_capacity, hp_base, hp_at, hp_put}
+use self::geom::{Rect, rect, rect_empty, rect_union, rect_eq, rect_bottom, rect_area}
+
+pilot SB_CX = 0
+pilot SB_CY = 1
+pilot SB_CW = 2
+pilot SB_CH = 3
+pilot SB_PIXELS = 4
+pilot SB_TOUCHED = 5
+pilot SB_BX = 6
+pilot SB_BY = 7
+pilot SB_BW = 8
+pilot SB_BH = 9
+pilot SB_DX = 10
+pilot SB_DY = 11
+pilot SB_DW = 12
+pilot SB_DH = 13
+pilot SB_JOURNAL = 14
+pilot SB_SIZE = 15
+
+-- An empty buffer for an empty canvas.
+task sb_new() -> int {
+    pilot b = hp_new(SB_SIZE, 0)
+    hp_set(b, SB_PIXELS, hp_new(0, 0))
+    hp_set(b, SB_TOUCHED, hp_new(0, 0))
+    give back b
+}
+
+task sb_free(b: int) -> void {
+    if b <= 0 { give back }
+    hp_free(hp_get(b, SB_PIXELS))
+    hp_free(hp_get(b, SB_TOUCHED))
+    hp_free(hp_get(b, SB_JOURNAL))
+    hp_free(b)
+}
+
+task sb_clone(b: int) -> int {
+    pilot c = hp_new(SB_SIZE, 0)
+    for each i in 0..SB_SIZE { hp_set(c, i, hp_get(b, i)) }
+    hp_set(c, SB_PIXELS, hp_clone(hp_get(b, SB_PIXELS)))
+    hp_set(c, SB_TOUCHED, hp_clone(hp_get(b, SB_TOUCHED)))
+    if hp_get(b, SB_JOURNAL) > 0 { hp_set(c, SB_JOURNAL, hp_clone(hp_get(b, SB_JOURNAL))) }
+    give back c
+}
+
+task sb_canvas(b: int) -> Rect {
+    give back rect(hp_get(b, SB_CX), hp_get(b, SB_CY), hp_get(b, SB_CW), hp_get(b, SB_CH))
+}
+
+task sb_set_rect(b: int, at: int, r: Rect) -> void {
+    hp_set(b, at, r.x)
+    hp_set(b, at + 1, r.y)
+    hp_set(b, at + 2, r.w)
+    hp_set(b, at + 3, r.h)
+}
+
+task sb_rect(b: int, at: int) -> Rect {
+    give back rect(hp_get(b, at), hp_get(b, at + 1), hp_get(b, at + 2), hp_get(b, at + 3))
+}
+
+-- Empties the buffer and sizes it for a canvas.
+task sb_reset(b: int, canvas: Rect) -> void {
+    if rect_eq(canvas, sb_canvas(b)) {
+        -- Same canvas as last time: wipe only what the last stroke used.
+        pilot bounds = sb_rect(b, SB_BX)
+        pilot touched = hp_get(b, SB_TOUCHED)
+        for each y in bounds.y..rect_bottom(bounds) {
+            pilot from = (y - canvas.y) * canvas.w + (bounds.x - canvas.x)
+            for each i in 0..bounds.w { hp_set(touched, from + i, 0) }
+        }
+    } else {
+        sb_set_rect(b, SB_CX, canvas)
+        hp_free(hp_get(b, SB_PIXELS))
+        hp_free(hp_get(b, SB_TOUCHED))
+        hp_set(b, SB_PIXELS, hp_new(rect_area(canvas), 0))
+        hp_set(b, SB_TOUCHED, hp_new(rect_area(canvas), 0))
+    }
+    sb_set_rect(b, SB_BX, rect_empty())
+    sb_set_rect(b, SB_DX, rect_empty())
+    hp_free(hp_get(b, SB_JOURNAL))
+    hp_set(b, SB_JOURNAL, 0)
+}
+
+-- The index of a canvas pixel in the buffer, or -1 off the canvas.
+task sb_index(b: int, x: int, y: int) -> int {
+    pilot cx = x - hp_get(b, SB_CX)
+    pilot cy = y - hp_get(b, SB_CY)
+    pilot w = hp_get(b, SB_CW)
+    if cx < 0 or cy < 0 or cx >= w or cy >= hp_get(b, SB_CH) { give back -1 }
+    give back cy * w + cx
+}
+
+-- The stroke's value for a canvas pixel, or -1 if the stroke has not touched it.
+task sb_get(b: int, x: int, y: int) -> int {
+    pilot i = sb_index(b, x, y)
+    if i < 0 or hp_get(hp_get(b, SB_TOUCHED), i) == 0 { give back -1 }
+    give back hp_get(hp_get(b, SB_PIXELS), i)
+}
+
+-- An area containing everything the stroke has touched so far.
+task sb_bounds(b: int) -> Rect {
+    give back sb_rect(b, SB_BX)
+}
+
+-- The area that changed since the last call.
+task sb_take_dirty(b: int) -> Rect {
+    pilot d = sb_rect(b, SB_DX)
+    sb_set_rect(b, SB_DX, rect_empty())
+    give back d
+}
+
+-- Whether this pixel can still be written: it is on the canvas and not yet touched.
+task sb_is_free(b: int, x: int, y: int) -> bool {
+    pilot i = sb_index(b, x, y)
+    give back i >= 0 and hp_get(hp_get(b, SB_TOUCHED), i) == 0
+}
+
+task sb_put(b: int, x: int, y: int, c: int) -> void {
+    pilot i = sb_index(b, x, y)
+    if i < 0 { give back }
+    hp_set(hp_get(b, SB_PIXELS), i, c)
+    hp_set(hp_get(b, SB_TOUCHED), i, 1)
+    pilot pixel = rect(x, y, 1, 1)
+    sb_set_rect(b, SB_BX, rect_union(sb_rect(b, SB_BX), pixel))
+    sb_set_rect(b, SB_DX, rect_union(sb_rect(b, SB_DX), pixel))
+    pilot journal = hp_get(b, SB_JOURNAL)
+    if journal > 0 { hp_push(journal, i) }
+}
+
+-- Starts noting every pixel written, dropping any earlier notes.
+task sb_journal_begin(b: int) -> void {
+    hp_free(hp_get(b, SB_JOURNAL))
+    hp_set(b, SB_JOURNAL, hp_with_capacity(64))
+}
+
+-- Stops noting and gives back the notes (a vector of indices; 0 if none were kept).
+task sb_journal_take(b: int) -> int {
+    pilot j = hp_get(b, SB_JOURNAL)
+    hp_set(b, SB_JOURNAL, 0)
+    give back j
+}
+
+-- Makes pixels untouched again, as if the stroke had never reached them.
+task sb_take_back(b: int, indices: int) -> void {
+    pilot w = hp_get(b, SB_CW)
+    pilot touched = hp_get(b, SB_TOUCHED)
+    for each k in 0..hp_len(indices) {
+        pilot i = hp_get(indices, k)
+        hp_set(touched, i, 0)
+        pilot pixel = rect(hp_get(b, SB_CX) + i % w, hp_get(b, SB_CY) + i / w, 1, 1)
+        sb_set_rect(b, SB_DX, rect_union(sb_rect(b, SB_DX), pixel))
+    }
+}
