@@ -1,0 +1,13 @@
+[project]
+name = "acms"
+version = "0.1.0"
+kind = "lib"
+description = "ACMS mk3, the pixel art editor, rebuilt in pure FREAK."
+readme = "README.md"
+license_file = "LICENSE-MIT"
+
+[modules]
+heap = "src/core/heap.fk"
+
+[tests]
+heap = "tests/heap_test.fk"
