@@ -1,0 +1,73 @@
+-- Port of the tests in acms-core/src/tiles.rs.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::heap::{hp_get, hp_len, hp_new}
+use self::image::{Image, img_filled, img_new, img_get, img_equal}
+use self::tiles::{tileset_new, tileset_len, tileset_tile, tileset_find, tileset_push, tileset_tidy, tileset_tile_height, tileset_atlas, tileset_atlas_columns, tileset_fill_from_atlas, tileset_equal, grid_new, grid_set, grid_get, grid_is_empty, grid_render, grid_renumber, grid_cell, MAX_TILE_SIZE}
+
+pilot RED = 0xFF0000FF
+pilot BLUE = 0x0000FFFF
+
+task solid(c: int) -> Image {
+    give back img_filled(2, 2, c)
+}
+
+task test_set() -> int {
+    pilot t = tileset_new(1, "Test", 2, 2)
+    tileset_push(t, solid(RED))
+    tileset_push(t, solid(BLUE))
+    give back t
+}
+
+task main() {
+    -- tiles_are_numbered_from_one
+    pilot t = test_set()
+    test_assert_int("len", 2, tileset_len(t))
+    test_assert_int("tile 0 is none", 0, tileset_tile(t, 0).px)
+    test_assert("tile 1", img_equal(tileset_tile(t, 1), solid(RED)))
+    test_assert_int("tile 3 is none", 0, tileset_tile(t, 3).px)
+    test_assert_int("find", 2, tileset_find(t, solid(BLUE)))
+    test_assert_int("find missing", 0, tileset_find(t, img_new(2, 2)))
+    test_assert_int("tile size clamped", MAX_TILE_SIZE, tileset_tile_height(tileset_new(1, "x", 0, 9999)))
+
+    -- tidying_merges_duplicates_and_drops_empty_tiles
+    pilot u = test_set()
+    tileset_push(u, img_new(2, 2))
+    tileset_push(u, solid(RED))
+    tileset_push(u, solid(0xFFFFFFFF))
+    pilot renumber = tileset_tidy(u)
+    pilot mut text = ""
+    for each i in 0..hp_len(renumber) { text = text + word_from_int(hp_get(renumber, i)) }
+    test_assert_word("renumber", "012013", text)
+    test_assert_int("tidied len", 3, tileset_len(u))
+    test_assert("tile 3 white", img_equal(tileset_tile(u, 3), solid(0xFFFFFFFF)))
+    pilot g = grid_new(3, 1)
+    grid_set(g, 0, 0, 4)
+    grid_set(g, 1, 0, 3)
+    grid_set(g, 2, 0, 5)
+    grid_renumber(g, renumber)
+    test_assert("renumbered", grid_cell(g, 0) == 1 and grid_cell(g, 1) == 0 and grid_cell(g, 2) == 3)
+
+    -- a_grid_renders_its_tiles_and_an_atlas_round_trips
+    pilot s = test_set()
+    pilot grid = grid_new(3, 2)
+    test_assert("empty grid", grid_is_empty(grid))
+    grid_set(grid, 0, 0, 1)
+    grid_set(grid, 2, 1, 2)
+    grid_set(grid, 1, 1, 9)
+    grid_set(grid, 7, 7, 1)
+    pilot img = grid_render(grid, s)
+    test_assert("render size", img.w == 6 and img.h == 4)
+    test_assert_int("red tile", RED, img_get(img, 1, 1))
+    test_assert_int("blue tile", BLUE, img_get(img, 5, 3))
+    test_assert_int("unknown tile shows nothing", 0, img_get(img, 2, 2))
+    test_assert("grid get", grid_get(grid, 2, 1) == 2 and grid_get(grid, 9, 9) == 0)
+    test_assert_int("atlas columns", 2, tileset_atlas_columns(s))
+    pilot atlas = tileset_atlas(s, 1)
+    test_assert("atlas size", atlas.w == 2 and atlas.h == 4)
+    pilot back = tileset_new(1, "Test", 2, 2)
+    tileset_fill_from_atlas(back, atlas, 2, 1)
+    test_assert("atlas round trip", tileset_equal(back, s))
+    pilot empty = tileset_new(2, "Empty", 4, 4)
+    test_assert_int("empty atlas", 12, tileset_atlas(empty, 3).w)
+    say "tiles: ok"
+}

@@ -1,0 +1,394 @@
+-- acms::tiles: tilesets, tile grids and slices. Port of acms-core/src/tiles.rs.
+--
+-- A tilemap layer does not own pixels: each of its cels is a grid of tile numbers, and
+-- what is seen is drawn from the tileset. Tile number 0 is "no tile"; the tiles of a set
+-- are numbered from 1.
+--
+-- A tileset is a heap record [id, name, tile_w, tile_h, tiles], where tiles is a heap
+-- vector of picture handles (each tile_w x tile_h, shared with hp_retain). A grid is a
+-- heap vector [w, h, cells...].
+use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_free, hp_retain, hp_release, hp_unique, hp_equal, hp_clone, hp_with_capacity, hp_base, hp_at}
+use self::table::{wt_new, wt_get, wt_clone, wt_free}
+use self::geom::{Rect, rect, rect_is_empty}
+use self::image::{Image, img_new, img_crop, img_blit, img_content_bounds, img_equal, img_get, img_set}
+
+-- Largest side of a tile.
+pilot MAX_TILE_SIZE = 256
+-- Most tiles a tileset can have.
+pilot MAX_TILES = 65536
+
+pilot TS_ID = 0
+pilot TS_NAME = 1
+pilot TS_TW = 2
+pilot TS_TH = 3
+pilot TS_TILES = 4
+
+task tiles_clamp(v: int, lo: int, hi: int) -> int {
+    if v < lo { give back lo }
+    if v > hi { give back hi }
+    give back v
+}
+
+-- An empty tileset. The tile size is clamped to 1..=MAX_TILE_SIZE.
+task tileset_new(id: int, name: word, tw: int, th: int) -> int {
+    pilot t = hp_new(5, 0)
+    hp_set(t, TS_ID, id)
+    hp_set(t, TS_NAME, wt_new(name))
+    hp_set(t, TS_TW, tiles_clamp(tw, 1, MAX_TILE_SIZE))
+    hp_set(t, TS_TH, tiles_clamp(th, 1, MAX_TILE_SIZE))
+    hp_set(t, TS_TILES, hp_with_capacity(8))
+    give back t
+}
+
+task tileset_id(t: int) -> int {
+    give back hp_get(t, TS_ID)
+}
+
+task tileset_name(t: int) -> word {
+    give back wt_get(hp_get(t, TS_NAME))
+}
+
+task tileset_tile_width(t: int) -> int {
+    give back hp_get(t, TS_TW)
+}
+
+task tileset_tile_height(t: int) -> int {
+    give back hp_get(t, TS_TH)
+}
+
+-- How many tiles there are; also the highest tile number.
+task tileset_len(t: int) -> int {
+    give back hp_len(hp_get(t, TS_TILES))
+}
+
+-- A copy that shares the tile pictures, like cloning a Vec<Arc<Image>>.
+task tileset_clone(t: int) -> int {
+    pilot c = hp_new(5, 0)
+    hp_set(c, TS_ID, hp_get(t, TS_ID))
+    hp_set(c, TS_NAME, wt_clone(hp_get(t, TS_NAME)))
+    hp_set(c, TS_TW, hp_get(t, TS_TW))
+    hp_set(c, TS_TH, hp_get(t, TS_TH))
+    pilot tiles = hp_clone(hp_get(t, TS_TILES))
+    for each i in 0..hp_len(tiles) { hp_retain(hp_get(tiles, i)) }
+    hp_set(c, TS_TILES, tiles)
+    give back c
+}
+
+task tileset_free(t: int) -> void {
+    if t <= 0 { give back }
+    pilot tiles = hp_get(t, TS_TILES)
+    for each i in 0..hp_len(tiles) { hp_release(hp_get(tiles, i)) }
+    hp_free(tiles)
+    wt_free(hp_get(t, TS_NAME))
+    hp_free(t)
+}
+
+-- The picture of a tile; the none image (px 0) for 0 and for numbers past the end.
+task tileset_tile(t: int, number: int) -> Image {
+    pilot tiles = hp_get(t, TS_TILES)
+    if number < 1 or number > hp_len(tiles) { give back Image { w: 0, h: 0, px: 0 } }
+    give back Image { w: hp_get(t, TS_TW), h: hp_get(t, TS_TH), px: hp_get(tiles, number - 1) }
+}
+
+-- The number of the tile that looks exactly like `picture`, or 0.
+task tileset_find(t: int, picture: Image) -> int {
+    pilot tiles = hp_get(t, TS_TILES)
+    if picture.w != hp_get(t, TS_TW) or picture.h != hp_get(t, TS_TH) { give back 0 }
+    for each i in 0..hp_len(tiles) {
+        if hp_equal(hp_get(tiles, i), picture.px) { give back i + 1 }
+    }
+    give back 0
+}
+
+-- Adds a tile (taking over the picture) and returns its number.
+task tileset_push(t: int, picture: Image) -> int {
+    pilot tiles = hp_get(t, TS_TILES)
+    hp_push(tiles, picture.px)
+    give back hp_len(tiles)
+}
+
+-- A tile picture this tileset alone holds, ready to be changed (Arc::make_mut).
+task tileset_tile_mut(t: int, number: int) -> Image {
+    pilot tiles = hp_get(t, TS_TILES)
+    if number < 1 or number > hp_len(tiles) { give back Image { w: 0, h: 0, px: 0 } }
+    pilot px = hp_unique(hp_get(tiles, number - 1))
+    hp_set(tiles, number - 1, px)
+    give back Image { w: hp_get(t, TS_TW), h: hp_get(t, TS_TH), px: px }
+}
+
+-- A tileset cut out of a picture of its tiles laid out in rows of `columns`.
+task tileset_fill_from_atlas(t: int, atlas: Image, count: int, columns: int) -> void {
+    pilot mut cols = columns
+    if cols < 1 { cols = 1 }
+    pilot tw = hp_get(t, TS_TW)
+    pilot th = hp_get(t, TS_TH)
+    pilot tiles = hp_get(t, TS_TILES)
+    for each i in 0..hp_len(tiles) { hp_release(hp_get(tiles, i)) }
+    pilot fresh = hp_with_capacity(count)
+    for each index in 0..count {
+        pilot x = (index % cols) * tw
+        pilot y = (index / cols) * th
+        hp_push(fresh, img_crop(atlas, rect(x, y, tw, th)).px)
+    }
+    hp_free(tiles)
+    hp_set(t, TS_TILES, fresh)
+}
+
+-- Takes out tiles that have nothing in them and tiles that look like an earlier one.
+-- Returns what each old tile number has become, as a heap vector (index 0 stays 0).
+task tileset_tidy(t: int) -> int {
+    pilot tiles = hp_get(t, TS_TILES)
+    pilot tw = hp_get(t, TS_TW)
+    pilot th = hp_get(t, TS_TH)
+    pilot kept = hp_with_capacity(hp_len(tiles))
+    pilot renumber = hp_new(1, 0)
+    for each i in 0..hp_len(tiles) {
+        pilot px = hp_get(tiles, i)
+        pilot pic = Image { w: tw, h: th, px: px }
+        pilot mut number = 0
+        if rect_is_empty(img_content_bounds(pic)) {
+            hp_release(px)
+        } else {
+            pilot mut same = -1
+            for each k in 0..hp_len(kept) {
+                if same < 0 and hp_equal(hp_get(kept, k), px) { same = k }
+            }
+            if same >= 0 {
+                number = same + 1
+                hp_release(px)
+            } else {
+                hp_push(kept, px)
+                number = hp_len(kept)
+            }
+        }
+        hp_push(renumber, number)
+    }
+    hp_free(tiles)
+    hp_set(t, TS_TILES, kept)
+    give back renumber
+}
+
+task tiles_div_ceil(a: int, b: int) -> int {
+    give back (a + b - 1) / b
+}
+
+-- The width of the atlas with `columns` tiles to a row, without making it.
+task tileset_atlas_width(t: int, columns: int) -> int {
+    pilot mut cols = columns
+    if cols < 1 { cols = 1 }
+    give back cols * hp_get(t, TS_TW)
+}
+
+-- The height of the atlas with `columns` tiles to a row.
+task tileset_atlas_height(t: int, columns: int) -> int {
+    pilot mut cols = columns
+    if cols < 1 { cols = 1 }
+    pilot mut rows = tiles_div_ceil(tileset_len(t), cols)
+    if rows < 1 { rows = 1 }
+    give back rows * hp_get(t, TS_TH)
+}
+
+-- How many tiles are in a row of an atlas that is about square.
+task tileset_atlas_columns(t: int) -> int {
+    pilot n = tileset_len(t)
+    pilot mut c = 1
+    while c * c < n { c = c + 1 }
+    give back c
+}
+
+-- All tiles in one picture, `columns` to a row, in order. A set without tiles gives a
+-- picture of one empty tile.
+task tileset_atlas(t: int, columns: int) -> Image {
+    pilot mut cols = columns
+    if cols < 1 { cols = 1 }
+    pilot img = img_new(tileset_atlas_width(t, cols), tileset_atlas_height(t, cols))
+    pilot tw = hp_get(t, TS_TW)
+    pilot th = hp_get(t, TS_TH)
+    for each index in 0..tileset_len(t) {
+        img_blit(img, tileset_tile(t, index + 1), (index % cols) * tw, (index / cols) * th)
+    }
+    give back img
+}
+
+task tileset_equal(a: int, b: int) -> bool {
+    if hp_get(a, TS_ID) != hp_get(b, TS_ID) or tileset_name(a) != tileset_name(b) { give back false }
+    if hp_get(a, TS_TW) != hp_get(b, TS_TW) or hp_get(a, TS_TH) != hp_get(b, TS_TH) { give back false }
+    pilot ta = hp_get(a, TS_TILES)
+    pilot tb = hp_get(b, TS_TILES)
+    if hp_len(ta) != hp_len(tb) { give back false }
+    for each i in 0..hp_len(ta) {
+        if not hp_equal(hp_get(ta, i), hp_get(tb, i)) { give back false }
+    }
+    give back true
+}
+
+-- Grids: which tile is in each cell of a tilemap cel.
+task grid_new(w: int, h: int) -> int {
+    pilot g = hp_new(2 + w * h, 0)
+    hp_set(g, 0, w)
+    hp_set(g, 1, h)
+    give back g
+}
+
+task grid_width(g: int) -> int {
+    give back hp_get(g, 0)
+}
+
+task grid_height(g: int) -> int {
+    give back hp_get(g, 1)
+}
+
+-- The tile in a cell; 0 outside the grid.
+task grid_get(g: int, x: int, y: int) -> int {
+    pilot w = hp_get(g, 0)
+    if x < 0 or y < 0 or x >= w or y >= hp_get(g, 1) { give back 0 }
+    give back hp_get(g, 2 + y * w + x)
+}
+
+task grid_set(g: int, x: int, y: int, tile: int) -> void {
+    pilot w = hp_get(g, 0)
+    if x < 0 or y < 0 or x >= w or y >= hp_get(g, 1) { give back }
+    hp_set(g, 2 + y * w + x, tile)
+}
+
+-- The tile numbers, row by row: cell i is grid_cell(g, i).
+task grid_cell(g: int, i: int) -> int {
+    give back hp_get(g, 2 + i)
+}
+
+task grid_cell_count(g: int) -> int {
+    give back hp_get(g, 0) * hp_get(g, 1)
+}
+
+task grid_is_empty(g: int) -> bool {
+    for each i in 0..grid_cell_count(g) {
+        if hp_get(g, 2 + i) != 0 { give back false }
+    }
+    give back true
+}
+
+-- Applies a renumbering from tileset_tidy.
+task grid_renumber(g: int, renumber: int) -> void {
+    for each i in 0..grid_cell_count(g) {
+        pilot old = hp_get(g, 2 + i)
+        pilot mut new = 0
+        if old >= 0 and old < hp_len(renumber) { new = hp_get(renumber, old) }
+        hp_set(g, 2 + i, new)
+    }
+}
+
+task grid_equal(a: int, b: int) -> bool {
+    give back hp_equal(a, b)
+}
+
+-- What the grid looks like with the tiles of `tileset`: an image of w x h tiles.
+task grid_render(g: int, t: int) -> Image {
+    pilot tw = tileset_tile_width(t)
+    pilot th = tileset_tile_height(t)
+    pilot gw = grid_width(g)
+    pilot gh = grid_height(g)
+    pilot img = img_new(gw * tw, gh * th)
+    for each y in 0..gh {
+        for each x in 0..gw {
+            pilot tile = tileset_tile(t, grid_get(g, x, y))
+            if tile.px != 0 { img_blit(img, tile, x * tw, y * th) }
+        }
+    }
+    give back img
+}
+
+-- Slices: a named rectangle of the sprite, for a game engine to cut out (a button, a
+-- hitbox), with an optional 9-slice centre and pivot, both relative to the rect's corner.
+-- A slice is a heap record [name, x, y, w, h, has_center, cx, cy, cw, ch, has_pivot, px,
+-- py, color].
+pilot SL_NAME = 0
+pilot SL_RECT = 1
+pilot SL_HAS_CENTER = 5
+pilot SL_CENTER = 6
+pilot SL_HAS_PIVOT = 10
+pilot SL_PIVOT = 11
+pilot SL_COLOR = 13
+
+task slice_new(name: word, r: Rect, color: int) -> int {
+    pilot s = hp_new(14, 0)
+    hp_set(s, SL_NAME, wt_new(name))
+    slice_set_rect(s, r)
+    hp_set(s, SL_COLOR, color)
+    give back s
+}
+
+task slice_name(s: int) -> word {
+    give back wt_get(hp_get(s, SL_NAME))
+}
+
+task slice_rect(s: int) -> Rect {
+    give back rect(hp_get(s, 1), hp_get(s, 2), hp_get(s, 3), hp_get(s, 4))
+}
+
+task slice_set_rect(s: int, r: Rect) -> void {
+    hp_set(s, 1, r.x)
+    hp_set(s, 2, r.y)
+    hp_set(s, 3, r.w)
+    hp_set(s, 4, r.h)
+}
+
+task slice_has_center(s: int) -> bool {
+    give back hp_get(s, SL_HAS_CENTER) != 0
+}
+
+task slice_center(s: int) -> Rect {
+    give back rect(hp_get(s, 6), hp_get(s, 7), hp_get(s, 8), hp_get(s, 9))
+}
+
+task slice_set_center(s: int, has: bool, r: Rect) -> void {
+    if has { hp_set(s, SL_HAS_CENTER, 1) } else { hp_set(s, SL_HAS_CENTER, 0) }
+    hp_set(s, 6, r.x)
+    hp_set(s, 7, r.y)
+    hp_set(s, 8, r.w)
+    hp_set(s, 9, r.h)
+}
+
+task slice_has_pivot(s: int) -> bool {
+    give back hp_get(s, SL_HAS_PIVOT) != 0
+}
+
+task slice_pivot_x(s: int) -> int {
+    give back hp_get(s, 11)
+}
+
+task slice_pivot_y(s: int) -> int {
+    give back hp_get(s, 12)
+}
+
+task slice_set_pivot(s: int, has: bool, x: int, y: int) -> void {
+    if has { hp_set(s, SL_HAS_PIVOT, 1) } else { hp_set(s, SL_HAS_PIVOT, 0) }
+    hp_set(s, 11, x)
+    hp_set(s, 12, y)
+}
+
+task slice_color(s: int) -> int {
+    give back hp_get(s, SL_COLOR)
+}
+
+task slice_set_color(s: int, c: int) -> void {
+    hp_set(s, SL_COLOR, c)
+}
+
+task slice_clone(s: int) -> int {
+    pilot c = hp_clone(s)
+    hp_set(c, SL_NAME, wt_clone(hp_get(s, SL_NAME)))
+    give back c
+}
+
+task slice_free(s: int) -> void {
+    wt_free(hp_get(s, SL_NAME))
+    hp_free(s)
+}
+
+task slice_equal(a: int, b: int) -> bool {
+    if slice_name(a) != slice_name(b) { give back false }
+    for each i in 1..14 {
+        if hp_get(a, i) != hp_get(b, i) { give back false }
+    }
+    give back true
+}
