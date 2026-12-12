@@ -1,0 +1,526 @@
+-- acms::palette: the palette of a sprite and the tools that make new ones. Port of the
+-- Palette type in acms-core/src/sprite.rs and of acms-core/src/palette.rs.
+--
+-- A palette is a heap record [colors, names, ramps]: colors is a vector of packed colours,
+-- names a vector of word-table handles (0 = no name) of the same length, and ramps a
+-- vector of ramp handles, each ramp a vector of colours. Every tool returns a new palette
+-- that the caller owns and gives back with pal_free.
+use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_free, hp_clone, hp_equal, hp_with_capacity, hp_remove, hp_insert, hp_find}
+use self::table::{wt_new, wt_get, wt_clone, wt_free, im_new, im_has, im_put, im_free}
+use self::color::{rgb, rgba, color_r, color_g, color_b, color_a, color_normalized}
+use self::image::{Image, img_get}
+
+-- Most colours a palette is given when it is made from a picture or a file.
+pilot MAX_PALETTE_COLORS = 256
+-- Most colours a generated ramp can have.
+pilot MAX_RAMP_STEPS = 32
+-- Most ramps a palette can have.
+pilot MAX_RAMPS = 256
+
+-- Why a ramp could not be added (pal_with_ramp gives these back negated).
+pilot RAMP_TOO_FEW_COLORS = 1
+pilot RAMP_TOO_MANY_COLORS = 2
+pilot RAMP_TOO_MANY_RAMPS = 3
+
+pilot SORT_HUE = 0
+pilot SORT_BRIGHTNESS = 1
+
+pilot PAL_COLORS = 0
+pilot PAL_NAMES = 1
+pilot PAL_RAMPS = 2
+
+-- Whether the last pal_from_image met more colours than fit.
+pilot mut pal_last_more = false
+
+-- An empty palette.
+task pal_new() -> int {
+    pilot p = hp_new(3, 0)
+    hp_set(p, PAL_COLORS, hp_with_capacity(32))
+    hp_set(p, PAL_NAMES, hp_with_capacity(32))
+    hp_set(p, PAL_RAMPS, hp_with_capacity(4))
+    give back p
+}
+
+-- A palette of these colours (a vector, copied), without names or ramps.
+task pal_from_colors(colors: int) -> int {
+    pilot p = pal_new()
+    for each i in 0..hp_len(colors) { pal_push(p, hp_get(colors, i), 0) }
+    give back p
+}
+
+-- Adds an entry at the end. The palette takes over the name handle.
+task pal_push(p: int, c: int, name: int) -> void {
+    hp_push(hp_get(p, PAL_COLORS), c)
+    hp_push(hp_get(p, PAL_NAMES), name)
+}
+
+-- Adds a named entry at the end.
+task pal_push_named(p: int, c: int, name: word) -> void {
+    pal_push(p, c, wt_new(name))
+}
+
+-- Adds a ramp, which the palette takes over. A ramp with fewer than two colours is dropped.
+task pal_push_ramp(p: int, ramp: int) -> void {
+    if hp_len(ramp) < 2 {
+        hp_free(ramp)
+        give back
+    }
+    hp_push(hp_get(p, PAL_RAMPS), ramp)
+}
+
+task pal_len(p: int) -> int {
+    give back hp_len(hp_get(p, PAL_COLORS))
+}
+
+task pal_is_empty(p: int) -> bool {
+    give back pal_len(p) == 0
+}
+
+task pal_color(p: int, i: int) -> int {
+    give back hp_get(hp_get(p, PAL_COLORS), i)
+}
+
+-- The vector of colours, owned by the palette.
+task pal_colors(p: int) -> int {
+    give back hp_get(p, PAL_COLORS)
+}
+
+task pal_has_name(p: int, i: int) -> bool {
+    give back hp_get(hp_get(p, PAL_NAMES), i) > 0
+}
+
+-- The name of an entry; "" when it has none.
+task pal_name(p: int, i: int) -> word {
+    give back wt_get(hp_get(hp_get(p, PAL_NAMES), i))
+}
+
+task pal_contains(p: int, c: int) -> bool {
+    give back hp_find(hp_get(p, PAL_COLORS), c) >= 0
+}
+
+task pal_ramp_count(p: int) -> int {
+    give back hp_len(hp_get(p, PAL_RAMPS))
+}
+
+-- A ramp (a vector of colours), owned by the palette.
+task pal_ramp(p: int, i: int) -> int {
+    give back hp_get(hp_get(p, PAL_RAMPS), i)
+}
+
+task pal_clone(p: int) -> int {
+    pilot q = hp_new(3, 0)
+    hp_set(q, PAL_COLORS, hp_clone(hp_get(p, PAL_COLORS)))
+    pilot names = hp_get(p, PAL_NAMES)
+    pilot copied = hp_with_capacity(hp_len(names) + 1)
+    for each i in 0..hp_len(names) { hp_push(copied, wt_clone(hp_get(names, i))) }
+    hp_set(q, PAL_NAMES, copied)
+    pilot ramps = hp_get(p, PAL_RAMPS)
+    pilot rcopy = hp_with_capacity(hp_len(ramps) + 1)
+    for each i in 0..hp_len(ramps) { hp_push(rcopy, hp_clone(hp_get(ramps, i))) }
+    hp_set(q, PAL_RAMPS, rcopy)
+    give back q
+}
+
+task pal_free(p: int) -> void {
+    if p <= 0 { give back }
+    pilot names = hp_get(p, PAL_NAMES)
+    for each i in 0..hp_len(names) { wt_free(hp_get(names, i)) }
+    hp_free(names)
+    pilot ramps = hp_get(p, PAL_RAMPS)
+    for each i in 0..hp_len(ramps) { hp_free(hp_get(ramps, i)) }
+    hp_free(ramps)
+    hp_free(hp_get(p, PAL_COLORS))
+    hp_free(p)
+}
+
+task pal_equal(a: int, b: int) -> bool {
+    if not hp_equal(hp_get(a, PAL_COLORS), hp_get(b, PAL_COLORS)) { give back false }
+    for each i in 0..pal_len(a) {
+        if pal_has_name(a, i) != pal_has_name(b, i) { give back false }
+        if pal_name(a, i) != pal_name(b, i) { give back false }
+    }
+    if pal_ramp_count(a) != pal_ramp_count(b) { give back false }
+    for each i in 0..pal_ramp_count(a) {
+        if not hp_equal(pal_ramp(a, i), pal_ramp(b, i)) { give back false }
+    }
+    give back true
+}
+
+-- A copy of the ramps of a palette, as a vector of ramp handles.
+task pal_copy_ramps(p: int) -> int {
+    pilot ramps = hp_get(p, PAL_RAMPS)
+    pilot out = hp_with_capacity(hp_len(ramps) + 1)
+    for each i in 0..hp_len(ramps) { hp_push(out, hp_clone(hp_get(ramps, i))) }
+    give back out
+}
+
+-- Gives a palette these ramps (a vector of ramp handles, taken over), dropping short ones.
+task pal_set_ramps(p: int, ramps: int) -> void {
+    pilot old = hp_get(p, PAL_RAMPS)
+    for each i in 0..hp_len(old) { hp_free(hp_get(old, i)) }
+    hp_free(old)
+    hp_set(p, PAL_RAMPS, hp_with_capacity(hp_len(ramps) + 1))
+    for each i in 0..hp_len(ramps) { pal_push_ramp(p, hp_get(ramps, i)) }
+    hp_free(ramps)
+}
+
+-- The palette new sprites start with: seven neutrals, then three shades each of eight
+-- hues, then a brown.
+task pal_default() -> int {
+    pilot p = pal_new()
+    pal_push(p, rgb(0x00, 0x00, 0x00), 0)
+    pal_push(p, rgb(0x1D, 0x1F, 0x27), 0)
+    pal_push(p, rgb(0x3B, 0x3F, 0x4C), 0)
+    pal_push(p, rgb(0x66, 0x6C, 0x7A), 0)
+    pal_push(p, rgb(0x9A, 0xA1, 0xAE), 0)
+    pal_push(p, rgb(0xCD, 0xD2, 0xDA), 0)
+    pal_push(p, rgb(0xFF, 0xFF, 0xFF), 0)
+    -- red
+    pal_push(p, rgb(0x6E, 0x1A, 0x2B), 0)
+    pal_push(p, rgb(0xC2, 0x29, 0x3A), 0)
+    pal_push(p, rgb(0xF0, 0x60, 0x5D), 0)
+    -- orange
+    pal_push(p, rgb(0x9C, 0x4A, 0x1A), 0)
+    pal_push(p, rgb(0xE8, 0x85, 0x2B), 0)
+    pal_push(p, rgb(0xF7, 0xB7, 0x6B), 0)
+    -- yellow
+    pal_push(p, rgb(0xB5, 0x8A, 0x12), 0)
+    pal_push(p, rgb(0xF2, 0xCE, 0x3B), 0)
+    pal_push(p, rgb(0xFA, 0xE8, 0x9A), 0)
+    -- green
+    pal_push(p, rgb(0x1F, 0x6B, 0x3A), 0)
+    pal_push(p, rgb(0x3F, 0xA3, 0x4D), 0)
+    pal_push(p, rgb(0x9B, 0xD8, 0x6B), 0)
+    -- teal
+    pal_push(p, rgb(0x14, 0x59, 0x6B), 0)
+    pal_push(p, rgb(0x2A, 0x9D, 0x9C), 0)
+    pal_push(p, rgb(0x7F, 0xD8, 0xC4), 0)
+    -- blue
+    pal_push(p, rgb(0x1E, 0x3A, 0x8A), 0)
+    pal_push(p, rgb(0x3B, 0x6F, 0xE0), 0)
+    pal_push(p, rgb(0x7F, 0xB2, 0xF5), 0)
+    -- purple
+    pal_push(p, rgb(0x4A, 0x2A, 0x7A), 0)
+    pal_push(p, rgb(0x8A, 0x4F, 0xD0), 0)
+    pal_push(p, rgb(0xC4, 0x9B, 0xF0), 0)
+    -- pink
+    pal_push(p, rgb(0x8A, 0x2A, 0x6B), 0)
+    pal_push(p, rgb(0xD9, 0x52, 0x9E), 0)
+    pal_push(p, rgb(0xF5, 0xA3, 0xCC), 0)
+    -- brown
+    pal_push(p, rgb(0x4A, 0x2E, 0x1F), 0)
+    give back p
+}
+
+-- How bright a colour looks, from 0 to 255 000.
+task brightness(c: int) -> int {
+    give back 299 * color_r(c) + 587 * color_g(c) + 114 * color_b(c)
+}
+
+-- The hue of a colour in degrees (0 to 359), or -1 for a grey.
+task hue(c: int) -> int {
+    pilot r = color_r(c)
+    pilot g = color_g(c)
+    pilot b = color_b(c)
+    pilot mut top = r
+    if g > top { top = g }
+    if b > top { top = b }
+    pilot mut low = r
+    if g < low { low = g }
+    if b < low { low = b }
+    pilot spread = top - low
+    if spread == 0 { give back -1 }
+    -- Sixty degrees per sector of the colour wheel, worked out in whole numbers.
+    pilot mut degrees = 0
+    if top == r {
+        degrees = 60 * (g - b) / spread
+    } else if top == g {
+        degrees = 120 + 60 * (b - r) / spread
+    } else {
+        degrees = 240 + 60 * (r - g) / spread
+    }
+    pilot m = degrees % 360
+    if m < 0 { give back m + 360 }
+    give back m
+}
+
+-- The order (a vector of positions) that sorts `keys` from low to high, keeping equal keys
+-- in the order they were in: a bottom-up merge sort.
+task pal_stable_order(keys: int) -> int {
+    pilot n = hp_len(keys)
+    pilot mut order = hp_new(n, 0)
+    for each i in 0..n { hp_set(order, i, i) }
+    pilot mut spare = hp_new(n, 0)
+    pilot mut width = 1
+    while width < n {
+        pilot mut lo = 0
+        while lo < n {
+            pilot mid = pal_min(lo + width, n)
+            pilot hi = pal_min(lo + width * 2, n)
+            pilot mut a = lo
+            pilot mut b = mid
+            pilot mut k = lo
+            while k < hi {
+                pilot take_a = a < mid and (b >= hi or hp_get(keys, hp_get(order, a)) <= hp_get(keys, hp_get(order, b)))
+                if take_a {
+                    hp_set(spare, k, hp_get(order, a))
+                    a = a + 1
+                } else {
+                    hp_set(spare, k, hp_get(order, b))
+                    b = b + 1
+                }
+                k = k + 1
+            }
+            lo = hi
+        }
+        pilot t = order
+        order = spare
+        spare = t
+        width = width * 2
+    }
+    hp_free(spare)
+    give back order
+}
+
+task pal_min(a: int, b: int) -> int {
+    if a < b { give back a }
+    give back b
+}
+
+-- The palette with its colours in another order (SORT_HUE or SORT_BRIGHTNESS). Ramps keep
+-- their own order. Colours that compare equal stay in the order the user had them.
+task pal_sorted(p: int, key: int) -> int {
+    pilot n = pal_len(p)
+    pilot keys = hp_new(n, 0)
+    for each i in 0..n {
+        pilot c = pal_color(p, i)
+        if key == SORT_BRIGHTNESS {
+            hp_set(keys, i, brightness(c))
+        } else {
+            -- Greys first, then around the colour wheel; within a hue from dark to light.
+            pilot h = hue(c)
+            pilot mut k = brightness(c)
+            if h >= 0 { k = k + (1 << 40) + h * (1 << 20) }
+            hp_set(keys, i, k)
+        }
+    }
+    pilot order = pal_stable_order(keys)
+    pilot q = pal_new()
+    for each i in 0..n {
+        pilot at = hp_get(order, i)
+        pal_push(q, pal_color(p, at), wt_clone(hp_get(hp_get(p, PAL_NAMES), at)))
+    }
+    hp_free(order)
+    hp_free(keys)
+    pal_set_ramps(q, pal_copy_ramps(p))
+    give back q
+}
+
+task pal_signum(v: int) -> int {
+    if v > 0 { give back 1 }
+    if v < 0 { give back -1 }
+    give back 0
+}
+
+-- One channel `step` steps of `last` from a to b, rounded to the nearest whole value.
+task pal_mix(a: int, b: int, step: int, last: int) -> int {
+    give back a + ((b - a) * step * 2 + last * pal_signum(b - a)) / (2 * last)
+}
+
+-- `steps` colours evenly spaced from `from` to `to`, both included, as a vector. `steps` is
+-- clamped to 2..=MAX_RAMP_STEPS.
+task ramp_between(from: int, to: int, steps: int) -> int {
+    pilot mut n = steps
+    if n < 2 { n = 2 }
+    if n > MAX_RAMP_STEPS { n = MAX_RAMP_STEPS }
+    pilot last = n - 1
+    pilot out = hp_with_capacity(n)
+    for each step in 0..n {
+        pilot r = pal_mix(color_r(from), color_r(to), step, last)
+        pilot g = pal_mix(color_g(from), color_g(to), step, last)
+        pilot b = pal_mix(color_b(from), color_b(to), step, last)
+        pilot a = pal_mix(color_a(from), color_a(to), step, last)
+        hp_push(out, rgba(r, g, b, a))
+    }
+    give back out
+}
+
+-- A copy of the entries of p, without its ramps.
+task pal_copy_entries(p: int) -> int {
+    pilot q = pal_new()
+    for each i in 0..pal_len(p) {
+        pal_push(q, pal_color(p, i), wt_clone(hp_get(hp_get(p, PAL_NAMES), i)))
+    }
+    give back q
+}
+
+-- The palette with `c` added at the end, unless it is already in it or the palette is full.
+task pal_with_color(p: int, c: int) -> int {
+    pilot q = pal_copy_entries(p)
+    if not pal_contains(p, c) and pal_len(p) < MAX_PALETTE_COLORS { pal_push(q, c, 0) }
+    pal_set_ramps(q, pal_copy_ramps(p))
+    give back q
+}
+
+-- The palette with the entry at `from` moved so that it ends up at position `to`. Positions
+-- that do not exist leave the palette as it is.
+task pal_with_moved(p: int, from: int, to: int) -> int {
+    pilot q = pal_copy_entries(p)
+    pilot n = pal_len(p)
+    if from >= 0 and from < n and to >= 0 and to < n {
+        pilot colors = hp_get(q, PAL_COLORS)
+        pilot names = hp_get(q, PAL_NAMES)
+        pilot c = hp_remove(colors, from)
+        pilot name = hp_remove(names, from)
+        hp_insert(colors, to, c)
+        hp_insert(names, to, name)
+    }
+    pal_set_ramps(q, pal_copy_ramps(p))
+    give back q
+}
+
+-- The palette without the entries at `indices` (a vector of positions). Ramps lose those
+-- colours too, and a ramp left with fewer than two colours goes.
+task pal_without_entries(p: int, indices: int) -> int {
+    pilot q = pal_new()
+    for each i in 0..pal_len(p) {
+        if hp_find(indices, i) < 0 {
+            pal_push(q, pal_color(p, i), wt_clone(hp_get(hp_get(p, PAL_NAMES), i)))
+        }
+    }
+    pilot ramps = hp_with_capacity(pal_ramp_count(p) + 1)
+    for each r in 0..pal_ramp_count(p) {
+        pilot ramp = pal_ramp(p, r)
+        pilot kept = hp_with_capacity(hp_len(ramp) + 1)
+        for each i in 0..hp_len(ramp) {
+            pilot c = hp_get(ramp, i)
+            if pal_contains(q, c) { hp_push(kept, c) }
+        }
+        hp_push(ramps, kept)
+    }
+    pal_set_ramps(q, ramps)
+    give back q
+}
+
+-- The palette with one more ramp made of `colors` (a vector). Colours of the ramp that the
+-- palette does not have yet are added to it; a colour is only kept once in a ramp. Gives
+-- back the new palette, or a negated RAMP_* code when that leaves fewer than two colours,
+-- or the palette would have too many colours or ramps.
+task pal_with_ramp(p: int, colors: int) -> int {
+    pilot ramp = hp_with_capacity(hp_len(colors) + 1)
+    for each i in 0..hp_len(colors) {
+        pilot c = color_normalized(hp_get(colors, i))
+        if hp_find(ramp, c) < 0 { hp_push(ramp, c) }
+    }
+    if hp_len(ramp) < 2 {
+        hp_free(ramp)
+        give back -RAMP_TOO_FEW_COLORS
+    }
+    if pal_ramp_count(p) >= MAX_RAMPS {
+        hp_free(ramp)
+        give back -RAMP_TOO_MANY_RAMPS
+    }
+    pilot q = pal_copy_entries(p)
+    for each i in 0..hp_len(ramp) {
+        pilot c = hp_get(ramp, i)
+        if not pal_contains(q, c) {
+            if pal_len(q) >= MAX_PALETTE_COLORS {
+                hp_free(ramp)
+                pal_free(q)
+                give back -RAMP_TOO_MANY_COLORS
+            }
+            pal_push(q, c, 0)
+        }
+    }
+    pilot ramps = pal_copy_ramps(p)
+    hp_push(ramps, ramp)
+    pal_set_ramps(q, ramps)
+    give back q
+}
+
+-- The palette without the ramp at `index`. Its colours stay.
+task pal_without_ramp(p: int, index: int) -> int {
+    pilot q = pal_copy_entries(p)
+    pilot ramps = pal_copy_ramps(p)
+    if index >= 0 and index < hp_len(ramps) { hp_free(hp_remove(ramps, index)) }
+    pal_set_ramps(q, ramps)
+    give back q
+}
+
+task pal_swap(c: int, from: int, to: int) -> int {
+    if c == from { give back to }
+    give back c
+}
+
+-- The palette with every `from` turned into `to`, in the colours and in the ramps.
+task pal_with_replaced(p: int, from: int, to: int) -> int {
+    pilot q = pal_new()
+    for each i in 0..pal_len(p) {
+        pilot c = pal_swap(pal_color(p, i), from, to)
+        -- Replacing by a colour the palette already has must not list it twice.
+        if not pal_contains(q, c) {
+            pal_push(q, c, wt_clone(hp_get(hp_get(p, PAL_NAMES), i)))
+        }
+    }
+    pilot ramps = hp_with_capacity(pal_ramp_count(p) + 1)
+    for each r in 0..pal_ramp_count(p) {
+        pilot ramp = pal_ramp(p, r)
+        pilot swapped = hp_with_capacity(hp_len(ramp) + 1)
+        for each i in 0..hp_len(ramp) {
+            pilot c = pal_swap(hp_get(ramp, i), from, to)
+            if hp_find(swapped, c) < 0 { hp_push(swapped, c) }
+        }
+        hp_push(ramps, swapped)
+    }
+    pal_set_ramps(q, ramps)
+    give back q
+}
+
+-- The palette colour closest to `c`, going by red, green and blue, weighted roughly by
+-- how sensitive the eye is to each channel; -1 when no colour is visible.
+task pal_nearest(p: int, c: int) -> int {
+    pilot mut best = -1
+    pilot mut best_d = 0
+    for each i in 0..pal_len(p) {
+        pilot e = pal_color(p, i)
+        if color_a(e) != 0 {
+            pilot dr = color_r(e) - color_r(c)
+            pilot dg = color_g(e) - color_g(c)
+            pilot db = color_b(e) - color_b(c)
+            pilot d = 3 * dr * dr + 4 * dg * dg + 2 * db * db
+            if best < 0 or d < best_d {
+                best = e
+                best_d = d
+            }
+        }
+    }
+    give back best
+}
+
+-- The distinct colours of a picture, in the order they first appear from the top left, up
+-- to MAX_PALETTE_COLORS. Transparency is ignored: a colour counts as if it were opaque.
+-- pal_last_more says afterwards whether the picture had more colours than fit.
+task pal_from_image(img: Image) -> int {
+    pilot q = pal_new()
+    pilot seen = im_new()
+    pal_last_more = false
+    for each y in 0..img.h {
+        for each x in 0..img.w {
+            pilot px = img_get(img, x, y)
+            if color_a(px) != 0 {
+                pilot c = rgb(color_r(px), color_g(px), color_b(px))
+                if not im_has(seen, c) {
+                    if pal_len(q) == MAX_PALETTE_COLORS {
+                        pal_last_more = true
+                        im_free(seen)
+                        give back q
+                    }
+                    im_put(seen, c, 1)
+                    pal_push(q, c, 0)
+                }
+            }
+        }
+    }
+    im_free(seen)
+    give back q
+}

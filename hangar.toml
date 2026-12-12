@@ -16,6 +16,7 @@ selection = "src/core/selection.fk"
 pattern = "src/core/pattern.fk"
 table = "src/core/table.fk"
 tiles = "src/core/tiles.fk"
+palette = "src/core/palette.fk"
 
 [tests]
 heap = "tests/heap_test.fk"
@@ -26,3 +27,4 @@ selection = "tests/selection_test.fk"
 pattern = "tests/pattern_test.fk"
 table = "tests/table_test.fk"
 tiles = "tests/tiles_test.fk"
+palette = "tests/palette_test.fk"

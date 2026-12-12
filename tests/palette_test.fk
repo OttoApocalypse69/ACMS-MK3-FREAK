@@ -1,0 +1,183 @@
+-- Port of the tests in acms-core/src/palette.rs and the palette parts of sprite.rs.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_with_capacity}
+use self::color::{rgb, rgba, color_r, color_a, COLOR_WHITE, COLOR_BLACK}
+use self::image::{Image, img_new, img_set}
+use self::palette::{pal_new, pal_from_colors, pal_push_ramp, pal_len, pal_color, pal_ramp_count, pal_ramp, pal_equal, pal_free, pal_default, pal_sorted, pal_with_color, pal_with_moved, pal_without_entries, pal_with_ramp, pal_without_ramp, pal_with_replaced, pal_nearest, pal_from_image, pal_last_more, ramp_between, hue, brightness, SORT_HUE, SORT_BRIGHTNESS, MAX_RAMP_STEPS, MAX_PALETTE_COLORS, MAX_RAMPS, RAMP_TOO_FEW_COLORS, RAMP_TOO_MANY_COLORS, RAMP_TOO_MANY_RAMPS}
+
+pilot RED = 0xFF0000FF
+pilot GREEN = 0x00FF00FF
+pilot BLUE = 0x0000FFFF
+pilot GREY = 0x808080FF
+
+task v2(a: int, b: int) -> int {
+    pilot v = hp_with_capacity(2)
+    hp_push(v, a)
+    hp_push(v, b)
+    give back v
+}
+
+task v3(a: int, b: int, c: int) -> int {
+    pilot v = v2(a, b)
+    hp_push(v, c)
+    give back v
+}
+
+task v4(a: int, b: int, c: int, d: int) -> int {
+    pilot v = v3(a, b, c)
+    hp_push(v, d)
+    give back v
+}
+
+-- The colours of a palette as text, for comparing.
+task colors(p: int) -> word {
+    pilot mut text = ""
+    for each i in 0..pal_len(p) {
+        if i > 0 { text = text + " " }
+        text = text + word_from_int(pal_color(p, i))
+    }
+    give back text
+}
+
+task list(v: int) -> word {
+    pilot mut text = ""
+    for each i in 0..hp_len(v) {
+        if i > 0 { text = text + " " }
+        text = text + word_from_int(hp_get(v, i))
+    }
+    give back text
+}
+
+task with_ramp(p: int, ramp: int) -> int {
+    pal_push_ramp(p, ramp)
+    give back p
+}
+
+task main() {
+    -- default palette
+    test_assert_int("default has 32 colours", 32, pal_len(pal_default()))
+    test_assert_int("default starts black", COLOR_BLACK, pal_color(pal_default(), 0))
+    test_assert_int("default ends brown", rgb(0x4A, 0x2E, 0x1F), pal_color(pal_default(), 31))
+
+    -- hue_and_brightness
+    test_assert_int("hue red", 0, hue(RED))
+    test_assert_int("hue green", 120, hue(GREEN))
+    test_assert_int("hue blue", 240, hue(BLUE))
+    test_assert_int("hue yellow", 60, hue(rgb(255, 255, 0)))
+    test_assert_int("hue magenta", 300, hue(rgb(255, 0, 255)))
+    test_assert_int("hue grey", -1, hue(GREY))
+    test_assert("white > green", brightness(COLOR_WHITE) > brightness(GREEN))
+    test_assert("green > red", brightness(GREEN) > brightness(RED))
+    test_assert("red > blue", brightness(RED) > brightness(BLUE))
+    test_assert_int("black", 0, brightness(COLOR_BLACK))
+
+    -- sorting_reorders_colours_and_keeps_ramps
+    pilot dark_red = rgb(100, 0, 0)
+    pilot cols = hp_new(0, 0)
+    hp_push(cols, BLUE)
+    hp_push(cols, RED)
+    hp_push(cols, COLOR_WHITE)
+    hp_push(cols, GREEN)
+    hp_push(cols, dark_red)
+    hp_push(cols, GREY)
+    pilot palette = with_ramp(pal_from_colors(cols), v2(RED, dark_red))
+    pilot by_hue = pal_sorted(palette, SORT_HUE)
+    test_assert_word("by hue", colors(pal_from_colors(v4(GREY, COLOR_WHITE, dark_red, RED))) + " " + word_from_int(GREEN) + " " + word_from_int(BLUE), colors(by_hue))
+    test_assert_int("by hue keeps ramp", 1, pal_ramp_count(by_hue))
+    test_assert_word("by hue ramp", list(v2(RED, dark_red)), list(pal_ramp(by_hue, 0)))
+    pilot by_brightness = pal_sorted(palette, SORT_BRIGHTNESS)
+    test_assert_word("by brightness", colors(pal_from_colors(v4(BLUE, dark_red, RED, GREY))) + " " + word_from_int(GREEN) + " " + word_from_int(COLOR_WHITE), colors(by_brightness))
+
+    -- a_generated_ramp_runs_evenly_between_its_ends
+    pilot ramp = ramp_between(COLOR_BLACK, COLOR_WHITE, 5)
+    pilot mut greys = ""
+    pilot mut opaque = true
+    for each i in 0..hp_len(ramp) {
+        greys = greys + word_from_int(color_r(hp_get(ramp, i))) + " "
+        if color_a(hp_get(ramp, i)) != 255 { opaque = false }
+    }
+    test_assert_word("up", "0 64 128 191 255 ", greys)
+    test_assert("ramp opaque", opaque)
+    pilot down = ramp_between(COLOR_WHITE, COLOR_BLACK, 5)
+    pilot mut dgreys = ""
+    for each i in 0..hp_len(down) { dgreys = dgreys + word_from_int(color_r(hp_get(down, i))) + " " }
+    test_assert_word("down", "255 191 127 64 0 ", dgreys)
+    test_assert_word("steps 0", list(v2(RED, BLUE)), list(ramp_between(RED, BLUE, 0)))
+    test_assert_int("steps 1000", MAX_RAMP_STEPS, hp_len(ramp_between(RED, BLUE, 1000)))
+    test_assert_int("middle", rgb(127, 0, 128), hp_get(ramp_between(RED, BLUE, 3), 1))
+
+    -- adding_and_removing_colours
+    pilot rg = with_ramp(pal_from_colors(v2(RED, GREEN)), v2(RED, GREEN))
+    test_assert_word("with blue", colors(pal_from_colors(v3(RED, GREEN, BLUE))), colors(pal_with_color(rg, BLUE)))
+    test_assert("with red unchanged", pal_equal(pal_with_color(rg, RED), rg))
+    pilot one = hp_new(1, 0)
+    pilot smaller = pal_without_entries(rg, one)
+    test_assert_word("smaller", word_from_int(GREEN), colors(smaller))
+    test_assert_int("ramp dropped", 0, pal_ramp_count(smaller))
+    test_assert("without 9 unchanged", pal_equal(pal_without_entries(rg, hp_new(1, 9)), rg))
+
+    -- moving_a_colour_keeps_the_others_in_order
+    pilot four = with_ramp(pal_from_colors(v4(RED, GREEN, BLUE, GREY)), v2(RED, GREY))
+    test_assert_word("move 0 to 2", colors(pal_from_colors(v4(GREEN, BLUE, RED, GREY))), colors(pal_with_moved(four, 0, 2)))
+    test_assert_word("move 3 to 0", colors(pal_from_colors(v4(GREY, RED, GREEN, BLUE))), colors(pal_with_moved(four, 3, 0)))
+    test_assert("move 1 to 1", pal_equal(pal_with_moved(four, 1, 1), four))
+    test_assert("move 1 to 9", pal_equal(pal_with_moved(four, 1, 9), four))
+    test_assert_word("move keeps ramps", list(pal_ramp(four, 0)), list(pal_ramp(pal_with_moved(four, 0, 3), 0)))
+
+    -- ramps_bring_their_colours_into_the_palette
+    pilot just_red = pal_from_colors(hp_new(1, RED))
+    pilot with = pal_with_ramp(just_red, v4(RED, GREEN, GREEN, BLUE))
+    test_assert_word("ramp colours", colors(pal_from_colors(v3(RED, GREEN, BLUE))), colors(with))
+    test_assert_word("ramp kept once", list(v3(RED, GREEN, BLUE)), list(pal_ramp(with, 0)))
+    test_assert_int("too few", -RAMP_TOO_FEW_COLORS, pal_with_ramp(just_red, v2(RED, RED)))
+    pilot without = pal_without_ramp(with, 0)
+    test_assert_int("no ramps", 0, pal_ramp_count(without))
+    test_assert_word("colours stay", colors(with), colors(without))
+    test_assert("without 5 unchanged", pal_equal(pal_without_ramp(with, 5), with))
+
+    -- replacing_a_colour_never_lists_one_twice
+    pilot rgb3 = with_ramp(pal_from_colors(v3(RED, GREEN, BLUE)), v2(RED, GREEN))
+    pilot replaced = pal_with_replaced(rgb3, RED, GREY)
+    test_assert_word("replaced", colors(pal_from_colors(v3(GREY, GREEN, BLUE))), colors(replaced))
+    test_assert_word("replaced ramp", list(v2(GREY, GREEN)), list(pal_ramp(replaced, 0)))
+    test_assert_word("merged", colors(pal_from_colors(v2(BLUE, GREEN))), colors(pal_with_replaced(rgb3, RED, BLUE)))
+    test_assert_word("merged 2", colors(pal_from_colors(v2(RED, GREEN))), colors(pal_with_replaced(rgb3, BLUE, RED)))
+    test_assert_int("ramp became one colour", 0, pal_ramp_count(pal_with_replaced(rgb3, RED, GREEN)))
+
+    -- nearest_colour
+    pilot bwr = pal_from_colors(v3(COLOR_BLACK, COLOR_WHITE, RED))
+    test_assert_int("nearest red", RED, pal_nearest(bwr, rgb(200, 30, 20)))
+    test_assert_int("nearest black", COLOR_BLACK, pal_nearest(bwr, rgb(20, 30, 20)))
+    test_assert_int("nearest white", COLOR_WHITE, pal_nearest(bwr, rgb(230, 240, 220)))
+    test_assert_int("nearest none", -1, pal_nearest(pal_new(), RED))
+
+    -- a_palette_from_a_picture_lists_each_colour_once
+    pilot img = img_new(3, 2)
+    img_set(img, 0, 0, RED)
+    img_set(img, 1, 0, BLUE)
+    img_set(img, 2, 0, RED)
+    img_set(img, 0, 1, rgba(0, 0, 255, 90))
+    img_set(img, 1, 1, GREEN)
+    pilot from = pal_from_image(img)
+    test_assert_word("from image", colors(pal_from_colors(v3(RED, BLUE, GREEN))), colors(from))
+    test_assert("not more", not pal_last_more)
+    pilot wide = img_new(300, 1)
+    for each n in 0..300 { img_set(wide, n, 0, rgb(n % 256, n / 256, 7)) }
+    pilot big = pal_from_image(wide)
+    test_assert_int("capped", MAX_PALETTE_COLORS, pal_len(big))
+    test_assert("more", pal_last_more)
+
+    -- ramps_stop_at_the_limits_of_a_palette
+    pilot fullc = hp_new(0, 0)
+    for each i in 0..MAX_PALETTE_COLORS { hp_push(fullc, rgb(i % 256, i / 256, 7)) }
+    pilot full = pal_from_colors(fullc)
+    test_assert_int("too many colours", -RAMP_TOO_MANY_COLORS, pal_with_ramp(full, v2(rgb(1, 2, 3), rgb(4, 5, 6))))
+    test_assert("known colours ok", pal_with_ramp(full, v2(pal_color(full, 0), pal_color(full, 1))) > 0)
+    pilot mut many = pal_from_colors(v2(RED, BLUE))
+    for each i in 0..MAX_RAMPS {
+        pilot next = pal_with_ramp(many, v2(RED, BLUE))
+        pal_free(many)
+        many = next
+    }
+    test_assert_int("too many ramps", -RAMP_TOO_MANY_RAMPS, pal_with_ramp(many, v2(RED, BLUE)))
+}
