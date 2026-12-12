@@ -1,0 +1,315 @@
+-- Port of the tests in acms-core/src/sprite.rs.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::heap::{hp_new, hp_get, hp_len, hp_push, hp_with_capacity, hp_free}
+use self::geom::{Rect, rect, rect_eq, rect_is_empty, rect_text, rect_empty}
+use self::image::{Image, img_new, img_filled, img_get, img_set, img_content_bounds}
+use self::palette::{pal_new, pal_default, pal_len}
+use self::layer::{Slot, slot, slot_eq, layer_image, layer_group, layer_empty_group, layer_name, layer_visible, layer_opacity, layer_blend, layer_locked, layer_alpha_lock, layer_collapsed, layer_child_count, layer_has_pixels, layer_props, props_set_visible, props_new, props_set_image, props_equal, props_has_image, props_name, layer_id, walk_len, walk_layer, walk_depth, walk_slot, blend_id, blend_from_id, BLEND_COUNT, BLEND_NORMAL, BLEND_MULTIPLY}
+use self::sprite::{sprite_new, sprite_from_parts, sprite_free, sprite_clone, sprite_equal, sprite_width, sprite_height, sprite_layers, sprite_layer, sprite_slot_of, sprite_siblings, sprite_walk, sprite_walk_top_down, sprite_layer_count, sprite_is_within, sprite_is_shown, sprite_frames, sprite_frame_count, sprite_cel, sprite_cel_count, sprite_palette, sprite_pixel, sprite_write_region, sprite_read_region, sprite_check_drawable, sprite_layer_bounds, sprite_remove_layer, sprite_insert_removed, removed_slot, removed_cels, sprite_move_layer, sprite_set_layer_props, sprite_set_collapsed, sprite_error_text, cel_rect, cel_cropped, cel_new, cel_pixel, cel_sources_new, cel_sources_push, sp_err_a, sp_err_b, SE_INVALID_SIZE, SE_NO_LAYERS, SE_NO_FRAMES, SE_DUPLICATE_LAYER, SE_UNKNOWN_LAYER, SE_UNKNOWN_FRAME, SE_NOT_AN_IMAGE_LAYER, SE_NOT_A_GROUP, SE_LAYER_LOCKED, SE_LAYER_HIDDEN, SE_TOO_DEEP, SE_INVALID_LAYER_ID, MAX_SPRITE_SIZE, MAX_GROUP_DEPTH, MAX_FRAME_MS, MAX_LAYER_ID}
+
+pilot RED = 0xFF0000FF
+pilot L1 = 1
+
+task rect_is(label: word, want: Rect, actual: Rect) -> void {
+    test_assert_word(label, rect_text(want), rect_text(actual))
+}
+
+task cel_rect_of(s: int, layer: int, frame: int) -> Rect {
+    pilot c = sprite_cel(s, layer, frame)
+    if c == 0 { give back rect_empty() }
+    give back cel_rect(c)
+}
+
+task one(l: int) -> int {
+    pilot v = hp_with_capacity(1)
+    hp_push(v, l)
+    give back v
+}
+
+task two(a: int, b: int) -> int {
+    pilot v = one(a)
+    hp_push(v, b)
+    give back v
+}
+
+-- 5 Top / 4 Group (3 Inner top, 2 Inner bottom) / 1 Bottom, with a red pixel at (id, 0)
+-- in every image layer.
+task tree() -> int {
+    pilot layers = hp_with_capacity(3)
+    hp_push(layers, layer_image(1, "Bottom"))
+    hp_push(layers, layer_group(4, "Group", two(layer_image(2, "Inner bottom"), layer_image(3, "Inner top"))))
+    hp_push(layers, layer_image(5, "Top"))
+    pilot cels = cel_sources_new()
+    pilot red = img_filled(1, 1, RED)
+    for each id in [1, 2, 3, 5] { cel_sources_push(cels, id, 0, id, 0, red) }
+    give back sprite_from_parts(8, 8, pal_new(), layers, hp_new(1, 100), cels)
+}
+
+task ids(walk: int) -> word {
+    pilot mut text = ""
+    for each i in 0..walk_len(walk) { text = text + word_from_int(layer_id(walk_layer(walk, i))) }
+    give back text
+}
+
+task build(layers: int, frames: int, cels: int) -> int {
+    give back sprite_from_parts(8, 8, pal_new(), layers, frames, cels)
+}
+
+task frames1() -> int {
+    give back hp_new(1, 100)
+}
+
+-- Groups inside one another, `depth` deep, with an image layer at the bottom.
+task nested(depth: int) -> int {
+    pilot mut layer = layer_image(depth + 1, "Inside")
+    pilot mut id = depth
+    while id >= 1 {
+        layer = layer_group(id, "Group", one(layer))
+        id = id - 1
+    }
+    give back one(layer)
+}
+
+task built(layers: int, frames: int) -> int {
+    give back sprite_from_parts(4, 4, pal_default(), layers, frames, 0)
+}
+
+task main() {
+    -- new_sprite_has_one_layer_one_frame_and_no_pixels
+    pilot s = sprite_new(16, 8)
+    test_assert("new ok", s > 0)
+    test_assert_int("width", 16, sprite_width(s))
+    test_assert_int("height", 8, sprite_height(s))
+    test_assert_int("one layer", 1, hp_len(sprite_layers(s)))
+    pilot first = hp_get(sprite_layers(s), 0)
+    test_assert("image layer", layer_has_pixels(first))
+    test_assert_int("opacity", 255, layer_opacity(first))
+    test_assert_int("blend", BLEND_NORMAL, layer_blend(first))
+    test_assert("not locked", not layer_locked(first) and not layer_alpha_lock(first))
+    test_assert("visible", layer_visible(first))
+    test_assert_int("one frame", 1, sprite_frame_count(s))
+    test_assert_int("no cels", 0, sprite_cel_count(s))
+    test_assert_int("palette", 32, pal_len(sprite_palette(s)))
+    test_assert_int("transparent", 0, sprite_pixel(s, L1, 0, 3, 3))
+
+    -- sizes_outside_the_limits_are_rejected
+    test_assert_int("zero width", -SE_INVALID_SIZE, sprite_new(0, 8))
+    test_assert("size reported", sp_err_a == 0 and sp_err_b == 8)
+    test_assert_int("too tall", -SE_INVALID_SIZE, sprite_new(8, MAX_SPRITE_SIZE + 1))
+    test_assert_int("tall reported", MAX_SPRITE_SIZE + 1, sp_err_b)
+    test_assert_word("message", "a sprite must be between 1 and 4096 pixels on each side, not 8×4097", sprite_error_text(SE_INVALID_SIZE))
+    test_assert("max ok", sprite_new(MAX_SPRITE_SIZE, 1) > 0)
+
+    -- writing_grows_the_cel_just_enough
+    pilot g = sprite_new(32, 32)
+    sprite_write_region(g, L1, 0, rect(10, 10, 2, 2), img_filled(2, 2, RED))
+    rect_is("first write", rect(10, 10, 2, 2), cel_rect_of(g, L1, 0))
+    sprite_write_region(g, L1, 0, rect(20, 5, 1, 1), img_filled(1, 1, RED))
+    rect_is("grown", rect(10, 5, 11, 7), cel_rect_of(g, L1, 0))
+    test_assert_int("new pixel", RED, sprite_pixel(g, L1, 0, 20, 5))
+    test_assert_int("old pixel", RED, sprite_pixel(g, L1, 0, 11, 11))
+    test_assert_int("gap", 0, sprite_pixel(g, L1, 0, 15, 8))
+
+    -- erasing_crops_the_cel_and_removes_it_when_nothing_is_left
+    pilot e = sprite_new(32, 32)
+    sprite_write_region(e, L1, 0, rect(4, 4, 6, 1), img_filled(6, 1, RED))
+    sprite_write_region(e, L1, 0, rect(7, 4, 3, 1), img_new(3, 1))
+    rect_is("cropped", rect(4, 4, 3, 1), cel_rect_of(e, L1, 0))
+    sprite_write_region(e, L1, 0, rect(0, 0, 32, 32), img_new(32, 32))
+    test_assert_int("gone", 0, sprite_cel(e, L1, 0))
+
+    -- writes_are_clipped_to_the_canvas
+    pilot w = sprite_new(4, 4)
+    sprite_write_region(w, L1, 0, rect(-2, -2, 4, 4), img_filled(4, 4, RED))
+    rect_is("clipped", rect(0, 0, 2, 2), cel_rect_of(w, L1, 0))
+    sprite_write_region(w, L1, 0, rect(10, 10, 4, 4), img_filled(4, 4, RED))
+    rect_is("outside ignored", rect(0, 0, 2, 2), cel_rect_of(w, L1, 0))
+
+    -- invisible_colour_is_stored_as_plain_transparency
+    pilot gh = sprite_new(4, 4)
+    sprite_write_region(gh, L1, 0, rect(0, 0, 2, 1), img_filled(2, 1, RED))
+    sprite_write_region(gh, L1, 0, rect(1, 0, 1, 1), img_filled(1, 1, 0xC8643200))
+    rect_is("ghost cropped", rect(0, 0, 1, 1), cel_rect_of(gh, L1, 0))
+    test_assert_int("ghost clear", 0, sprite_pixel(gh, L1, 0, 1, 0))
+
+    -- read_region_pads_with_transparency
+    pilot rr = sprite_new(8, 8)
+    sprite_write_region(rr, L1, 0, rect(2, 2, 1, 1), img_filled(1, 1, RED))
+    pilot region = sprite_read_region(rr, L1, 0, rect(1, 1, 3, 3))
+    test_assert_int("region pixel", RED, img_get(region, 1, 1))
+    rect_is("region content", rect(1, 1, 1, 1), img_content_bounds(region))
+    test_assert("far region empty", rect_is_empty(img_content_bounds(sprite_read_region(rr, L1, 0, rect(5, 5, 2, 2)))))
+
+    -- from_parts_checks_its_pieces
+    test_assert_int("no layers", -SE_NO_LAYERS, build(hp_with_capacity(1), frames1(), 0))
+    test_assert_int("no frames", -SE_NO_FRAMES, build(one(layer_image(1, "Layer 1")), hp_with_capacity(1), 0))
+    test_assert_int("duplicate", -SE_DUPLICATE_LAYER, build(two(layer_image(1, "a"), layer_image(1, "b")), frames1(), 0))
+    test_assert_int("duplicate id", 1, sp_err_a)
+    -- The same id deep inside a group is caught too.
+    test_assert_int("nested duplicate", -SE_DUPLICATE_LAYER, build(two(layer_image(1, "a"), layer_group(2, "Group", one(layer_image(1, "b")))), frames1(), 0))
+    test_assert_int("nested duplicate id", 1, sp_err_a)
+    pilot big = img_filled(4, 4, RED)
+    pilot c20 = cel_sources_new()
+    cel_sources_push(c20, 2, 0, 6, 6, big)
+    test_assert_int("unknown layer", -SE_UNKNOWN_LAYER, build(one(layer_image(1, "a")), frames1(), c20))
+    test_assert_int("unknown layer id", 2, sp_err_a)
+    pilot c11 = cel_sources_new()
+    cel_sources_push(c11, 1, 1, 6, 6, big)
+    test_assert_int("unknown frame", -SE_UNKNOWN_FRAME, build(one(layer_image(1, "a")), frames1(), c11))
+    test_assert_int("unknown frame number", 1, sp_err_a)
+    -- A group has no pixels of its own.
+    test_assert_int("group cel", -SE_NOT_AN_IMAGE_LAYER, build(two(layer_image(1, "a"), layer_empty_group(2, "Group")), frames1(), c20))
+    -- A cel hanging over the edge is clipped to the canvas.
+    pilot c10 = cel_sources_new()
+    cel_sources_push(c10, 1, 0, 6, 6, big)
+    pilot edge = build(one(layer_image(1, "a")), frames1(), c10)
+    rect_is("edge clipped", rect(6, 6, 2, 2), cel_rect_of(edge, L1, 0))
+
+    -- walking_visits_groups_and_their_children
+    pilot t = tree()
+    test_assert("tree ok", t > 0)
+    pilot walk = sprite_walk(t)
+    test_assert_word("walk", "14235", ids(walk))
+    test_assert_word("walk top down", "54321", ids(sprite_walk_top_down(t)))
+    test_assert_int("layer count", 5, sprite_layer_count(t))
+    for each i in 0..walk_len(walk) {
+        pilot id = layer_id(walk_layer(walk, i))
+        if id == 3 {
+            test_assert_int("inner depth", 1, walk_depth(walk, i))
+            test_assert("inner slot", slot_eq(slot(4, 1), walk_slot(walk, i)))
+        }
+        if id == 5 {
+            test_assert_int("top depth", 0, walk_depth(walk, i))
+            test_assert("top slot", slot_eq(slot(0, 2), walk_slot(walk, i)))
+        }
+    }
+
+    -- finding_layers_and_their_places
+    test_assert_word("find", "Inner top", layer_name(sprite_layer(t, 3)))
+    test_assert_int("find missing", 0, sprite_layer(t, 9))
+    test_assert("slot of 2", slot_eq(slot(4, 0), sprite_slot_of(t, 2)))
+    test_assert_int("slot of 9", -1, sprite_slot_of(t, 9).index)
+    test_assert_int("top siblings", 3, hp_len(sprite_siblings(t, 0)))
+    test_assert_int("group siblings", 2, hp_len(sprite_siblings(t, 4)))
+    test_assert_int("not a group", -SE_NOT_A_GROUP, sprite_siblings(t, 1))
+    test_assert_int("not a group id", 1, sp_err_a)
+    test_assert_int("unknown parent", -SE_UNKNOWN_LAYER, sprite_siblings(t, 9))
+    test_assert_int("unknown parent id", 9, sp_err_a)
+    test_assert("3 within 4", sprite_is_within(t, 3, 4))
+    test_assert("4 within 4", sprite_is_within(t, 4, 4))
+    test_assert("5 not within 4", not sprite_is_within(t, 5, 4))
+    test_assert("4 not within 3", not sprite_is_within(t, 4, 3))
+
+    -- a_hidden_group_hides_what_is_inside_it
+    pilot hid = tree()
+    test_assert("shown", sprite_is_shown(hid, 3))
+    pilot hp = layer_props(sprite_layer(hid, 4))
+    props_set_visible(hp, false)
+    sprite_set_layer_props(hid, 4, hp)
+    test_assert("group hidden", not sprite_is_shown(hid, 4))
+    test_assert("child hidden", not sprite_is_shown(hid, 3))
+    test_assert("top shown", sprite_is_shown(hid, 5))
+    test_assert("child flag untouched", layer_visible(sprite_layer(hid, 3)))
+
+    -- removing_and_reinserting_a_group_restores_the_sprite
+    pilot rm = tree()
+    pilot original = sprite_clone(rm)
+    test_assert("clone equal", sprite_equal(rm, original))
+    pilot removed = sprite_remove_layer(rm, 4)
+    test_assert("removed slot", slot_eq(slot(0, 1), removed_slot(removed)))
+    test_assert_int("removed cels", 2, hp_len(removed_cels(removed)) / 3)
+    test_assert_word("after remove", "15", ids(sprite_walk(rm)))
+    test_assert_int("cel gone", 0, sprite_cel(rm, 2, 0))
+    test_assert_int("cels left", 2, sprite_cel_count(rm))
+    test_assert("differs", not sprite_equal(rm, original))
+    sprite_insert_removed(rm, removed_slot(removed), removed)
+    test_assert("restored", sprite_equal(rm, original))
+    test_assert_int("remove missing", 0, sprite_remove_layer(rm, 9))
+
+    -- moving_a_layer_keeps_its_pixels
+    pilot mv = tree()
+    -- Out of the group, to the very top.
+    sprite_move_layer(mv, 2, slot(0, 3))
+    test_assert_word("moved out", "14352", ids(sprite_walk(mv)))
+    test_assert_int("pixels moved", RED, sprite_pixel(mv, 2, 0, 2, 0))
+    -- Into the group, at the bottom.
+    sprite_move_layer(mv, 5, slot(4, 0))
+    test_assert_word("moved in", "14532", ids(sprite_walk(mv)))
+    test_assert("slot after move", slot_eq(slot(4, 0), sprite_slot_of(mv, 5)))
+
+    -- properties_apply_to_the_right_kind_of_layer
+    pilot pr = tree()
+    pilot props = props_new("Renamed", false)
+    props_set_image(props, 100, BLEND_MULTIPLY, true, true)
+    sprite_set_layer_props(pr, 1, props)
+    test_assert("props round trip", props_equal(props, layer_props(sprite_layer(pr, 1))))
+    -- A group takes the name and visibility and ignores the rest.
+    sprite_set_layer_props(pr, 4, props)
+    pilot group = sprite_layer(pr, 4)
+    test_assert_word("group renamed", "Renamed", layer_name(group))
+    test_assert("group hidden", not layer_visible(group))
+    test_assert("group has no image props", not props_has_image(layer_props(group)))
+    test_assert_int("group children", 2, layer_child_count(group))
+    test_assert("collapse group", sprite_set_collapsed(pr, 4, true))
+    test_assert("collapsed", layer_collapsed(sprite_layer(pr, 4)))
+    test_assert("collapse image refused", not sprite_set_collapsed(pr, 1, true))
+
+    -- drawable_means_an_unlocked_shown_image_layer
+    pilot dr = tree()
+    test_assert_int("drawable", 0, sprite_check_drawable(dr, 3, 0))
+    test_assert_int("group not drawable", SE_NOT_AN_IMAGE_LAYER, sprite_check_drawable(dr, 4, 0))
+    test_assert_int("group not drawable id", 4, sp_err_a)
+    test_assert_int("frame 7", SE_UNKNOWN_FRAME, sprite_check_drawable(dr, 3, 7))
+    pilot lock = layer_props(sprite_layer(dr, 3))
+    props_set_image(lock, 255, BLEND_NORMAL, true, false)
+    sprite_set_layer_props(dr, 3, lock)
+    test_assert_int("locked", SE_LAYER_LOCKED, sprite_check_drawable(dr, 3, 0))
+    test_assert_int("locked id", 3, sp_err_a)
+    pilot hide = layer_props(sprite_layer(dr, 4))
+    props_set_visible(hide, false)
+    sprite_set_layer_props(dr, 4, hide)
+    test_assert_int("hidden", SE_LAYER_HIDDEN, sprite_check_drawable(dr, 2, 0))
+    test_assert_int("hidden id", 2, sp_err_a)
+
+    -- layer_bounds_cover_a_whole_group
+    pilot lb = tree()
+    rect_is("bounds 1", rect(1, 0, 1, 1), sprite_layer_bounds(lb, 1))
+    rect_is("bounds group", rect(2, 0, 2, 1), sprite_layer_bounds(lb, 4))
+    test_assert("bounds missing", rect_is_empty(sprite_layer_bounds(lb, 9)))
+
+    -- cropped_cels_drop_the_empty_border
+    pilot pic = img_new(6, 6)
+    img_set(pic, 2, 3, RED)
+    img_set(pic, 4, 3, 0x09090900)
+    rect_is("cropped cel", rect(12, 23, 1, 1), cel_rect(cel_cropped(pic, 10, 20)))
+    test_assert_int("empty cel", 0, cel_cropped(img_new(4, 4), 0, 0))
+
+    -- blend_modes_have_stable_ids
+    for each mode in 0..BLEND_COUNT { test_assert_int("blend id", mode, blend_from_id(blend_id(mode))) }
+    test_assert_int("no dissolve", -1, blend_from_id("dissolve"))
+
+    -- groups_too_deep_are_refused_before_the_tree_is_walked
+    test_assert("deepest ok", built(nested(MAX_GROUP_DEPTH), frames1()) > 0)
+    test_assert_int("too deep", -SE_TOO_DEEP, built(nested(MAX_GROUP_DEPTH + 1), frames1()))
+    -- Far deeper than any stack would take, and still only an error.
+    test_assert_int("far too deep", -SE_TOO_DEEP, built(nested(10000), frames1()))
+
+    -- frame_durations_from_a_file_are_kept_in_range
+    pilot durations = two(0, 4294967295)
+    pilot fd = built(one(layer_image(1, "A")), durations)
+    test_assert_int("short clamped", 1, hp_get(sprite_frames(fd), 0))
+    test_assert_int("long clamped", MAX_FRAME_MS, hp_get(sprite_frames(fd), 1))
+
+    -- layer_ids_must_leave_room_for_new_layers
+    for each id in [0, MAX_LAYER_ID + 1, 4294967295] {
+        test_assert_int("bad id", -SE_INVALID_LAYER_ID, built(one(layer_image(id, "A")), frames1()))
+        test_assert_int("bad id reported", id, sp_err_a)
+    }
+    test_assert("max id ok", built(one(layer_image(MAX_LAYER_ID, "A")), frames1()) > 0)
+
+    -- a_pixel_far_from_a_cel_is_clear_however_far
+    pilot far = cel_new(5, -5, img_filled(1, 1, 0xFFFFFFFF))
+    test_assert_int("cel pixel", 0xFFFFFFFF, cel_pixel(far, 5, -5))
+    test_assert_int("far 1", 0, cel_pixel(far, -2147483648, 2147483647))
+    test_assert_int("far 2", 0, cel_pixel(far, 2147483647, -2147483648))
+}

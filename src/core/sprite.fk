@@ -1,0 +1,1854 @@
+-- acms::sprite: the document model. Port of acms-core/src/sprite.rs (the layer types are
+-- in acms::layer, the palette in acms::palette).
+--
+-- A sprite is a heap record. Everything in it lives in heap vectors and int maps:
+--   layers    a vector of top-level layers, bottom to top (groups hold their children)
+--   frames    a vector of frame durations in milliseconds
+--   cels      an int map from a cel key (layer id and frame) to a cel record
+--   links     an int map from a cel key to a link number: cels of a layer with the same
+--             number always hold the same pixels
+--   grids     an int map from a cel key to the tile grid of a tilemap cel
+--   tags, tilesets, slices: vectors of records
+--
+-- A cel record [x, y, w, h, px] is never changed once made; cels that are one and the
+-- same (linked cels, undo snapshots) share the record with hp_retain. A stored cel is never
+-- empty, has no fully transparent border, and its fully transparent pixels are all 0.
+--
+-- Errors are SE_* codes; tasks that make something give back a handle, or a negated code
+-- on failure. sp_err_a..sp_err_d hold the numbers that go with the last error.
+use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_pop, hp_free, hp_retain, hp_release, hp_refs, hp_unique, hp_with_capacity, hp_equal, hp_clone, hp_insert, hp_remove, hp_find, hp_sort, hp_clear}
+use self::table::{im_new, im_len, im_cap, im_has, im_get, im_put, im_remove, im_clear, im_clone, im_free, im_slot_used, im_slot_key, im_slot_val, im_slot_set_val, im_sorted_keys, wt_new, wt_get, wt_set, wt_clone, wt_free}
+use self::color::{color_normalized}
+use self::geom::{Rect, Point, rect, rect_size, rect_empty, rect_is_empty, rect_intersect, rect_union, rect_translated, rect_right, rect_bottom, rect_eq, rect_from_edges}
+use self::image::{Image, img_new, img_free, img_clone, img_get, img_set, img_crop, img_blit, img_content_bounds, img_equal, img_bounds}
+use self::selection::{Mask, mask_none, mask_is_empty, mask_contains, mask_equal}
+use self::palette::{pal_default, pal_clone, pal_free, pal_equal}
+use self::tiles::{MAX_TILES, tileset_id, tileset_len, tileset_clone, tileset_free, tileset_equal, tileset_tile, tileset_tile_mut, tileset_find, tileset_push, tileset_tidy, tileset_tile_width, tileset_tile_height, grid_new, grid_width, grid_height, grid_get, grid_set, grid_is_empty, grid_renumber, grid_equal, grid_render, grid_cell_count, grid_cell, slice_clone, slice_free, slice_equal}
+use self::layer::{Slot, slot, slot_none, layer_image, layer_id, layer_children, layer_child_count, layer_is_group, layer_has_pixels, layer_is_reference, layer_is_tilemap, layer_locked, layer_tileset, layer_ref_rect, layer_set_ref_rect, layer_apply_props, layer_set_collapsed, layer_subtree_ids, tree_clone, tree_free, tree_equal, tree_count, tree_depth, tree_find, tree_find_slot, tree_walk, walk_len, walk_layer, walk_shown}
+
+-- Largest width or height of a sprite.
+pilot MAX_SPRITE_SIZE = 4096
+-- How long a new frame is shown.
+pilot DEFAULT_FRAME_MS = 100
+-- Most groups a layer can be inside of, one in another.
+pilot MAX_GROUP_DEPTH = 64
+-- Most layers (groups included), frames, tags, slices and tilesets a sprite can have.
+pilot MAX_LAYERS = 4096
+pilot MAX_FRAMES = 10000
+pilot MAX_TAGS = 4096
+pilot MAX_SLICES = 4096
+pilot MAX_TILESETS = 1024
+-- Largest layer id a sprite read from a file may use; ids above it are kept free.
+pilot MAX_LAYER_ID = 1073741824
+-- Longest a frame can be shown, in milliseconds (what a GIF can hold).
+pilot MAX_FRAME_MS = 655350
+-- Cel keys: layer id * KEY_FRAMES + frame.
+pilot KEY_FRAMES = 16384
+
+pilot SE_INVALID_SIZE = 1
+pilot SE_NO_LAYERS = 2
+pilot SE_NO_FRAMES = 3
+pilot SE_DUPLICATE_LAYER = 4
+pilot SE_UNKNOWN_LAYER = 5
+pilot SE_UNKNOWN_FRAME = 6
+pilot SE_NOT_AN_IMAGE_LAYER = 7
+pilot SE_NOT_A_REFERENCE = 8
+pilot SE_EMPTY_IMAGE = 9
+pilot SE_TOO_LARGE_FOR_BRUSH = 10
+pilot SE_EMPTY_PALETTE = 11
+pilot SE_NOT_A_TILEMAP = 12
+pilot SE_UNKNOWN_TILESET = 13
+pilot SE_STAMP_MODE = 14
+pilot SE_HAS_TILEMAPS = 15
+pilot SE_TILEMAP_CEL = 16
+pilot SE_UNKNOWN_SLICE = 17
+pilot SE_INVALID_SLICE = 18
+pilot SE_LAST_FRAME = 19
+pilot SE_UNKNOWN_TAG = 20
+pilot SE_INVALID_TAG = 21
+pilot SE_NOT_A_GROUP = 22
+pilot SE_LAYER_LOCKED = 23
+pilot SE_LAYER_HIDDEN = 24
+pilot SE_LAST_LAYER = 25
+pilot SE_INVALID_SLOT = 26
+pilot SE_INTO_ITSELF = 27
+pilot SE_TOO_DEEP = 28
+pilot SE_INVALID_LAYER_ID = 29
+pilot SE_TOO_MANY = 30
+pilot SE_TOO_LARGE = 31
+pilot SE_NOTHING_BELOW = 32
+pilot SE_SIZE_MISMATCH = 33
+
+-- What SE_TOO_MANY is about (sp_err_a); sp_err_b is the limit.
+pilot TOO_MANY_LAYERS = 1
+pilot TOO_MANY_FRAMES = 2
+pilot TOO_MANY_TAGS = 3
+pilot TOO_MANY_SLICES = 4
+pilot TOO_MANY_TILESETS = 5
+
+pilot mut sp_err_a = 0
+pilot mut sp_err_b = 0
+pilot mut sp_err_c = 0
+pilot mut sp_err_d = 0
+
+-- Records an error and gives back its code.
+task sp_fail(code: int, a: int, b: int) -> int {
+    sp_err_a = a
+    sp_err_b = b
+    sp_err_c = 0
+    sp_err_d = 0
+    give back code
+}
+
+task sp_fail4(code: int, a: int, b: int, c: int, d: int) -> int {
+    sp_fail(code, a, b)
+    sp_err_c = c
+    sp_err_d = d
+    give back code
+}
+
+task too_many_name(what: int) -> word {
+    if what == TOO_MANY_LAYERS { give back "layers" }
+    if what == TOO_MANY_FRAMES { give back "frames" }
+    if what == TOO_MANY_TAGS { give back "tags" }
+    if what == TOO_MANY_SLICES { give back "slices" }
+    give back "tilesets"
+}
+
+-- The message for an error, with the numbers of the last error filled in.
+task sprite_error_text(code: int) -> word {
+    pilot a = sp_err_a
+    pilot b = sp_err_b
+    if code == SE_INVALID_SIZE { give back "a sprite must be between 1 and {MAX_SPRITE_SIZE} pixels on each side, not {a}×{b}" }
+    if code == SE_NO_LAYERS { give back "a sprite needs at least one layer" }
+    if code == SE_NO_FRAMES { give back "a sprite needs at least one frame" }
+    if code == SE_DUPLICATE_LAYER { give back "layer id {a} is used twice" }
+    if code == SE_UNKNOWN_LAYER { give back "there is no layer with id {a}" }
+    if code == SE_UNKNOWN_FRAME { give back "there is no frame {a}" }
+    if code == SE_NOT_AN_IMAGE_LAYER { give back "layer {a} is not an image layer and has no pixels to edit" }
+    if code == SE_NOT_A_REFERENCE { give back "layer {a} is not a reference layer" }
+    if code == SE_EMPTY_IMAGE { give back "the image has nothing in it" }
+    if code == SE_TOO_LARGE_FOR_BRUSH { give back "that is larger than a brush can be" }
+    if code == SE_EMPTY_PALETTE { give back "the palette has no colours" }
+    if code == SE_NOT_A_TILEMAP { give back "layer {a} is not a tilemap layer" }
+    if code == SE_UNKNOWN_TILESET { give back "there is no tileset {a}" }
+    if code == SE_STAMP_MODE { give back "tilemaps are in stamp mode: switch to auto mode to draw on tiles" }
+    if code == SE_HAS_TILEMAPS { give back "the canvas cannot change size while the sprite has tilemap layers" }
+    if code == SE_TILEMAP_CEL { give back "the cels of a tilemap layer cannot be moved, copied or linked" }
+    if code == SE_UNKNOWN_SLICE { give back "there is no slice {a}" }
+    if code == SE_INVALID_SLICE { give back "a slice needs a name and a size" }
+    if code == SE_LAST_FRAME { give back "the last frame cannot be deleted" }
+    if code == SE_UNKNOWN_TAG { give back "there is no tag {a}" }
+    if code == SE_INVALID_TAG { give back "a tag must run from a frame to the same or a later frame that exists" }
+    if code == SE_NOT_A_GROUP { give back "layer {a} is not a group" }
+    if code == SE_LAYER_LOCKED { give back "the layer is locked" }
+    if code == SE_LAYER_HIDDEN { give back "the layer is hidden" }
+    if code == SE_LAST_LAYER { give back "the last layer cannot be deleted" }
+    if code == SE_INVALID_SLOT { give back "there is no position {a} among those layers" }
+    if code == SE_INTO_ITSELF { give back "a group cannot be moved into itself" }
+    if code == SE_TOO_DEEP { give back "groups can be inside one another at most {MAX_GROUP_DEPTH} deep" }
+    if code == SE_INVALID_LAYER_ID { give back "layer id {a} is not allowed" }
+    if code == SE_TOO_MANY {
+        pilot what = too_many_name(a)
+        give back "a sprite can have at most {b} {what}"
+    }
+    if code == SE_TOO_LARGE { give back "that would take more memory than one change may use; try it on fewer frames or a smaller sprite" }
+    if code == SE_NOTHING_BELOW { give back "there is no image layer directly below to merge into" }
+    if code == SE_SIZE_MISMATCH {
+        pilot c = sp_err_c
+        pilot d = sp_err_d
+        give back "pixel data is {c}×{d} but the area to fill is {a}×{b}"
+    }
+    give back "no error"
+}
+
+-- How the frames of a tag are played.
+pilot DIR_FORWARD = 0
+pilot DIR_REVERSE = 1
+-- Forwards, then back again, without showing the end frames twice.
+pilot DIR_PINGPONG = 2
+
+task dir_id(d: int) -> word {
+    if d == DIR_REVERSE { give back "reverse" }
+    if d == DIR_PINGPONG { give back "pingpong" }
+    give back "forward"
+}
+
+task dir_name(d: int) -> word {
+    if d == DIR_REVERSE { give back "Reverse" }
+    if d == DIR_PINGPONG { give back "Ping-pong" }
+    give back "Forward"
+}
+
+-- The direction with this id, or -1.
+task dir_from_id(id: word) -> int {
+    for each d in 0..3 {
+        if dir_id(d) == id { give back d }
+    }
+    give back -1
+}
+
+-- Tags: a named run of frames, one animation among several in a sprite. A heap record
+-- [name, from, to, direction, color]; from and to are both part of the tag.
+pilot TG_NAME = 0
+pilot TG_FROM = 1
+pilot TG_TO = 2
+pilot TG_DIR = 3
+pilot TG_COLOR = 4
+
+task tag_new(name: word, from: int, to: int, direction: int, color: int) -> int {
+    pilot t = hp_new(5, 0)
+    hp_set(t, TG_NAME, wt_new(name))
+    hp_set(t, TG_FROM, from)
+    hp_set(t, TG_TO, to)
+    hp_set(t, TG_DIR, direction)
+    hp_set(t, TG_COLOR, color)
+    give back t
+}
+
+task tag_name(t: int) -> word {
+    give back wt_get(hp_get(t, TG_NAME))
+}
+
+task tag_set_name(t: int, name: word) -> void {
+    wt_set(hp_get(t, TG_NAME), name)
+}
+
+task tag_from(t: int) -> int {
+    give back hp_get(t, TG_FROM)
+}
+
+task tag_to(t: int) -> int {
+    give back hp_get(t, TG_TO)
+}
+
+task tag_set_range(t: int, from: int, to: int) -> void {
+    hp_set(t, TG_FROM, from)
+    hp_set(t, TG_TO, to)
+}
+
+task tag_direction(t: int) -> int {
+    give back hp_get(t, TG_DIR)
+}
+
+task tag_set_direction(t: int, d: int) -> void {
+    hp_set(t, TG_DIR, d)
+}
+
+task tag_color(t: int) -> int {
+    give back hp_get(t, TG_COLOR)
+}
+
+task tag_set_color(t: int, c: int) -> void {
+    hp_set(t, TG_COLOR, c)
+}
+
+task tag_clone(t: int) -> int {
+    give back tag_new(tag_name(t), tag_from(t), tag_to(t), tag_direction(t), tag_color(t))
+}
+
+task tag_free(t: int) -> void {
+    if t <= 0 { give back }
+    wt_free(hp_get(t, TG_NAME))
+    hp_free(t)
+}
+
+task tag_equal(a: int, b: int) -> bool {
+    for each i in 1..5 {
+        if hp_get(a, i) != hp_get(b, i) { give back false }
+    }
+    give back tag_name(a) == tag_name(b)
+}
+
+task tags_clone(v: int) -> int {
+    pilot out = hp_with_capacity(hp_len(v) + 1)
+    for each i in 0..hp_len(v) { hp_push(out, tag_clone(hp_get(v, i))) }
+    give back out
+}
+
+task tags_free(v: int) -> void {
+    if v <= 0 { give back }
+    for each i in 0..hp_len(v) { tag_free(hp_get(v, i)) }
+    hp_free(v)
+}
+
+task tags_equal(a: int, b: int) -> bool {
+    if hp_len(a) != hp_len(b) { give back false }
+    for each i in 0..hp_len(a) {
+        if not tag_equal(hp_get(a, i), hp_get(b, i)) { give back false }
+    }
+    give back true
+}
+
+-- Cel keys.
+task cel_key(layer: int, frame: int) -> int {
+    give back layer * KEY_FRAMES + frame
+}
+
+task key_layer(k: int) -> int {
+    give back k / KEY_FRAMES
+}
+
+task key_frame(k: int) -> int {
+    give back k % KEY_FRAMES
+}
+
+-- Cels: the pixels of one image layer in one frame. Only the rectangle that has something
+-- in it is stored. A heap record [x, y, w, h, px], shared with hp_retain.
+pilot CL_X = 0
+pilot CL_Y = 1
+pilot CL_W = 2
+pilot CL_H = 3
+pilot CL_PX = 4
+
+-- A cel showing `img` with its top-left pixel at (x, y). The cel takes over the pixels.
+task cel_new(x: int, y: int, img: Image) -> int {
+    pilot c = hp_new(5, 0)
+    hp_set(c, CL_X, x)
+    hp_set(c, CL_Y, y)
+    hp_set(c, CL_W, img.w)
+    hp_set(c, CL_H, img.h)
+    hp_set(c, CL_PX, img.px)
+    give back c
+}
+
+-- Makes a cel from an image whose top-left pixel sits at (x, y) on the canvas, cropped to
+-- its content. 0 if the image has nothing visible in it. The image is copied.
+task cel_cropped(img: Image, x: int, y: int) -> int {
+    pilot content = img_content_bounds(img)
+    if rect_is_empty(content) { give back 0 }
+    pilot pic = img_crop(img, content)
+    for each py in 0..pic.h {
+        for each px in 0..pic.w { img_set(pic, px, py, color_normalized(img_get(pic, px, py))) }
+    }
+    give back cel_new(x + content.x, y + content.y, pic)
+}
+
+task cel_retain(c: int) -> int {
+    give back hp_retain(c)
+}
+
+-- Lets go of one share of a cel; the last one gives back its pixels.
+task cel_release(c: int) -> void {
+    if c <= 0 { give back }
+    if hp_refs(c) <= 1 { hp_release(hp_get(c, CL_PX)) }
+    hp_release(c)
+}
+
+-- Where the top-left pixel of the cel's image sits on the canvas.
+task cel_x(c: int) -> int {
+    give back hp_get(c, CL_X)
+}
+
+task cel_y(c: int) -> int {
+    give back hp_get(c, CL_Y)
+}
+
+-- The cel's pixels, shared with the cel: read them, never change them.
+task cel_image(c: int) -> Image {
+    give back Image { w: hp_get(c, CL_W), h: hp_get(c, CL_H), px: hp_get(c, CL_PX) }
+}
+
+-- The canvas rectangle this cel covers.
+task cel_rect(c: int) -> Rect {
+    give back rect(hp_get(c, CL_X), hp_get(c, CL_Y), hp_get(c, CL_W), hp_get(c, CL_H))
+}
+
+-- The pixel at a canvas position; transparent outside the cel.
+task cel_pixel(c: int, x: int, y: int) -> int {
+    give back img_get(cel_image(c), x - hp_get(c, CL_X), y - hp_get(c, CL_Y))
+}
+
+task cel_equal(a: int, b: int) -> bool {
+    if a == b { give back true }
+    if a <= 0 or b <= 0 { give back false }
+    for each i in 0..4 {
+        if hp_get(a, i) != hp_get(b, i) { give back false }
+    }
+    pilot pa = hp_get(a, CL_PX)
+    pilot pb = hp_get(b, CL_PX)
+    give back pa == pb or hp_equal(pa, pb)
+}
+
+-- Maps of cels and of grids: copies share the records, freeing lets go of them.
+task cels_clone(m: int) -> int {
+    pilot c = im_clone(m)
+    for each i in 0..im_cap(c) {
+        if im_slot_used(c, i) { hp_retain(im_slot_val(c, i)) }
+    }
+    give back c
+}
+
+task cels_free(m: int) -> void {
+    if m <= 0 { give back }
+    for each i in 0..im_cap(m) {
+        if im_slot_used(m, i) { cel_release(im_slot_val(m, i)) }
+    }
+    im_free(m)
+}
+
+task grids_free(m: int) -> void {
+    if m <= 0 { give back }
+    for each i in 0..im_cap(m) {
+        if im_slot_used(m, i) { hp_release(im_slot_val(m, i)) }
+    }
+    im_free(m)
+}
+
+-- Whether two maps hold the same keys with equal values, compared by `cmp`: 0 plain ints,
+-- 1 cels, 2 grids.
+task maps_equal(a: int, b: int, cmp: int) -> bool {
+    if im_len(a) != im_len(b) { give back false }
+    for each i in 0..im_cap(a) {
+        if im_slot_used(a, i) {
+            pilot k = im_slot_key(a, i)
+            if not im_has(b, k) { give back false }
+            pilot va = im_slot_val(a, i)
+            pilot vb = im_get(b, k, 0)
+            if cmp == 0 and va != vb { give back false }
+            if cmp == 1 and not cel_equal(va, vb) { give back false }
+            if cmp == 2 and va != vb and not grid_equal(va, vb) { give back false }
+        }
+    }
+    give back true
+}
+
+-- Puts a cel (already retained for the map) at a key, letting go of what was there.
+-- Cel 0 removes the key.
+task cels_put(m: int, k: int, c: int) -> void {
+    pilot old = im_get(m, k, 0)
+    if old > 0 { cel_release(old) }
+    if c > 0 { im_put(m, k, c) } else { im_remove(m, k) }
+}
+
+task grids_put(m: int, k: int, g: int) -> void {
+    pilot old = im_get(m, k, 0)
+    if old > 0 and old != g { hp_release(old) }
+    if g > 0 { im_put(m, k, g) } else { im_remove(m, k) }
+}
+
+task vec_free_with(v: int, kind: int) -> void {
+    if v <= 0 { give back }
+    for each i in 0..hp_len(v) {
+        pilot h = hp_get(v, i)
+        if kind == 0 { tileset_free(h) } else { slice_free(h) }
+    }
+    hp_free(v)
+}
+
+task tilesets_clone(v: int) -> int {
+    pilot out = hp_with_capacity(hp_len(v) + 1)
+    for each i in 0..hp_len(v) { hp_push(out, tileset_clone(hp_get(v, i))) }
+    give back out
+}
+
+task slices_clone(v: int) -> int {
+    pilot out = hp_with_capacity(hp_len(v) + 1)
+    for each i in 0..hp_len(v) { hp_push(out, slice_clone(hp_get(v, i))) }
+    give back out
+}
+
+task vec_equal_with(a: int, b: int, kind: int) -> bool {
+    if hp_len(a) != hp_len(b) { give back false }
+    for each i in 0..hp_len(a) {
+        pilot x = hp_get(a, i)
+        pilot y = hp_get(b, i)
+        if kind == 0 and not tileset_equal(x, y) { give back false }
+        if kind == 1 and not slice_equal(x, y) { give back false }
+    }
+    give back true
+}
+
+-- Links: an int map from a cel key to a link number.
+
+-- A link that only one cel is left in is no link.
+task links_drop_single(links: int) -> void {
+    pilot members = im_new()
+    for each i in 0..im_cap(links) {
+        if im_slot_used(links, i) {
+            pilot k = key_layer(im_slot_key(links, i)) * 4194304 + im_slot_val(links, i)
+            im_put(members, k, im_get(members, k, 0) + 1)
+        }
+    }
+    pilot lone = hp_with_capacity(8)
+    for each i in 0..im_cap(links) {
+        if im_slot_used(links, i) {
+            pilot k = key_layer(im_slot_key(links, i)) * 4194304 + im_slot_val(links, i)
+            if im_get(members, k, 0) <= 1 { hp_push(lone, im_slot_key(links, i)) }
+        }
+    }
+    for each i in 0..hp_len(lone) { im_remove(links, hp_get(lone, i)) }
+    hp_free(lone)
+    im_free(members)
+}
+
+-- A link number no cel of this layer uses yet.
+task links_new(links: int, layer: int) -> int {
+    pilot mut next = 1
+    for each i in 0..im_cap(links) {
+        if im_slot_used(links, i) and key_layer(im_slot_key(links, i)) == layer {
+            pilot n = im_slot_val(links, i) + 1
+            if n > next { next = n }
+        }
+    }
+    give back next
+}
+
+-- The sprite record.
+pilot SP_W = 0
+pilot SP_H = 1
+pilot SP_PALETTE = 2
+pilot SP_LAYERS = 3
+pilot SP_FRAMES = 4
+pilot SP_CELS = 5
+pilot SP_SEL_V = 6
+pilot SP_SEL_W = 7
+pilot SP_SEL_H = 8
+pilot SP_SYM = 9
+pilot SP_SYM_COUNT = 10
+pilot SP_TAGS = 11
+pilot SP_LINKS = 12
+pilot SP_TILESETS = 13
+pilot SP_GRIDS = 14
+pilot SP_SLICES = 15
+pilot SP_SIZE = 16
+
+task sp_alloc(w: int, h: int, palette: int, layers: int, frames: int) -> int {
+    pilot s = hp_new(SP_SIZE, 0)
+    hp_set(s, SP_W, w)
+    hp_set(s, SP_H, h)
+    hp_set(s, SP_PALETTE, palette)
+    hp_set(s, SP_LAYERS, layers)
+    hp_set(s, SP_FRAMES, frames)
+    hp_set(s, SP_CELS, im_new())
+    hp_set(s, SP_TAGS, hp_with_capacity(4))
+    hp_set(s, SP_LINKS, im_new())
+    hp_set(s, SP_TILESETS, hp_with_capacity(4))
+    hp_set(s, SP_GRIDS, im_new())
+    hp_set(s, SP_SLICES, hp_with_capacity(4))
+    give back s
+}
+
+-- A blank sprite with one layer, one frame and the default palette; a negated SE_* code if
+-- the size is outside 1..=MAX_SPRITE_SIZE.
+task sprite_new(w: int, h: int) -> int {
+    pilot layers = hp_with_capacity(4)
+    hp_push(layers, layer_image(1, "Layer 1"))
+    give back sprite_from_parts(w, h, pal_default(), layers, hp_new(1, DEFAULT_FRAME_MS), 0)
+}
+
+-- Cel sources: cels as handed to sprite_from_parts, seven slots each [layer, frame, x, y,
+-- w, h, px]. They may be any size and sit anywhere; the sprite clips and crops them. The
+-- pixels are only read.
+pilot CS_STRIDE = 7
+
+task cel_sources_new() -> int {
+    give back hp_with_capacity(CS_STRIDE * 4)
+}
+
+task cel_sources_push(v: int, layer: int, frame: int, x: int, y: int, img: Image) -> void {
+    hp_push(v, layer)
+    hp_push(v, frame)
+    hp_push(v, x)
+    hp_push(v, y)
+    hp_push(v, img.w)
+    hp_push(v, img.h)
+    hp_push(v, img.px)
+}
+
+-- Assembles a sprite, for example from a file, and checks that the pieces fit together.
+-- Takes over the palette, the layers (top-level, bottom to top) and the frames (a vector of
+-- durations); reads the cel sources. A negated SE_* code on failure, everything given back.
+task sprite_from_parts(w: int, h: int, palette: int, layers: int, frames: int, cels: int) -> int {
+    pilot code = sp_check_parts(w, h, layers, frames)
+    if code != 0 {
+        pal_free(palette)
+        tree_free(layers)
+        hp_free(frames)
+        give back -code
+    }
+    for each i in 0..hp_len(frames) {
+        pilot d = hp_get(frames, i)
+        if d < 1 { hp_set(frames, i, 1) }
+        if d > MAX_FRAME_MS { hp_set(frames, i, MAX_FRAME_MS) }
+    }
+    pilot s = sp_alloc(w, h, palette, layers, frames)
+    pilot ids_code = sp_check_ids(s)
+    if ids_code != 0 {
+        sprite_free(s)
+        give back -ids_code
+    }
+    pilot n = hp_len(cels) / CS_STRIDE
+    for each i in 0..n {
+        pilot at = i * CS_STRIDE
+        pilot layer = hp_get(cels, at)
+        pilot frame = hp_get(cels, at + 1)
+        pilot cel_code = sprite_check_cel(s, layer, frame)
+        if cel_code != 0 {
+            sprite_free(s)
+            give back -cel_code
+        }
+        pilot img = Image { w: hp_get(cels, at + 4), h: hp_get(cels, at + 5), px: hp_get(cels, at + 6) }
+        sprite_write_region(s, layer, frame, rect(hp_get(cels, at + 2), hp_get(cels, at + 3), img.w, img.h), img)
+    }
+    give back s
+}
+
+task sp_check_parts(w: int, h: int, layers: int, frames: int) -> int {
+    if w < 1 or w > MAX_SPRITE_SIZE or h < 1 or h > MAX_SPRITE_SIZE { give back sp_fail(SE_INVALID_SIZE, w, h) }
+    if hp_len(layers) == 0 { give back sp_fail(SE_NO_LAYERS, 0, 0) }
+    if hp_len(frames) == 0 { give back sp_fail(SE_NO_FRAMES, 0, 0) }
+    -- Checked before anything walks the tree, which recurses.
+    if tree_depth(layers) > MAX_GROUP_DEPTH { give back sp_fail(SE_TOO_DEEP, 0, 0) }
+    if tree_count(layers) > MAX_LAYERS { give back sp_fail(SE_TOO_MANY, TOO_MANY_LAYERS, MAX_LAYERS) }
+    if hp_len(frames) > MAX_FRAMES { give back sp_fail(SE_TOO_MANY, TOO_MANY_FRAMES, MAX_FRAMES) }
+    give back 0
+}
+
+task sp_check_ids(s: int) -> int {
+    pilot ids = sprite_layer_ids(s)
+    hp_sort(ids)
+    for each i in 1..hp_len(ids) {
+        if hp_get(ids, i - 1) == hp_get(ids, i) {
+            pilot dup = hp_get(ids, i)
+            hp_free(ids)
+            give back sp_fail(SE_DUPLICATE_LAYER, dup, 0)
+        }
+    }
+    for each i in 0..hp_len(ids) {
+        pilot id = hp_get(ids, i)
+        if id < 1 or id > MAX_LAYER_ID {
+            hp_free(ids)
+            give back sp_fail(SE_INVALID_LAYER_ID, id, 0)
+        }
+    }
+    hp_free(ids)
+    give back 0
+}
+
+-- The ids of every layer, in painting order. The caller frees the vector.
+task sprite_layer_ids(s: int) -> int {
+    pilot walk = sprite_walk(s)
+    pilot ids = hp_with_capacity(walk_len(walk) + 1)
+    for each i in 0..walk_len(walk) { hp_push(ids, layer_id(walk_layer(walk, i))) }
+    hp_free(walk)
+    give back ids
+}
+
+task sprite_free(s: int) -> void {
+    if s <= 0 { give back }
+    pal_free(hp_get(s, SP_PALETTE))
+    tree_free(hp_get(s, SP_LAYERS))
+    hp_free(hp_get(s, SP_FRAMES))
+    cels_free(hp_get(s, SP_CELS))
+    hp_release(hp_get(s, SP_SEL_V))
+    tags_free(hp_get(s, SP_TAGS))
+    im_free(hp_get(s, SP_LINKS))
+    vec_free_with(hp_get(s, SP_TILESETS), 0)
+    grids_free(hp_get(s, SP_GRIDS))
+    vec_free_with(hp_get(s, SP_SLICES), 1)
+    hp_free(s)
+}
+
+-- A copy of a sprite. Pixels, tiles and the selection are shared until one side changes
+-- them; everything else is copied.
+task sprite_clone(s: int) -> int {
+    pilot c = hp_new(SP_SIZE, 0)
+    for each i in 0..SP_SIZE { hp_set(c, i, hp_get(s, i)) }
+    hp_set(c, SP_PALETTE, pal_clone(hp_get(s, SP_PALETTE)))
+    hp_set(c, SP_LAYERS, tree_clone(hp_get(s, SP_LAYERS)))
+    hp_set(c, SP_FRAMES, hp_clone(hp_get(s, SP_FRAMES)))
+    hp_set(c, SP_CELS, cels_clone(hp_get(s, SP_CELS)))
+    hp_retain(hp_get(s, SP_SEL_V))
+    hp_set(c, SP_TAGS, tags_clone(hp_get(s, SP_TAGS)))
+    hp_set(c, SP_LINKS, im_clone(hp_get(s, SP_LINKS)))
+    hp_set(c, SP_TILESETS, tilesets_clone(hp_get(s, SP_TILESETS)))
+    hp_set(c, SP_GRIDS, cels_clone_grids(hp_get(s, SP_GRIDS)))
+    hp_set(c, SP_SLICES, slices_clone(hp_get(s, SP_SLICES)))
+    give back c
+}
+
+task cels_clone_grids(m: int) -> int {
+    pilot c = im_clone(m)
+    for each i in 0..im_cap(c) {
+        if im_slot_used(c, i) { hp_retain(im_slot_val(c, i)) }
+    }
+    give back c
+}
+
+task sprite_equal(a: int, b: int) -> bool {
+    if a == b { give back true }
+    for each i in [SP_W, SP_H, SP_SEL_W, SP_SEL_H, SP_SYM, SP_SYM_COUNT] {
+        if hp_get(a, i) != hp_get(b, i) { give back false }
+    }
+    if not pal_equal(hp_get(a, SP_PALETTE), hp_get(b, SP_PALETTE)) { give back false }
+    if not tree_equal(hp_get(a, SP_LAYERS), hp_get(b, SP_LAYERS)) { give back false }
+    if not hp_equal(hp_get(a, SP_FRAMES), hp_get(b, SP_FRAMES)) { give back false }
+    if not maps_equal(hp_get(a, SP_CELS), hp_get(b, SP_CELS), 1) { give back false }
+    pilot sa = hp_get(a, SP_SEL_V)
+    pilot sb = hp_get(b, SP_SEL_V)
+    if sa != sb and (sa == 0 or sb == 0 or not hp_equal(sa, sb)) { give back false }
+    if not tags_equal(hp_get(a, SP_TAGS), hp_get(b, SP_TAGS)) { give back false }
+    if not maps_equal(hp_get(a, SP_LINKS), hp_get(b, SP_LINKS), 0) { give back false }
+    if not vec_equal_with(hp_get(a, SP_TILESETS), hp_get(b, SP_TILESETS), 0) { give back false }
+    if not maps_equal(hp_get(a, SP_GRIDS), hp_get(b, SP_GRIDS), 2) { give back false }
+    give back vec_equal_with(hp_get(a, SP_SLICES), hp_get(b, SP_SLICES), 1)
+}
+
+task sprite_width(s: int) -> int {
+    give back hp_get(s, SP_W)
+}
+
+task sprite_height(s: int) -> int {
+    give back hp_get(s, SP_H)
+}
+
+-- The canvas rectangle.
+task sprite_bounds(s: int) -> Rect {
+    give back rect_size(hp_get(s, SP_W), hp_get(s, SP_H))
+}
+
+task sprite_palette(s: int) -> int {
+    give back hp_get(s, SP_PALETTE)
+}
+
+-- Gives the sprite a palette, which it takes over.
+task sprite_set_palette(s: int, palette: int) -> void {
+    pilot old = hp_get(s, SP_PALETTE)
+    if old != palette { pal_free(old) }
+    hp_set(s, SP_PALETTE, palette)
+}
+
+-- How strokes are mirrored: a SYM_* kind, and the count of a radial symmetry. Saved with
+-- the sprite, but a way of working rather than part of the picture.
+task sprite_symmetry(s: int) -> int {
+    give back hp_get(s, SP_SYM)
+}
+
+task sprite_symmetry_count(s: int) -> int {
+    give back hp_get(s, SP_SYM_COUNT)
+}
+
+task sprite_set_symmetry(s: int, kind: int, count: int) -> void {
+    hp_set(s, SP_SYM, kind)
+    if kind == 4 {
+        pilot mut n = count
+        if n < 2 { n = 2 }
+        if n > 16 { n = 16 }
+        hp_set(s, SP_SYM_COUNT, n)
+    } else {
+        hp_set(s, SP_SYM_COUNT, 0)
+    }
+}
+
+-- The rectangle a picture of the given size covers when it is made as large as fits on
+-- the canvas, in the middle of it.
+task sprite_fitted(s: int, width: int, height: int) -> Rect {
+    pilot cw = hp_get(s, SP_W)
+    pilot ch = hp_get(s, SP_H)
+    pilot mut iw = width
+    if iw < 1 { iw = 1 }
+    pilot mut ih = height
+    if ih < 1 { ih = 1 }
+    -- Whichever side hits the edge of the canvas first decides the scale.
+    pilot mut w = cw
+    pilot mut h = ch
+    if cw * ih <= ch * iw {
+        h = ih * cw / iw
+        if h < 1 { h = 1 }
+    } else {
+        w = iw * ch / ih
+        if w < 1 { w = 1 }
+    }
+    give back rect((cw - w) / 2, (ch - h) / 2, w, h)
+}
+
+-- The top-level layers, bottom to top.
+task sprite_layers(s: int) -> int {
+    give back hp_get(s, SP_LAYERS)
+}
+
+-- Any layer in the tree, or 0.
+task sprite_layer(s: int, id: int) -> int {
+    give back tree_find(hp_get(s, SP_LAYERS), id)
+}
+
+-- Where a layer sits in the tree; index -1 if it is not there.
+task sprite_slot_of(s: int, id: int) -> Slot {
+    give back tree_find_slot(hp_get(s, SP_LAYERS), 0, id)
+}
+
+-- The layers in a slot's list: the children of a group, or the top level for parent 0.
+-- A negated SE_* code if the parent is not a group.
+task sprite_siblings(s: int, parent: int) -> int {
+    if parent == 0 { give back hp_get(s, SP_LAYERS) }
+    pilot l = sprite_layer(s, parent)
+    if l == 0 { give back -sp_fail(SE_UNKNOWN_LAYER, parent, 0) }
+    if not layer_is_group(l) { give back -sp_fail(SE_NOT_A_GROUP, parent, 0) }
+    give back layer_children(l)
+}
+
+-- Every layer in the order they are painted. The caller frees the walk.
+task sprite_walk(s: int) -> int {
+    give back tree_walk(hp_get(s, SP_LAYERS), false)
+}
+
+-- Every layer in the order a layer list shows them. The caller frees the walk.
+task sprite_walk_top_down(s: int) -> int {
+    give back tree_walk(hp_get(s, SP_LAYERS), true)
+}
+
+-- How many layers there are, groups and their contents included.
+task sprite_layer_count(s: int) -> int {
+    give back tree_count(hp_get(s, SP_LAYERS))
+}
+
+-- Whether `id` is `ancestor` itself or somewhere inside it.
+task sprite_is_within(s: int, id: int, ancestor: int) -> bool {
+    pilot l = sprite_layer(s, ancestor)
+    if l == 0 { give back false }
+    give back layer_id(l) == id or tree_find(layer_children(l), id) > 0
+}
+
+-- Whether a layer is drawn: it and every group around it are visible.
+task sprite_is_shown(s: int, id: int) -> bool {
+    pilot walk = sprite_walk(s)
+    pilot mut shown = false
+    for each i in 0..walk_len(walk) {
+        if layer_id(walk_layer(walk, i)) == id and walk_shown(walk, i) { shown = true }
+    }
+    hp_free(walk)
+    give back shown
+}
+
+-- The frame durations, in milliseconds.
+task sprite_frames(s: int) -> int {
+    give back hp_get(s, SP_FRAMES)
+}
+
+task sprite_frame_count(s: int) -> int {
+    give back hp_len(hp_get(s, SP_FRAMES))
+}
+
+task sprite_frame_duration(s: int, frame: int) -> int {
+    give back hp_get(hp_get(s, SP_FRAMES), frame)
+}
+
+-- The selection, or the none mask when nothing is selected and every pixel may be
+-- changed. Shared with the sprite: read it, never change it.
+task sprite_selection(s: int) -> Mask {
+    pilot v = hp_get(s, SP_SEL_V)
+    if v == 0 { give back mask_none() }
+    give back Mask { w: hp_get(s, SP_SEL_W), h: hp_get(s, SP_SEL_H), v: v }
+}
+
+task sprite_has_selection(s: int) -> bool {
+    give back hp_get(s, SP_SEL_V) != 0
+}
+
+-- Whether tools may change this pixel as far as the selection is concerned.
+task sprite_is_selected(s: int, x: int, y: int) -> bool {
+    if hp_get(s, SP_SEL_V) == 0 { give back true }
+    give back mask_contains(sprite_selection(s), x, y)
+}
+
+-- Sets the selection, taking over one share of the mask. An empty mask (or the none
+-- mask) selects nothing, which means everything may be changed.
+task sprite_set_selection(s: int, m: Mask) -> void {
+    hp_release(hp_get(s, SP_SEL_V))
+    if m.v == 0 or mask_is_empty(m) {
+        hp_release(m.v)
+        hp_set(s, SP_SEL_V, 0)
+        hp_set(s, SP_SEL_W, 0)
+        hp_set(s, SP_SEL_H, 0)
+        give back
+    }
+    hp_set(s, SP_SEL_V, m.v)
+    hp_set(s, SP_SEL_W, m.w)
+    hp_set(s, SP_SEL_H, m.h)
+}
+
+-- The cel of a layer in a frame, or 0 if nothing is drawn there.
+task sprite_cel(s: int, layer: int, frame: int) -> int {
+    give back im_get(hp_get(s, SP_CELS), cel_key(layer, frame), 0)
+}
+
+-- How many non-empty cels there are.
+task sprite_cel_count(s: int) -> int {
+    give back im_len(hp_get(s, SP_CELS))
+}
+
+-- The keys of every non-empty cel, in order (key_layer, key_frame). The caller frees it.
+task sprite_cel_keys(s: int) -> int {
+    give back im_sorted_keys(hp_get(s, SP_CELS))
+}
+
+-- 0 if `layer` is an image (or tilemap) layer and the frame exists, so a cel can live
+-- there; otherwise the error.
+task sprite_check_cel(s: int, layer: int, frame: int) -> int {
+    pilot l = sprite_layer(s, layer)
+    if l == 0 { give back sp_fail(SE_UNKNOWN_LAYER, layer, 0) }
+    if not layer_has_pixels(l) { give back sp_fail(SE_NOT_AN_IMAGE_LAYER, layer, 0) }
+    if frame < 0 or frame >= sprite_frame_count(s) { give back sp_fail(SE_UNKNOWN_FRAME, frame, 0) }
+    give back 0
+}
+
+-- Like sprite_check_cel, and also that a tool may draw there: the layer is neither locked
+-- nor hidden.
+task sprite_check_drawable(s: int, layer: int, frame: int) -> int {
+    pilot code = sprite_check_cel(s, layer, frame)
+    if code != 0 { give back code }
+    if layer_locked(sprite_layer(s, layer)) { give back sp_fail(SE_LAYER_LOCKED, layer, 0) }
+    if not sprite_is_shown(s, layer) { give back sp_fail(SE_LAYER_HIDDEN, layer, 0) }
+    give back 0
+}
+
+-- The pixel of one layer at a canvas position; transparent where nothing is drawn.
+task sprite_pixel(s: int, layer: int, frame: int, x: int, y: int) -> int {
+    pilot c = sprite_cel(s, layer, frame)
+    if c == 0 { give back 0 }
+    give back cel_pixel(c, x, y)
+}
+
+-- A copy of a canvas rectangle of one layer. The caller frees it.
+task sprite_read_region(s: int, layer: int, frame: int, r: Rect) -> Image {
+    pilot c = sprite_cel(s, layer, frame)
+    if c == 0 { give back img_new(r.w, r.h) }
+    give back img_crop(cel_image(c), rect_translated(r, -cel_x(c), -cel_y(c)))
+}
+
+-- The canvas area covered by a layer (and everything inside it, for a group) in any frame.
+task sprite_layer_bounds(s: int, id: int) -> Rect {
+    pilot ids = hp_with_capacity(8)
+    pilot l = sprite_layer(s, id)
+    if l > 0 { layer_subtree_ids(l, ids) }
+    pilot cels = hp_get(s, SP_CELS)
+    pilot mut bounds = rect_empty()
+    for each i in 0..im_cap(cels) {
+        if im_slot_used(cels, i) and hp_find(ids, key_layer(im_slot_key(cels, i))) >= 0 {
+            bounds = rect_union(bounds, cel_rect(im_slot_val(cels, i)))
+        }
+    }
+    hp_free(ids)
+    give back bounds
+}
+
+-- The tags, in the order they were made.
+task sprite_tags(s: int) -> int {
+    give back hp_get(s, SP_TAGS)
+}
+
+-- Gives the sprite these tags (a vector of tag records, taken over), for building one from
+-- a file. Tags that do not fit the frames are dropped.
+task sprite_with_tags(s: int, tags: int) -> void {
+    tags_free(hp_get(s, SP_TAGS))
+    pilot count = sprite_frame_count(s)
+    pilot kept = hp_with_capacity(hp_len(tags) + 1)
+    for each i in 0..hp_len(tags) {
+        pilot t = hp_get(tags, i)
+        if tag_from(t) >= 0 and tag_from(t) <= tag_to(t) and tag_to(t) < count {
+            hp_push(kept, t)
+        } else {
+            tag_free(t)
+        }
+    }
+    hp_free(tags)
+    hp_set(s, SP_TAGS, kept)
+}
+
+-- Link groups: a flat vector of [layer, n, frame 1, ..., frame n] runs.
+
+-- Links cels, for building a sprite from a file: each group is a layer and the frames whose
+-- cels are one and the same. The first frame's cel is the one kept. Reads `groups`.
+task sprite_with_links(s: int, groups: int) -> void {
+    pilot links = hp_get(s, SP_LINKS)
+    pilot cels = hp_get(s, SP_CELS)
+    pilot count = sprite_frame_count(s)
+    pilot mut at = 0
+    while at + 1 < hp_len(groups) {
+        pilot layer = hp_get(groups, at)
+        pilot n = hp_get(groups, at + 1)
+        pilot first = at + 2
+        at = first + n
+        pilot mut valid = sprite_check_cel(s, layer, 0) == 0 and n > 1 and at <= hp_len(groups)
+        if valid {
+            for each i in 0..n {
+                pilot f = hp_get(groups, first + i)
+                if f < 0 or f >= count { valid = false }
+            }
+        }
+        if valid {
+            pilot link = links_new(links, layer)
+            pilot cel = im_get(cels, cel_key(layer, hp_get(groups, first)), 0)
+            for each i in 0..n {
+                pilot k = cel_key(layer, hp_get(groups, first + i))
+                im_put(links, k, link)
+                if im_get(cels, k, 0) != cel { cels_put(cels, k, cel_retain(cel)) }
+            }
+        }
+    }
+}
+
+-- The frames whose cels on this layer are linked with the one in `frame`, that frame
+-- included, in order. Empty if the cel is not linked. The caller frees the vector.
+task sprite_linked_frames(s: int, layer: int, frame: int) -> int {
+    pilot links = hp_get(s, SP_LINKS)
+    pilot out = hp_with_capacity(4)
+    pilot link = im_get(links, cel_key(layer, frame), 0)
+    if link == 0 { give back out }
+    for each i in 0..im_cap(links) {
+        if im_slot_used(links, i) and im_slot_val(links, i) == link and key_layer(im_slot_key(links, i)) == layer {
+            hp_push(out, key_frame(im_slot_key(links, i)))
+        }
+    }
+    hp_sort(out)
+    give back out
+}
+
+-- Every group of linked cels, as a flat link-group vector, in a fixed order. The caller
+-- frees the vector.
+task sprite_link_groups(s: int) -> int {
+    pilot out = hp_with_capacity(8)
+    pilot keys = im_sorted_keys(hp_get(s, SP_LINKS))
+    pilot seen = im_new()
+    for each i in 0..hp_len(keys) {
+        pilot k = hp_get(keys, i)
+        if not im_has(seen, k) {
+            pilot layer = key_layer(k)
+            pilot frames = sprite_linked_frames(s, layer, key_frame(k))
+            hp_push(out, layer)
+            hp_push(out, hp_len(frames))
+            for each f in 0..hp_len(frames) {
+                hp_push(out, hp_get(frames, f))
+                im_put(seen, cel_key(layer, hp_get(frames, f)), 1)
+            }
+            hp_free(frames)
+        }
+    }
+    im_free(seen)
+    hp_free(keys)
+    give back out
+}
+
+-- Tilesets and tilemap cels.
+task sprite_tilesets(s: int) -> int {
+    give back hp_get(s, SP_TILESETS)
+}
+
+-- The tileset with this id, or 0.
+task sprite_tileset(s: int, id: int) -> int {
+    give back tilesets_find(hp_get(s, SP_TILESETS), id)
+}
+
+task tilesets_find(sets: int, id: int) -> int {
+    for each i in 0..hp_len(sets) {
+        if tileset_id(hp_get(sets, i)) == id { give back hp_get(sets, i) }
+    }
+    give back 0
+}
+
+-- The tileset a layer draws from, if it is a tilemap layer; otherwise 0.
+task sprite_tileset_of(s: int, layer: int) -> int {
+    pilot l = sprite_layer(s, layer)
+    if l == 0 or not layer_is_tilemap(l) { give back 0 }
+    give back sprite_tileset(s, layer_tileset(l))
+}
+
+-- The tiles of a tilemap cel; 0 if it has none.
+task sprite_grid(s: int, layer: int, frame: int) -> int {
+    give back im_get(hp_get(s, SP_GRIDS), cel_key(layer, frame), 0)
+}
+
+task tiles_div_up(a: int, b: int) -> int {
+    give back (a + b - 1) / b
+}
+
+-- How many tiles of a set cover the canvas, across and down.
+task sprite_grid_width(s: int, set: int) -> int {
+    give back tiles_div_up(hp_get(s, SP_W), tileset_tile_width(set))
+}
+
+task sprite_grid_height(s: int, set: int) -> int {
+    give back tiles_div_up(hp_get(s, SP_H), tileset_tile_height(set))
+}
+
+-- The keys of every tilemap cel that has tiles, in order. The caller frees the vector.
+task sprite_grid_keys(s: int) -> int {
+    give back im_sorted_keys(hp_get(s, SP_GRIDS))
+}
+
+-- What a tile edit needs to know about the sprite around it: a heap record [canvas w,
+-- canvas h, pairs], pairs being every tilemap layer and the tileset it uses.
+task sprite_tile_context(s: int) -> int {
+    pilot tc = hp_new(3, 0)
+    hp_set(tc, 0, hp_get(s, SP_W))
+    hp_set(tc, 1, hp_get(s, SP_H))
+    pilot pairs = hp_with_capacity(4)
+    pilot walk = sprite_walk(s)
+    for each i in 0..walk_len(walk) {
+        pilot l = walk_layer(walk, i)
+        if layer_is_tilemap(l) {
+            hp_push(pairs, layer_id(l))
+            hp_push(pairs, layer_tileset(l))
+        }
+    }
+    hp_free(walk)
+    hp_set(tc, 2, pairs)
+    give back tc
+}
+
+task tc_free(tc: int) -> void {
+    hp_free(hp_get(tc, 2))
+    hp_free(tc)
+}
+
+-- The tileset a layer uses in a tile context, or -1.
+task tc_tileset_of(tc: int, layer: int) -> int {
+    pilot pairs = hp_get(tc, 2)
+    pilot mut i = 0
+    while i < hp_len(pairs) {
+        if hp_get(pairs, i) == layer { give back hp_get(pairs, i + 1) }
+        i = i + 2
+    }
+    give back -1
+}
+
+-- Gives the sprite tilesets (a vector, taken over) and the tiles of its tilemap cels (a
+-- flat vector of [layer, frame, grid] whose grids are taken over), for building one from a
+-- file. Grids for layers that are not tilemaps, or of the wrong size, are dropped.
+task sprite_with_tiles(s: int, tilesets: int, grids: int) -> void {
+    vec_free_with(hp_get(s, SP_TILESETS), 0)
+    hp_set(s, SP_TILESETS, tilesets)
+    pilot tc = sprite_tile_context(s)
+    pilot map = hp_get(s, SP_GRIDS)
+    pilot mut at = 0
+    while at + 2 < hp_len(grids) {
+        pilot layer = hp_get(grids, at)
+        pilot frame = hp_get(grids, at + 1)
+        pilot g = hp_get(grids, at + 2)
+        at = at + 3
+        pilot set = sprite_tileset_of(s, layer)
+        pilot mut fits = set > 0 and frame >= 0 and frame < sprite_frame_count(s)
+        if fits { fits = sprite_grid_width(s, set) == grid_width(g) and sprite_grid_height(s, set) == grid_height(g) }
+        if fits {
+            -- Every cell has to name a tile the set has (or none).
+            pilot n = tileset_len(set)
+            for each i in 0..grid_cell_count(g) {
+                pilot t = grid_cell(g, i)
+                if t < 0 or t > n { fits = false }
+            }
+        }
+        if fits and not grid_is_empty(g) {
+            grids_put(map, cel_key(layer, frame), g)
+        } else {
+            hp_release(g)
+        }
+    }
+    hp_free(grids)
+    pilot st = sprite_frame_state(s)
+    for each i in 0..hp_len(tilesets) { fs_redraw(st, tc, tileset_id(hp_get(tilesets, i))) }
+    sprite_set_frame_state(s, st)
+    tc_free(tc)
+}
+
+task sprite_slices(s: int) -> int {
+    give back hp_get(s, SP_SLICES)
+}
+
+-- Gives the sprite these slices (a vector of slice records, taken over).
+task sprite_set_slices(s: int, slices: int) -> void {
+    pilot old = hp_get(s, SP_SLICES)
+    if old != slices { vec_free_with(old, 1) }
+    hp_set(s, SP_SLICES, slices)
+}
+
+-- Frame state: everything that is laid out along the time axis, and so changes together
+-- when frames are added, removed or reordered. A heap record [frames, cels, links, tags,
+-- tilesets, grids], each part owned by the state.
+pilot FS_FRAMES = 0
+pilot FS_CELS = 1
+pilot FS_LINKS = 2
+pilot FS_TAGS = 3
+pilot FS_TILESETS = 4
+pilot FS_GRIDS = 5
+
+task sprite_frame_state(s: int) -> int {
+    pilot st = hp_new(6, 0)
+    hp_set(st, FS_FRAMES, hp_clone(hp_get(s, SP_FRAMES)))
+    hp_set(st, FS_CELS, cels_clone(hp_get(s, SP_CELS)))
+    hp_set(st, FS_LINKS, im_clone(hp_get(s, SP_LINKS)))
+    hp_set(st, FS_TAGS, tags_clone(hp_get(s, SP_TAGS)))
+    hp_set(st, FS_TILESETS, tilesets_clone(hp_get(s, SP_TILESETS)))
+    hp_set(st, FS_GRIDS, cels_clone_grids(hp_get(s, SP_GRIDS)))
+    give back st
+}
+
+task fs_clone(st: int) -> int {
+    pilot c = hp_new(6, 0)
+    hp_set(c, FS_FRAMES, hp_clone(hp_get(st, FS_FRAMES)))
+    hp_set(c, FS_CELS, cels_clone(hp_get(st, FS_CELS)))
+    hp_set(c, FS_LINKS, im_clone(hp_get(st, FS_LINKS)))
+    hp_set(c, FS_TAGS, tags_clone(hp_get(st, FS_TAGS)))
+    hp_set(c, FS_TILESETS, tilesets_clone(hp_get(st, FS_TILESETS)))
+    hp_set(c, FS_GRIDS, cels_clone_grids(hp_get(st, FS_GRIDS)))
+    give back c
+}
+
+task fs_free(st: int) -> void {
+    if st <= 0 { give back }
+    hp_free(hp_get(st, FS_FRAMES))
+    cels_free(hp_get(st, FS_CELS))
+    im_free(hp_get(st, FS_LINKS))
+    tags_free(hp_get(st, FS_TAGS))
+    vec_free_with(hp_get(st, FS_TILESETS), 0)
+    grids_free(hp_get(st, FS_GRIDS))
+    hp_free(st)
+}
+
+task fs_equal(a: int, b: int) -> bool {
+    if not hp_equal(hp_get(a, FS_FRAMES), hp_get(b, FS_FRAMES)) { give back false }
+    if not maps_equal(hp_get(a, FS_CELS), hp_get(b, FS_CELS), 1) { give back false }
+    if not maps_equal(hp_get(a, FS_LINKS), hp_get(b, FS_LINKS), 0) { give back false }
+    if not tags_equal(hp_get(a, FS_TAGS), hp_get(b, FS_TAGS)) { give back false }
+    if not vec_equal_with(hp_get(a, FS_TILESETS), hp_get(b, FS_TILESETS), 0) { give back false }
+    give back maps_equal(hp_get(a, FS_GRIDS), hp_get(b, FS_GRIDS), 2)
+}
+
+-- Puts a frame state into the sprite, which takes it over.
+task sprite_set_frame_state(s: int, st: int) -> void {
+    hp_free(hp_get(s, SP_FRAMES))
+    cels_free(hp_get(s, SP_CELS))
+    im_free(hp_get(s, SP_LINKS))
+    tags_free(hp_get(s, SP_TAGS))
+    vec_free_with(hp_get(s, SP_TILESETS), 0)
+    grids_free(hp_get(s, SP_GRIDS))
+    hp_set(s, SP_FRAMES, hp_get(st, FS_FRAMES))
+    hp_set(s, SP_CELS, hp_get(st, FS_CELS))
+    hp_set(s, SP_LINKS, hp_get(st, FS_LINKS))
+    hp_set(s, SP_TAGS, hp_get(st, FS_TAGS))
+    hp_set(s, SP_TILESETS, hp_get(st, FS_TILESETS))
+    hp_set(s, SP_GRIDS, hp_get(st, FS_GRIDS))
+    hp_free(st)
+}
+
+-- A map keyed by cel key with every frame moved: place[old] is where the frame at `old`
+-- goes, or -1 if it is removed. `kind` says what the values are: 0 ints, 1 cels, 2 grids.
+-- The old map is given back.
+task remap_keys(m: int, place: int, kind: int) -> int {
+    pilot out = im_new()
+    for each i in 0..im_cap(m) {
+        if im_slot_used(m, i) {
+            pilot k = im_slot_key(m, i)
+            pilot v = im_slot_val(m, i)
+            pilot f = key_frame(k)
+            pilot mut to = -1
+            if f < hp_len(place) { to = hp_get(place, f) }
+            if to >= 0 {
+                im_put(out, cel_key(key_layer(k), to), v)
+            } else if kind == 1 {
+                cel_release(v)
+            } else if kind == 2 {
+                hp_release(v)
+            }
+        }
+    }
+    im_free(m)
+    give back out
+}
+
+-- Gives every frame a new position: place[old] is where the frame at `old` goes, or -1 if
+-- it is removed. Cels, links and grids move with their frames.
+task fs_remap(st: int, place: int) -> void {
+    hp_set(st, FS_CELS, remap_keys(hp_get(st, FS_CELS), place, 1))
+    hp_set(st, FS_LINKS, remap_keys(hp_get(st, FS_LINKS), place, 0))
+    hp_set(st, FS_GRIDS, remap_keys(hp_get(st, FS_GRIDS), place, 2))
+    links_drop_single(hp_get(st, FS_LINKS))
+}
+
+task fs_drop_single_links(st: int) -> void {
+    links_drop_single(hp_get(st, FS_LINKS))
+}
+
+task fs_new_link(st: int, layer: int) -> int {
+    give back links_new(hp_get(st, FS_LINKS), layer)
+}
+
+-- Redraws the cels of every tilemap layer that uses `tileset` from their grids.
+task fs_redraw(st: int, tc: int, tileset: int) -> void {
+    pilot set = tilesets_find(hp_get(st, FS_TILESETS), tileset)
+    if set == 0 { give back }
+    pilot grids = hp_get(st, FS_GRIDS)
+    pilot cels = hp_get(st, FS_CELS)
+    -- A cel without tiles is no cel.
+    pilot drop = hp_with_capacity(4)
+    for each i in 0..im_cap(grids) {
+        if im_slot_used(grids, i) and grid_is_empty(im_slot_val(grids, i)) { hp_push(drop, im_slot_key(grids, i)) }
+    }
+    for each i in 0..hp_len(drop) { grids_put(grids, hp_get(drop, i), 0) }
+    hp_clear(drop)
+    for each i in 0..im_cap(cels) {
+        if im_slot_used(cels, i) {
+            pilot k = im_slot_key(cels, i)
+            if tc_tileset_of(tc, key_layer(k)) == tileset and not im_has(grids, k) { hp_push(drop, k) }
+        }
+    }
+    for each i in 0..hp_len(drop) { cels_put(cels, hp_get(drop, i), 0) }
+    hp_free(drop)
+    pilot canvas = rect_size(hp_get(tc, 0), hp_get(tc, 1))
+    for each i in 0..im_cap(grids) {
+        if im_slot_used(grids, i) {
+            pilot k = im_slot_key(grids, i)
+            if tc_tileset_of(tc, key_layer(k)) == tileset {
+                pilot full = grid_render(im_slot_val(grids, i), set)
+                pilot picture = img_crop(full, canvas)
+                img_free(full)
+                cels_put(cels, k, cel_cropped(picture, 0, 0))
+                img_free(picture)
+            }
+        }
+    }
+}
+
+-- Puts tiles into cells of one tilemap cel: `cells` is a flat vector of (column, row,
+-- tile number) triples.
+task fs_set_tiles(st: int, tc: int, layer: int, frame: int, cells: int) -> void {
+    pilot id = tc_tileset_of(tc, layer)
+    if id < 0 { give back }
+    pilot set = tilesets_find(hp_get(st, FS_TILESETS), id)
+    if set == 0 { give back }
+    pilot width = tiles_div_up(hp_get(tc, 0), tileset_tile_width(set))
+    pilot height = tiles_div_up(hp_get(tc, 1), tileset_tile_height(set))
+    pilot count = tileset_len(set)
+    pilot grids = hp_get(st, FS_GRIDS)
+    pilot k = cel_key(layer, frame)
+    pilot mut g = im_get(grids, k, 0)
+    if g == 0 {
+        g = grid_new(width, height)
+    } else {
+        g = hp_unique(g)
+    }
+    im_put(grids, k, g)
+    pilot mut i = 0
+    while i + 2 < hp_len(cells) {
+        pilot t = hp_get(cells, i + 2)
+        if t <= count { grid_set(g, hp_get(cells, i), hp_get(cells, i + 1), t) } else { grid_set(g, hp_get(cells, i), hp_get(cells, i + 1), 0) }
+        i = i + 3
+    }
+    fs_redraw(st, tc, id)
+}
+
+-- Writes pixels onto a tilemap cel by changing its tiles: a cell that holds a tile changes
+-- that tile, and with it every other cell holding it; an empty cell gets a new tile, or an
+-- existing one that looks the same. Afterwards tiles that have become alike are merged and
+-- tiles with nothing left in them are dropped.
+task fs_edit_tile_pixels(st: int, tc: int, layer: int, frame: int, r: Rect, pixels: Image) -> void {
+    pilot id = tc_tileset_of(tc, layer)
+    if id < 0 { give back }
+    pilot sets = hp_get(st, FS_TILESETS)
+    pilot set = tilesets_find(sets, id)
+    if set == 0 { give back }
+    pilot canvas = rect_size(hp_get(tc, 0), hp_get(tc, 1))
+    pilot target = rect_intersect(r, canvas)
+    if rect_is_empty(target) { give back }
+    -- What the tiles looked like before this write: the incoming pixels were worked out
+    -- against that, however many cells share a tile.
+    pilot before = tileset_clone(set)
+    pilot tw = tileset_tile_width(set)
+    pilot th = tileset_tile_height(set)
+    pilot width = tiles_div_up(hp_get(tc, 0), tw)
+    pilot height = tiles_div_up(hp_get(tc, 1), th)
+    pilot grids = hp_get(st, FS_GRIDS)
+    pilot k = cel_key(layer, frame)
+    pilot old = im_get(grids, k, 0)
+    pilot mut g = 0
+    if old > 0 and grid_width(old) == width and grid_height(old) == height {
+        g = hp_clone(old)
+    } else {
+        g = grid_new(width, height)
+    }
+    pilot changes = hp_with_capacity(64)
+    for each cy in (target.y / th)..((rect_bottom(target) - 1) / th + 1) {
+        for each cx in (target.x / tw)..((rect_right(target) - 1) / tw + 1) {
+            pilot number = grid_get(g, cx, cy)
+            pilot cell = rect_intersect(rect(cx * tw, cy * th, tw, th), target)
+            -- The pixels this write changes in the cell, as places in the tile.
+            hp_clear(changes)
+            pilot was = tileset_tile(before, number)
+            for each y in cell.y..rect_bottom(cell) {
+                for each x in cell.x..rect_right(cell) {
+                    pilot fresh = color_normalized(img_get(pixels, x - r.x, y - r.y))
+                    pilot lx = x - cx * tw
+                    pilot ly = y - cy * th
+                    pilot mut prior = 0
+                    if was.px != 0 { prior = img_get(was, lx, ly) }
+                    if fresh != prior {
+                        hp_push(changes, lx)
+                        hp_push(changes, ly)
+                        hp_push(changes, fresh)
+                    }
+                }
+            }
+            if hp_len(changes) > 0 {
+                pilot tile = tileset_tile_mut(set, number)
+                if tile.px != 0 {
+                    pilot mut i = 0
+                    while i < hp_len(changes) {
+                        img_set(tile, hp_get(changes, i), hp_get(changes, i + 1), hp_get(changes, i + 2))
+                        i = i + 3
+                    }
+                } else {
+                    pilot picture = img_new(tw, th)
+                    pilot mut i = 0
+                    while i < hp_len(changes) {
+                        img_set(picture, hp_get(changes, i), hp_get(changes, i + 1), hp_get(changes, i + 2))
+                        i = i + 3
+                    }
+                    -- A full set takes no new tiles: the cell stays empty.
+                    pilot mut found = tileset_find(set, picture)
+                    if found > 0 {
+                        img_free(picture)
+                    } else if tileset_len(set) < MAX_TILES {
+                        found = tileset_push(set, picture)
+                    } else {
+                        img_free(picture)
+                    }
+                    if found > 0 { grid_set(g, cx, cy, found) }
+                }
+            }
+        }
+    }
+    hp_free(changes)
+    tileset_free(before)
+    grids_put(grids, k, g)
+    pilot renumber = tileset_tidy(set)
+    for each i in 0..im_cap(grids) {
+        if im_slot_used(grids, i) and tc_tileset_of(tc, key_layer(im_slot_key(grids, i))) == id {
+            pilot unique = hp_unique(im_slot_val(grids, i))
+            im_slot_set_val(grids, i, unique)
+            grid_renumber(unique, renumber)
+        }
+    }
+    hp_free(renumber)
+    fs_redraw(st, tc, id)
+}
+
+-- Canvas state: the size of the canvas and everything whose coordinates depend on it. A
+-- heap record [w, h, cels, selection v, selection w, selection h, references], references
+-- being [layer id, x, y, w, h] for every reference layer.
+pilot CV_W = 0
+pilot CV_H = 1
+pilot CV_CELS = 2
+pilot CV_SEL_V = 3
+pilot CV_SEL_W = 4
+pilot CV_SEL_H = 5
+pilot CV_REFS = 6
+
+task sprite_canvas_state(s: int) -> int {
+    pilot st = hp_new(7, 0)
+    hp_set(st, CV_W, hp_get(s, SP_W))
+    hp_set(st, CV_H, hp_get(s, SP_H))
+    hp_set(st, CV_CELS, cels_clone(hp_get(s, SP_CELS)))
+    hp_set(st, CV_SEL_V, hp_retain(hp_get(s, SP_SEL_V)))
+    hp_set(st, CV_SEL_W, hp_get(s, SP_SEL_W))
+    hp_set(st, CV_SEL_H, hp_get(s, SP_SEL_H))
+    pilot refs = hp_with_capacity(5)
+    pilot walk = sprite_walk(s)
+    for each i in 0..walk_len(walk) {
+        pilot l = walk_layer(walk, i)
+        if layer_is_reference(l) {
+            pilot r = layer_ref_rect(l)
+            hp_push(refs, layer_id(l))
+            hp_push(refs, r.x)
+            hp_push(refs, r.y)
+            hp_push(refs, r.w)
+            hp_push(refs, r.h)
+        }
+    }
+    hp_free(walk)
+    hp_set(st, CV_REFS, refs)
+    give back st
+}
+
+task cs_clone(st: int) -> int {
+    pilot c = hp_new(7, 0)
+    for each i in 0..7 { hp_set(c, i, hp_get(st, i)) }
+    hp_set(c, CV_CELS, cels_clone(hp_get(st, CV_CELS)))
+    hp_retain(hp_get(st, CV_SEL_V))
+    hp_set(c, CV_REFS, hp_clone(hp_get(st, CV_REFS)))
+    give back c
+}
+
+task cs_free(st: int) -> void {
+    if st <= 0 { give back }
+    cels_free(hp_get(st, CV_CELS))
+    hp_release(hp_get(st, CV_SEL_V))
+    hp_free(hp_get(st, CV_REFS))
+    hp_free(st)
+}
+
+task cs_equal(a: int, b: int) -> bool {
+    for each i in [CV_W, CV_H, CV_SEL_W, CV_SEL_H] {
+        if hp_get(a, i) != hp_get(b, i) { give back false }
+    }
+    if not maps_equal(hp_get(a, CV_CELS), hp_get(b, CV_CELS), 1) { give back false }
+    pilot sa = hp_get(a, CV_SEL_V)
+    pilot sb = hp_get(b, CV_SEL_V)
+    if sa != sb and (sa == 0 or sb == 0 or not hp_equal(sa, sb)) { give back false }
+    give back hp_equal(hp_get(a, CV_REFS), hp_get(b, CV_REFS))
+}
+
+-- Puts a canvas state into the sprite, which takes it over.
+task sprite_set_canvas_state(s: int, st: int) -> void {
+    hp_set(s, SP_W, hp_get(st, CV_W))
+    hp_set(s, SP_H, hp_get(st, CV_H))
+    cels_free(hp_get(s, SP_CELS))
+    hp_set(s, SP_CELS, hp_get(st, CV_CELS))
+    hp_release(hp_get(s, SP_SEL_V))
+    hp_set(s, SP_SEL_V, hp_get(st, CV_SEL_V))
+    hp_set(s, SP_SEL_W, hp_get(st, CV_SEL_W))
+    hp_set(s, SP_SEL_H, hp_get(st, CV_SEL_H))
+    pilot refs = hp_get(st, CV_REFS)
+    pilot mut i = 0
+    while i + 4 < hp_len(refs) {
+        pilot l = sprite_layer(s, hp_get(refs, i))
+        if l > 0 and layer_is_reference(l) {
+            layer_set_ref_rect(l, rect(hp_get(refs, i + 1), hp_get(refs, i + 2), hp_get(refs, i + 3), hp_get(refs, i + 4)))
+        }
+        i = i + 5
+    }
+    hp_free(refs)
+    hp_free(st)
+}
+
+-- Shared cels: every cel as [layer, frame, x, y, w, h, px], in order, the pictures shared
+-- with the cels (hp_retain), so linked and copied frames cost nothing more.
+pilot SC_STRIDE = 7
+
+task sprite_shared_cels(s: int) -> int {
+    pilot keys = sprite_cel_keys(s)
+    pilot out = hp_with_capacity(hp_len(keys) * SC_STRIDE + 1)
+    for each i in 0..hp_len(keys) {
+        pilot k = hp_get(keys, i)
+        pilot c = im_get(hp_get(s, SP_CELS), k, 0)
+        hp_push(out, key_layer(k))
+        hp_push(out, key_frame(k))
+        hp_push(out, cel_x(c))
+        hp_push(out, cel_y(c))
+        hp_push(out, hp_get(c, CL_W))
+        hp_push(out, hp_get(c, CL_H))
+        hp_push(out, hp_retain(hp_get(c, CL_PX)))
+    }
+    hp_free(keys)
+    give back out
+}
+
+task shared_cels_free(v: int) -> void {
+    if v <= 0 { give back }
+    pilot mut i = 0
+    while i + SC_STRIDE <= hp_len(v) {
+        hp_release(hp_get(v, i + 6))
+        i = i + SC_STRIDE
+    }
+    hp_free(v)
+}
+
+-- How a reference picture moves when the canvas is rebuilt.
+pilot PLACE_TRANSLATE = 0
+pilot PLACE_SCALE = 1
+
+task scale_at(at: int, old: int, new: int) -> int {
+    pilot mut o = old
+    if o < 1 { o = 1 }
+    pilot n = at * new
+    pilot q = n / o
+    if n % o < 0 { give back q - 1 }
+    give back q
+}
+
+-- Where a reference picture goes that was shown over `r`: moved by (a, b) for
+-- PLACE_TRANSLATE; for PLACE_SCALE scaled from a canvas a×b to c×d.
+task place_rect(r: Rect, kind: int, a: int, b: int, c: int, d: int) -> Rect {
+    if kind == PLACE_TRANSLATE { give back rect_translated(r, a, b) }
+    give back rect_from_edges(scale_at(r.x, a, c), scale_at(r.y, b, d), scale_at(rect_right(r), a, c), scale_at(rect_bottom(r), b, d))
+}
+
+-- Replaces the canvas size and every cel (shared cels, taken over). The cels are clipped
+-- and cropped as usual; place_kind and a..d say where reference pictures go (place_rect).
+task sprite_rebuild_canvas(s: int, w: int, h: int, cels: int, place_kind: int, a: int, b: int, c: int, d: int) -> void {
+    pilot st = sprite_canvas_state(s)
+    pilot refs = hp_get(st, CV_REFS)
+    pilot mut i = 0
+    while i + 4 < hp_len(refs) {
+        pilot r = place_rect(rect(hp_get(refs, i + 1), hp_get(refs, i + 2), hp_get(refs, i + 3), hp_get(refs, i + 4)), place_kind, a, b, c, d)
+        hp_set(refs, i + 1, r.x)
+        hp_set(refs, i + 2, r.y)
+        hp_set(refs, i + 3, r.w)
+        hp_set(refs, i + 4, r.h)
+        i = i + 5
+    }
+    hp_set(st, CV_W, w)
+    hp_set(st, CV_H, h)
+    cels_free(hp_get(st, CV_CELS))
+    hp_set(st, CV_CELS, im_new())
+    hp_release(hp_get(st, CV_SEL_V))
+    hp_set(st, CV_SEL_V, 0)
+    hp_set(st, CV_SEL_W, 0)
+    hp_set(st, CV_SEL_H, 0)
+    sprite_set_canvas_state(s, st)
+    -- Cels that shared a picture at the same place still share one afterwards: it is
+    -- clipped and cropped once. That keeps linked cels linked as well. `made` maps a
+    -- picture to the first of a chain of [x, y, cel, next] entries in `chain`.
+    pilot made = im_new()
+    pilot chain = hp_with_capacity(16)
+    pilot map = hp_get(s, SP_CELS)
+    pilot mut at = 0
+    while at + SC_STRIDE <= hp_len(cels) {
+        pilot layer = hp_get(cels, at)
+        pilot frame = hp_get(cels, at + 1)
+        pilot x = hp_get(cels, at + 2)
+        pilot y = hp_get(cels, at + 3)
+        pilot px = hp_get(cels, at + 6)
+        pilot k = cel_key(layer, frame)
+        pilot mut e = im_get(made, px, -1)
+        pilot mut found = -1
+        while e >= 0 and found < 0 {
+            if hp_get(chain, e) == x and hp_get(chain, e + 1) == y { found = e }
+            e = hp_get(chain, e + 3)
+        }
+        if found >= 0 {
+            pilot made_cel = hp_get(chain, found + 2)
+            if made_cel > 0 { cels_put(map, k, cel_retain(made_cel)) } else { cels_put(map, k, 0) }
+        } else {
+            pilot img = Image { w: hp_get(cels, at + 4), h: hp_get(cels, at + 5), px: px }
+            sp_write_cel(s, layer, frame, rect(x, y, img.w, img.h), img)
+            pilot entry = hp_len(chain)
+            hp_push(chain, x)
+            hp_push(chain, y)
+            hp_push(chain, im_get(map, k, 0))
+            hp_push(chain, im_get(made, px, -1))
+            im_put(made, px, entry)
+        }
+        at = at + SC_STRIDE
+    }
+    im_free(made)
+    hp_free(chain)
+    shared_cels_free(cels)
+}
+
+-- Replaces the pixels of `r` with `pixels` (which must be r-sized), then re-crops the cel
+-- to its content. Anything outside the canvas is dropped. Cels linked with this one change
+-- with it. The caller has checked that the layer and frame exist.
+task sprite_write_region(s: int, layer: int, frame: int, r: Rect, pixels: Image) -> void {
+    sp_write_cel(s, layer, frame, r, pixels)
+    pilot links = hp_get(s, SP_LINKS)
+    pilot k = cel_key(layer, frame)
+    pilot link = im_get(links, k, 0)
+    if link == 0 { give back }
+    pilot cels = hp_get(s, SP_CELS)
+    pilot cel = im_get(cels, k, 0)
+    pilot others = hp_with_capacity(4)
+    for each i in 0..im_cap(links) {
+        if im_slot_used(links, i) {
+            pilot other = im_slot_key(links, i)
+            if key_layer(other) == layer and other != k and im_slot_val(links, i) == link { hp_push(others, other) }
+        }
+    }
+    for each i in 0..hp_len(others) {
+        pilot other = hp_get(others, i)
+        if cel > 0 { cels_put(cels, other, cel_retain(cel)) } else { cels_put(cels, other, 0) }
+    }
+    hp_free(others)
+}
+
+-- Writes one cel, leaving any cels linked with it alone.
+task sp_write_cel(s: int, layer: int, frame: int, r: Rect, pixels: Image) -> void {
+    pilot target = rect_intersect(r, sprite_bounds(s))
+    if rect_is_empty(target) { give back }
+    pilot cels = hp_get(s, SP_CELS)
+    pilot k = cel_key(layer, frame)
+    pilot old = im_get(cels, k, 0)
+    if old > 0 { im_remove(cels, k) }
+    pilot mut old_rect = rect_empty()
+    if old > 0 { old_rect = cel_rect(old) }
+    pilot grown = rect_union(old_rect, target)
+
+    pilot mut img = Image { w: 0, h: 0, px: 0 }
+    if old > 0 and rect_eq(grown, old_rect) {
+        pilot px = hp_get(old, CL_PX)
+        if hp_refs(old) <= 1 and hp_refs(px) <= 1 {
+            -- Nobody else holds these pixels: change them where they are.
+            img = cel_image(old)
+            hp_free(old)
+        } else {
+            img = img_clone(cel_image(old))
+            cel_release(old)
+        }
+    } else if old > 0 {
+        img = img_new(grown.w, grown.h)
+        img_blit(img, cel_image(old), old_rect.x - grown.x, old_rect.y - grown.y)
+        cel_release(old)
+    } else {
+        img = img_new(grown.w, grown.h)
+    }
+
+    -- Only erasing can leave the cel with an empty border to crop away.
+    pilot mut erased = false
+    for each y in target.y..rect_bottom(target) {
+        for each x in target.x..rect_right(target) {
+            pilot c = color_normalized(img_get(pixels, x - r.x, y - r.y))
+            if c == 0 { erased = true }
+            img_set(img, x - grown.x, y - grown.y, c)
+        }
+    }
+
+    pilot mut cel_rect_now = grown
+    if erased {
+        pilot content = img_content_bounds(img)
+        if rect_is_empty(content) {
+            img_free(img)
+            give back
+        }
+        if not rect_eq(content, img_bounds(img)) {
+            pilot cropped = img_crop(img, content)
+            img_free(img)
+            img = cropped
+            cel_rect_now = rect_translated(content, grown.x, grown.y)
+        }
+    }
+    im_put(cels, k, cel_new(cel_rect_now.x, cel_rect_now.y, img))
+}
+
+-- The children list a slot points into: the top level for parent 0, a group's children,
+-- or 0 if the parent is not a group.
+task sp_children(s: int, parent: int) -> int {
+    if parent == 0 { give back hp_get(s, SP_LAYERS) }
+    pilot l = sprite_layer(s, parent)
+    if l == 0 or not layer_is_group(l) { give back 0 }
+    give back layer_children(l)
+}
+
+-- Placed cels: a flat vector of [layer, frame, cel], each cel one share owned by the
+-- vector.
+task placed_free(v: int) -> void {
+    if v <= 0 { give back }
+    pilot mut i = 0
+    while i + 2 < hp_len(v) {
+        cel_release(hp_get(v, i + 2))
+        i = i + 3
+    }
+    hp_free(v)
+}
+
+-- Puts a layer (with everything inside it) and its placed cels into the tree; both are
+-- taken over. Does nothing (and gives them back) if the slot's parent is not a group; an
+-- index past the end appends.
+task sprite_insert_layer(s: int, at: Slot, layer: int, placed: int) -> void {
+    pilot siblings = sp_children(s, at.parent)
+    if siblings == 0 {
+        tree_free_one(layer)
+        placed_free(placed)
+        give back
+    }
+    pilot mut index = at.index
+    if index > hp_len(siblings) or index < 0 { index = hp_len(siblings) }
+    hp_insert(siblings, index, layer)
+    pilot cels = hp_get(s, SP_CELS)
+    pilot mut i = 0
+    while i + 2 < hp_len(placed) {
+        cels_put(cels, cel_key(hp_get(placed, i), hp_get(placed, i + 1)), hp_get(placed, i + 2))
+        i = i + 3
+    }
+    hp_free(placed)
+}
+
+task tree_free_one(l: int) -> void {
+    pilot v = hp_with_capacity(1)
+    hp_push(v, l)
+    tree_free(v)
+}
+
+-- A layer taken out of the tree: a heap record [parent, index, layer, placed cels].
+pilot RM_PARENT = 0
+pilot RM_INDEX = 1
+pilot RM_LAYER = 2
+pilot RM_CELS = 3
+
+task removed_slot(r: int) -> Slot {
+    give back slot(hp_get(r, RM_PARENT), hp_get(r, RM_INDEX))
+}
+
+task removed_layer(r: int) -> int {
+    give back hp_get(r, RM_LAYER)
+}
+
+task removed_cels(r: int) -> int {
+    give back hp_get(r, RM_CELS)
+}
+
+-- Gives back a removed layer that is not put back.
+task removed_free(r: int) -> void {
+    if r <= 0 { give back }
+    tree_free_one(hp_get(r, RM_LAYER))
+    placed_free(hp_get(r, RM_CELS))
+    hp_free(r)
+}
+
+-- Puts a removed layer back where it was (or at `at`), taking it over.
+task sprite_insert_removed(s: int, at: Slot, r: int) -> void {
+    sprite_insert_layer(s, at, hp_get(r, RM_LAYER), hp_get(r, RM_CELS))
+    hp_free(r)
+}
+
+-- Takes a layer (with everything inside it) and its cels out of the tree. 0 if there is
+-- no such layer.
+task sprite_remove_layer(s: int, id: int) -> int {
+    pilot at = sprite_slot_of(s, id)
+    if at.index < 0 { give back 0 }
+    pilot siblings = sp_children(s, at.parent)
+    if siblings == 0 { give back 0 }
+    pilot layer = hp_remove(siblings, at.index)
+    pilot ids = hp_with_capacity(8)
+    layer_subtree_ids(layer, ids)
+    pilot cels = hp_get(s, SP_CELS)
+    pilot keys = hp_with_capacity(8)
+    for each i in 0..im_cap(cels) {
+        if im_slot_used(cels, i) and hp_find(ids, key_layer(im_slot_key(cels, i))) >= 0 { hp_push(keys, im_slot_key(cels, i)) }
+    }
+    hp_sort(keys)
+    pilot placed = hp_with_capacity(hp_len(keys) * 3 + 1)
+    for each i in 0..hp_len(keys) {
+        pilot k = hp_get(keys, i)
+        hp_push(placed, key_layer(k))
+        hp_push(placed, key_frame(k))
+        hp_push(placed, im_get(cels, k, 0))
+        im_remove(cels, k)
+    }
+    hp_free(keys)
+    hp_free(ids)
+    pilot r = hp_new(4, 0)
+    hp_set(r, RM_PARENT, at.parent)
+    hp_set(r, RM_INDEX, at.index)
+    hp_set(r, RM_LAYER, layer)
+    hp_set(r, RM_CELS, placed)
+    give back r
+}
+
+-- Moves a layer to `to`, where to.index is its position once it has left its old place.
+task sprite_move_layer(s: int, id: int, to: Slot) -> void {
+    pilot r = sprite_remove_layer(s, id)
+    if r > 0 { sprite_insert_removed(s, to, r) }
+}
+
+-- Puts layer properties onto a layer (see layer_apply_props).
+task sprite_set_layer_props(s: int, id: int, props: int) -> void {
+    pilot l = sprite_layer(s, id)
+    if l > 0 { layer_apply_props(l, props) }
+}
+
+-- false if `id` is not a group.
+task sprite_set_collapsed(s: int, id: int, collapsed: bool) -> bool {
+    pilot l = sprite_layer(s, id)
+    if l == 0 or not layer_is_group(l) { give back false }
+    layer_set_collapsed(l, collapsed)
+    give back true
+}
