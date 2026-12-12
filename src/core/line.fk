@@ -1,0 +1,78 @@
+-- acms::line: Bresenham lines and point lists.
+--
+-- A point list is a heap vector of interleaved x, y pairs. Port of `line`, `is_corner`
+-- and `touching` from acms-core/src/stroke.rs (they live here because selection uses
+-- them and stroke depends on the whole document).
+use self::heap::{hp_with_capacity, hp_push, hp_len, hp_get}
+
+-- An empty point list.
+task pts_new() -> int {
+    give back hp_with_capacity(16)
+}
+
+task pts_push(list: int, x: int, y: int) -> void {
+    hp_push(list, x)
+    hp_push(list, y)
+}
+
+task pts_len(list: int) -> int {
+    give back hp_len(list) / 2
+}
+
+task pts_x(list: int, i: int) -> int {
+    give back hp_get(list, i * 2)
+}
+
+task pts_y(list: int, i: int) -> int {
+    give back hp_get(list, i * 2 + 1)
+}
+
+task line_abs(v: int) -> int {
+    if v < 0 { give back 0 - v }
+    give back v
+}
+
+-- Appends every pixel of the line from (x0, y0) to (x1, y1), both ends included, to `list`.
+task line_into(list: int, x0: int, y0: int, x1: int, y1: int) -> void {
+    pilot dx = line_abs(x1 - x0)
+    pilot dy = 0 - line_abs(y1 - y0)
+    pilot mut step_x = -1
+    if x0 < x1 { step_x = 1 }
+    pilot mut step_y = -1
+    if y0 < y1 { step_y = 1 }
+    pilot mut error = dx + dy
+    pilot mut x = x0
+    pilot mut y = y0
+    while true {
+        pts_push(list, x, y)
+        if x == x1 and y == y1 { give back }
+        pilot doubled = 2 * error
+        if doubled >= dy {
+            error = error + dy
+            x = x + step_x
+        }
+        if doubled <= dx {
+            error = error + dx
+            y = y + step_y
+        }
+    }
+}
+
+-- Every pixel of the line from (x0, y0) to (x1, y1), as a new point list.
+task line_points(x0: int, y0: int, x1: int, y1: int) -> int {
+    pilot list = pts_new()
+    line_into(list, x0, y0, x1, y1)
+    give back list
+}
+
+-- The pixel-perfect filter: whether b is the corner of an L-shaped step from a to c.
+task is_corner(ax: int, ay: int, bx: int, by: int, cx: int, cy: int) -> bool {
+    pilot diagonal = line_abs(ax - cx) == 1 and line_abs(ay - cy) == 1
+    pilot b_is_a = bx == ax and by == ay
+    pilot b_is_c = bx == cx and by == cy
+    give back diagonal and (bx == ax or by == ay) and (bx == cx or by == cy) and not b_is_a and not b_is_c
+}
+
+task touching(ax: int, ay: int, bx: int, by: int) -> bool {
+    give back line_abs(ax - bx) <= 1 and line_abs(ay - by) <= 1
+}
