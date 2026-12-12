@@ -1,0 +1,67 @@
+use std::test::{test_assert, test_assert_int}
+use self::heap::{hp_new, hp_with_capacity, hp_len, hp_get, hp_set, hp_push, hp_pop, hp_insert, hp_remove, hp_find, hp_clone, hp_equal, hp_free, hp_valid, hp_compact, hp_copy, hp_live_slots, hp_garbage_slots}
+
+task main() {
+    pilot a = hp_new(3, 7)
+    test_assert_int("new length", 3, hp_len(a))
+    test_assert_int("new fill", 7, hp_get(a, 2))
+    hp_set(a, 1, 42)
+    test_assert_int("set", 42, hp_get(a, 1))
+
+    pilot b = hp_with_capacity(2)
+    test_assert_int("empty", 0, hp_len(b))
+    for each i in 0..100 { hp_push(b, i * 3) }
+    test_assert_int("grew", 100, hp_len(b))
+    test_assert_int("kept values", 297, hp_get(b, 99))
+    test_assert_int("a untouched by b growing", 42, hp_get(a, 1))
+    for each i in 0..50 { hp_push(a, i) }
+    test_assert_int("a grew too", 53, hp_len(a))
+    test_assert_int("a first", 7, hp_get(a, 0))
+    test_assert_int("b untouched by a growing", 150, hp_get(b, 50))
+    test_assert_int("pop", 297, hp_pop(b))
+    test_assert_int("pop shortens", 99, hp_len(b))
+
+    pilot c = hp_new(0, 0)
+    hp_push(c, 1)
+    hp_push(c, 3)
+    hp_insert(c, 1, 2)
+    hp_insert(c, 0, 0)
+    hp_insert(c, 4, 4)
+    for each i in 0..5 { test_assert_int("insert order", i, hp_get(c, i)) }
+    test_assert_int("remove gives value", 2, hp_remove(c, 2))
+    test_assert_int("remove shifts", 3, hp_get(c, 2))
+    test_assert_int("find", 3, hp_find(c, 4))
+    test_assert_int("find missing", -1, hp_find(c, 99))
+
+    pilot d = hp_clone(c)
+    test_assert("clone equal", hp_equal(c, d))
+    hp_set(d, 0, 9)
+    test_assert("clone is separate", not hp_equal(c, d))
+    test_assert_int("original kept", 0, hp_get(c, 0))
+
+    pilot e = hp_new(6, 0)
+    for each i in 0..6 { hp_set(e, i, i) }
+    hp_copy(e, 0, e, 2, 4)
+    test_assert_int("overlapping copy 2", 0, hp_get(e, 2))
+    test_assert_int("overlapping copy 5", 3, hp_get(e, 5))
+
+    hp_free(d)
+    test_assert("freed is invalid", not hp_valid(d))
+    pilot f = hp_new(2, 5)
+    test_assert_int("freed handle reused", d, f)
+
+    -- Compaction keeps every live vector's contents under its handle.
+    pilot big = hp_new(2000, 1)
+    hp_free(big)
+    test_assert("garbage counted", hp_garbage_slots() >= 2000)
+    hp_compact()
+    test_assert_int("no garbage after compaction", 0, hp_garbage_slots())
+    test_assert_int("a after compaction", 42, hp_get(a, 1))
+    test_assert_int("b after compaction", 294, hp_get(b, 98))
+    test_assert_int("c after compaction", 4, hp_get(c, 3))
+    test_assert_int("f after compaction", 5, hp_get(f, 1))
+    hp_push(f, 6)
+    test_assert_int("push after compaction", 6, hp_get(f, 2))
+    test_assert("live slots", hp_live_slots() > 0)
+    say "heap: ok"
+}

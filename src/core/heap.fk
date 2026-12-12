@@ -1,0 +1,264 @@
+-- acms::heap: growable int vectors that live in one shared pool.
+--
+-- V3.5 shapes cannot hold a List, and lists cannot nest, so every variable-length
+-- piece of the document (pixels, layer lists, frame lists, ...) is a vector handle:
+-- an int that names a block of the pool. Handle 0 is "none" and is never handed out.
+-- Freed blocks become garbage; the pool is compacted when garbage outweighs live data.
+-- A handle stays valid across compaction; only raw offsets (hp_base) move, so a raw
+-- offset may only be held while no vector is created, grown or freed.
+
+pilot mut hp_data: List<int> = [0]
+pilot mut hp_off: List<int> = [0]
+pilot mut hp_len_of: List<int> = [0]
+pilot mut hp_cap_of: List<int> = [0]
+pilot mut hp_spare: List<int> = [0]
+pilot mut hp_ready = false
+pilot mut hp_garbage = 0
+pilot mut hp_live = 0
+
+-- Compaction runs only once at least this many slots are garbage, so small edits never pay for it.
+pilot HP_COMPACT_FLOOR = 1048576
+
+task hp_init() -> void {
+    if hp_ready { give back }
+    hp_data.clear()
+    hp_off.clear()
+    hp_len_of.clear()
+    hp_cap_of.clear()
+    hp_spare.clear()
+    -- Handle 0: the "none" vector, always empty, never freed.
+    hp_off.push(0)
+    hp_len_of.push(0)
+    hp_cap_of.push(0)
+    hp_ready = true
+}
+
+task hp_take_handle() -> int {
+    if hp_spare.length() > 0 { give back hp_spare.pop() }
+    hp_off.push(0)
+    hp_len_of.push(0)
+    hp_cap_of.push(0)
+    give back hp_off.length() - 1
+}
+
+-- A new vector of `len` slots, each holding `fill`.
+task hp_new(len: int, fill: int) -> int {
+    hp_init()
+    pilot mut cap = len
+    if cap < 4 { cap = 4 }
+    pilot h = hp_take_handle()
+    pilot off = hp_data.length()
+    for each i in 0..cap { hp_data.push(fill) }
+    hp_off[h] = off
+    hp_len_of[h] = len
+    hp_cap_of[h] = cap
+    hp_live = hp_live + cap
+    give back h
+}
+
+-- An empty vector with room for `cap` slots before it has to move.
+task hp_with_capacity(cap: int) -> int {
+    pilot h = hp_new(cap, 0)
+    hp_len_of[h] = 0
+    give back h
+}
+
+task hp_valid(h: int) -> bool {
+    give back h > 0 and h < hp_off.length() and hp_cap_of[h] >= 0
+}
+
+task hp_len(h: int) -> int {
+    if h <= 0 { give back 0 }
+    give back hp_len_of[h]
+}
+
+-- Where the vector's first slot sits in the pool. Valid until the next allocation.
+task hp_base(h: int) -> int {
+    give back hp_off[h]
+}
+
+task hp_get(h: int, i: int) -> int {
+    give back hp_data[hp_off[h] + i]
+}
+
+task hp_set(h: int, i: int, v: int) -> void {
+    hp_data[hp_off[h] + i] = v
+}
+
+-- Raw pool access, for inner loops that fetched hp_base once.
+task hp_at(at: int) -> int {
+    give back hp_data[at]
+}
+
+task hp_put(at: int, v: int) -> void {
+    hp_data[at] = v
+}
+
+-- Moves the vector to the end of the pool with room for `want` slots.
+task hp_grow(h: int, want: int) -> void {
+    pilot old_off = hp_off[h]
+    pilot old_cap = hp_cap_of[h]
+    pilot len = hp_len_of[h]
+    -- The last block in the pool grows where it stands.
+    if old_off + old_cap == hp_data.length() {
+        pilot mut extra = want - old_cap
+        for each i in 0..extra { hp_data.push(0) }
+        hp_cap_of[h] = want
+        hp_live = hp_live + extra
+        give back
+    }
+    pilot off = hp_data.length()
+    for each i in 0..len { hp_data.push(hp_data[old_off + i]) }
+    for each i in len..want { hp_data.push(0) }
+    hp_off[h] = off
+    hp_cap_of[h] = want
+    hp_garbage = hp_garbage + old_cap
+    hp_live = hp_live + want - old_cap
+    hp_maybe_compact()
+}
+
+task hp_reserve(h: int, want: int) -> void {
+    if want <= hp_cap_of[h] { give back }
+    pilot mut cap = hp_cap_of[h] * 2
+    if cap < want { cap = want }
+    hp_grow(h, cap)
+}
+
+task hp_push(h: int, v: int) -> void {
+    pilot len = hp_len_of[h]
+    if len == hp_cap_of[h] { hp_reserve(h, len + 1) }
+    hp_data[hp_off[h] + len] = v
+    hp_len_of[h] = len + 1
+}
+
+task hp_pop(h: int) -> int {
+    pilot len = hp_len_of[h] - 1
+    hp_len_of[h] = len
+    give back hp_data[hp_off[h] + len]
+}
+
+task hp_last(h: int) -> int {
+    give back hp_data[hp_off[h] + hp_len_of[h] - 1]
+}
+
+task hp_clear(h: int) -> void {
+    hp_len_of[h] = 0
+}
+
+task hp_truncate(h: int, len: int) -> void {
+    if len < hp_len_of[h] { hp_len_of[h] = len }
+}
+
+-- Inserts `v` before slot `at` (at == len appends).
+task hp_insert(h: int, at: int, v: int) -> void {
+    pilot len = hp_len_of[h]
+    if len == hp_cap_of[h] { hp_reserve(h, len + 1) }
+    pilot off = hp_off[h]
+    pilot mut i = len
+    while i > at {
+        hp_data[off + i] = hp_data[off + i - 1]
+        i = i - 1
+    }
+    hp_data[off + at] = v
+    hp_len_of[h] = len + 1
+}
+
+-- Removes slot `at` and gives back what it held.
+task hp_remove(h: int, at: int) -> int {
+    pilot len = hp_len_of[h]
+    pilot off = hp_off[h]
+    pilot v = hp_data[off + at]
+    for each i in at..(len - 1) { hp_data[off + i] = hp_data[off + i + 1] }
+    hp_len_of[h] = len - 1
+    give back v
+}
+
+-- Index of the first slot holding `v`, or -1.
+task hp_find(h: int, v: int) -> int {
+    pilot off = hp_off[h]
+    for each i in 0..hp_len_of[h] {
+        if hp_data[off + i] == v { give back i }
+    }
+    give back -1
+}
+
+task hp_fill(h: int, v: int) -> void {
+    pilot off = hp_off[h]
+    for each i in 0..hp_len_of[h] { hp_data[off + i] = v }
+}
+
+task hp_clone(h: int) -> int {
+    pilot len = hp_len(h)
+    pilot c = hp_new(len, 0)
+    pilot from = hp_off[h]
+    pilot to = hp_off[c]
+    for each i in 0..len { hp_data[to + i] = hp_data[from + i] }
+    give back c
+}
+
+-- Copies `count` slots from `src` (starting at `si`) into `dst` (starting at `di`).
+task hp_copy(src: int, si: int, dst: int, di: int, count: int) -> void {
+    pilot from = hp_off[src] + si
+    pilot to = hp_off[dst] + di
+    if src == dst and to > from {
+        pilot mut i = count - 1
+        while i >= 0 {
+            hp_data[to + i] = hp_data[from + i]
+            i = i - 1
+        }
+        give back
+    }
+    for each i in 0..count { hp_data[to + i] = hp_data[from + i] }
+}
+
+task hp_equal(a: int, b: int) -> bool {
+    pilot len = hp_len(a)
+    if len != hp_len(b) { give back false }
+    if len == 0 { give back true }
+    pilot oa = hp_off[a]
+    pilot ob = hp_off[b]
+    for each i in 0..len {
+        if hp_data[oa + i] != hp_data[ob + i] { give back false }
+    }
+    give back true
+}
+
+task hp_free(h: int) -> void {
+    if not hp_valid(h) { give back }
+    hp_garbage = hp_garbage + hp_cap_of[h]
+    hp_live = hp_live - hp_cap_of[h]
+    hp_cap_of[h] = -1
+    hp_len_of[h] = 0
+    hp_spare.push(h)
+    hp_maybe_compact()
+}
+
+task hp_maybe_compact() -> void {
+    if hp_garbage >= HP_COMPACT_FLOOR and hp_garbage > hp_live { hp_compact() }
+}
+
+-- Rewrites the pool with only live blocks, in handle order.
+task hp_compact() -> void {
+    pilot mut fresh: List<int> = [0]
+    fresh.clear()
+    fresh.reserve(hp_live)
+    for each h in 1..hp_off.length() {
+        pilot cap = hp_cap_of[h]
+        if cap >= 0 {
+            pilot from = hp_off[h]
+            hp_off[h] = fresh.length()
+            for each i in 0..cap { fresh.push(hp_data[from + i]) }
+        }
+    }
+    hp_data = fresh
+    hp_garbage = 0
+}
+
+-- Slots in use by live vectors and slots waiting for compaction, for memory reports.
+task hp_live_slots() -> int {
+    give back hp_live
+}
+
+task hp_garbage_slots() -> int {
+    give back hp_garbage
+}
