@@ -1,0 +1,98 @@
+-- acms::pattern: dither patterns, which of two colours a pixel gets.
+-- Port of acms-core/src/pattern.rs.
+use self::selection::{Mask, mask_contains, mask_none}
+
+-- Highest value of the density setting; it is a percentage.
+pilot MAX_DENSITY = 100
+
+pilot PATTERN_BAYER2 = 0
+pilot PATTERN_BAYER4 = 1
+pilot PATTERN_BAYER8 = 2
+pilot PATTERN_CHECKER = 3
+pilot PATTERN_CUSTOM = 4
+
+-- kind is one of the PATTERN_ values; tile is the user's tile for PATTERN_CUSTOM.
+shape Pattern {
+    kind: int
+    tile: Mask
+}
+
+task pattern_of(kind: int) -> Pattern {
+    give back Pattern { kind: kind, tile: mask_none() }
+}
+
+-- A pattern from a tile; kind -1 if the tile has no pixels at all.
+task pattern_custom(tile: Mask) -> Pattern {
+    if tile.w <= 0 or tile.h <= 0 { give back Pattern { kind: -1, tile: mask_none() } }
+    give back Pattern { kind: PATTERN_CUSTOM, tile: tile }
+}
+
+-- The threshold of a pixel in the Bayer matrix of side 2^bits, from 0 to 4^bits - 1.
+task bayer(x: int, y: int, bits: int) -> int {
+    pilot ux = x & 0xFFFFFFFF
+    pilot uy = y & 0xFFFFFFFF
+    pilot mut value = 0
+    for each bit in 0..bits {
+        pilot xb = (ux >> bit) & 1
+        pilot yb = (uy >> bit) & 1
+        value = (value << 2) | ((xb ^ yb) << 1) | yb
+    }
+    give back value
+}
+
+-- Stable lower-case name, used in command arguments.
+task pattern_id(p: Pattern) -> word {
+    if p.kind == PATTERN_BAYER2 { give back "bayer2" }
+    if p.kind == PATTERN_BAYER4 { give back "bayer4" }
+    if p.kind == PATTERN_BAYER8 { give back "bayer8" }
+    if p.kind == PATTERN_CHECKER { give back "checker" }
+    give back "custom"
+}
+
+-- Name shown in the UI.
+task pattern_name(p: Pattern) -> word {
+    if p.kind == PATTERN_BAYER2 { give back "Bayer 2×2" }
+    if p.kind == PATTERN_BAYER4 { give back "Bayer 4×4" }
+    if p.kind == PATTERN_BAYER8 { give back "Bayer 8×8" }
+    if p.kind == PATTERN_CHECKER { give back "Checker" }
+    give back "Custom"
+}
+
+-- The built-in pattern with this id; kind -1 if there is none.
+task pattern_built_in(id: word) -> Pattern {
+    for each kind in 0..4 {
+        pilot p = pattern_of(kind)
+        if pattern_id(p) == id { give back p }
+    }
+    give back pattern_of(-1)
+}
+
+-- Whether the density setting changes what the pattern looks like.
+task pattern_uses_density(p: Pattern) -> bool {
+    give back p.kind == PATTERN_BAYER2 or p.kind == PATTERN_BAYER4 or p.kind == PATTERN_BAYER8
+}
+
+task pattern_rem(v: int, m: int) -> int {
+    pilot r = v % m
+    if r < 0 { give back r + m }
+    give back r
+}
+
+task pattern_ordered(x: int, y: int, density: int, bits: int) -> bool {
+    pilot cells = 1 << (2 * bits)
+    pilot mut d = density
+    if d > MAX_DENSITY { d = MAX_DENSITY }
+    -- (threshold + 1/2) / cells < density / 100
+    give back (2 * bayer(x, y, bits) + 1) * 100 < d * 2 * cells
+}
+
+-- Whether the pixel at a canvas position gets the first of the two colours. `density` is
+-- the share of pixels that do, in percent.
+task pattern_picks_first(p: Pattern, x: int, y: int, density: int) -> bool {
+    if p.kind == PATTERN_BAYER2 { give back pattern_ordered(x, y, density, 1) }
+    if p.kind == PATTERN_BAYER4 { give back pattern_ordered(x, y, density, 2) }
+    if p.kind == PATTERN_BAYER8 { give back pattern_ordered(x, y, density, 3) }
+    if p.kind == PATTERN_CHECKER { give back pattern_rem(x + y, 2) == 0 }
+    if p.kind == PATTERN_CUSTOM { give back mask_contains(p.tile, pattern_rem(x, p.tile.w), pattern_rem(y, p.tile.h)) }
+    give back false
+}
