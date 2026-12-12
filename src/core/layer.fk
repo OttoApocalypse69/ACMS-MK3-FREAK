@@ -1,0 +1,654 @@
+-- acms::layer: layers, the layer tree and layer properties. Port of the layer half of
+-- acms-core/src/sprite.rs (Layer, LayerKind, BlendMode, Symmetry, LayerProps, Slot,
+-- LayerEntry and the tree walks).
+--
+-- A layer is a heap record; a list of layers (the top level of a sprite, or the children
+-- of a group) is a heap vector of layer handles, bottom to top. A group owns its
+-- children's records; a reference layer shares its picture (hp_retain).
+use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_pop, hp_free, hp_retain, hp_release, hp_with_capacity, hp_equal, hp_insert, hp_remove}
+use self::table::{wt_new, wt_get, wt_set, wt_clone, wt_free}
+use self::geom::{Rect, rect, rect_eq}
+use self::image::{Image}
+
+pilot LAYER_IMAGE = 0
+pilot LAYER_GROUP = 1
+pilot LAYER_REFERENCE = 2
+pilot LAYER_TILEMAP = 3
+
+pilot BLEND_NORMAL = 0
+pilot BLEND_MULTIPLY = 1
+pilot BLEND_SCREEN = 2
+pilot BLEND_OVERLAY = 3
+pilot BLEND_ADD = 4
+pilot BLEND_COUNT = 5
+
+-- How strokes are mirrored. The mirror lines and the centre of rotation are in the middle
+-- of the canvas. A radial symmetry also has a count: how many times the stroke is repeated.
+pilot SYM_OFF = 0
+pilot SYM_HORIZONTAL = 1
+pilot SYM_VERTICAL = 2
+pilot SYM_BOTH = 3
+pilot SYM_RADIAL = 4
+-- Most copies a radial symmetry can make.
+pilot MAX_RADIAL = 16
+
+pilot LY_ID = 0
+pilot LY_NAME = 1
+pilot LY_VISIBLE = 2
+pilot LY_KIND = 3
+pilot LY_OPACITY = 4
+pilot LY_BLEND = 5
+pilot LY_LOCKED = 6
+pilot LY_ALPHA_LOCK = 7
+pilot LY_COLLAPSED = 8
+pilot LY_CHILDREN = 9
+pilot LY_TILESET = 10
+pilot LY_REF_W = 11
+pilot LY_REF_H = 12
+pilot LY_REF_PX = 13
+pilot LY_REF_X = 14
+pilot LY_REF_Y = 15
+pilot LY_REF_RW = 16
+pilot LY_REF_RH = 17
+pilot LY_SIZE = 18
+
+-- One layer met while walking the tree is five slots of a walk vector.
+pilot WALK_STRIDE = 5
+pilot WE_LAYER = 0
+pilot WE_DEPTH = 1
+pilot WE_PARENT = 2
+pilot WE_INDEX = 3
+pilot WE_SHOWN = 4
+
+-- A position in the layer tree: `index` counts from the bottom among the children of
+-- `parent`, or among the top-level layers when parent is 0. Index -1 is "nowhere".
+shape Slot {
+    parent: int
+    index: int
+}
+
+task slot(parent: int, index: int) -> Slot {
+    give back Slot { parent: parent, index: index }
+}
+
+task slot_none() -> Slot {
+    give back Slot { parent: 0, index: -1 }
+}
+
+task slot_eq(a: Slot, b: Slot) -> bool {
+    give back a.parent == b.parent and a.index == b.index
+}
+
+-- Stable lower-case name of a blend mode, used in files and command arguments.
+task blend_id(mode: int) -> word {
+    if mode == 1 { give back "multiply" }
+    if mode == 2 { give back "screen" }
+    if mode == 3 { give back "overlay" }
+    if mode == 4 { give back "add" }
+    give back "normal"
+}
+
+-- Name of a blend mode shown in the UI.
+task blend_name(mode: int) -> word {
+    if mode == 1 { give back "Multiply" }
+    if mode == 2 { give back "Screen" }
+    if mode == 3 { give back "Overlay" }
+    if mode == 4 { give back "Add" }
+    give back "Normal"
+}
+
+-- The blend mode with this id, or -1.
+task blend_from_id(id: word) -> int {
+    for each mode in 0..BLEND_COUNT {
+        if blend_id(mode) == id { give back mode }
+    }
+    give back -1
+}
+
+-- Stable lower-case name of a symmetry, used in files and command arguments.
+task sym_id(kind: int) -> word {
+    if kind == 1 { give back "horizontal" }
+    if kind == 2 { give back "vertical" }
+    if kind == 3 { give back "both" }
+    if kind == 4 { give back "radial" }
+    give back "off"
+}
+
+-- Name of a symmetry shown in the UI.
+task sym_name(kind: int) -> word {
+    if kind == 1 { give back "Horizontal" }
+    if kind == 2 { give back "Vertical" }
+    if kind == 3 { give back "Both" }
+    if kind == 4 { give back "Radial" }
+    give back "Off"
+}
+
+-- The symmetry with this id, or -1.
+task sym_from_id(id: word) -> int {
+    for each kind in 0..5 {
+        if sym_id(kind) == id { give back kind }
+    }
+    give back -1
+}
+
+-- A radial count clamped to 2..=MAX_RADIAL.
+task sym_clamp_count(count: int) -> int {
+    if count < 2 { give back 2 }
+    if count > MAX_RADIAL { give back MAX_RADIAL }
+    give back count
+}
+
+task layer_record(id: int, name: word, kind: int) -> int {
+    pilot l = hp_new(LY_SIZE, 0)
+    hp_set(l, LY_ID, id)
+    hp_set(l, LY_NAME, wt_new(name))
+    hp_set(l, LY_VISIBLE, 1)
+    hp_set(l, LY_KIND, kind)
+    hp_set(l, LY_OPACITY, 255)
+    hp_set(l, LY_BLEND, BLEND_NORMAL)
+    hp_set(l, LY_TILESET, -1)
+    give back l
+}
+
+-- A visible image layer with default properties.
+task layer_image(id: int, name: word) -> int {
+    give back layer_record(id, name, LAYER_IMAGE)
+}
+
+-- A visible, expanded group holding `children` (a vector of layers, bottom to top, which
+-- the group takes over).
+task layer_group(id: int, name: word, children: int) -> int {
+    pilot l = layer_record(id, name, LAYER_GROUP)
+    hp_set(l, LY_CHILDREN, children)
+    give back l
+}
+
+-- A group with no children yet.
+task layer_empty_group(id: int, name: word) -> int {
+    give back layer_group(id, name, hp_with_capacity(4))
+}
+
+-- A visible reference layer showing `img` over `r`, half transparent. The layer shares
+-- the picture.
+task layer_reference(id: int, name: word, img: Image, r: Rect) -> int {
+    pilot l = layer_record(id, name, LAYER_REFERENCE)
+    hp_set(l, LY_OPACITY, 128)
+    hp_set(l, LY_REF_W, img.w)
+    hp_set(l, LY_REF_H, img.h)
+    hp_set(l, LY_REF_PX, hp_retain(img.px))
+    layer_set_ref_rect(l, r)
+    give back l
+}
+
+-- A visible tilemap layer with default properties, drawing from tileset `tileset`.
+task layer_tilemap(id: int, name: word, tileset: int) -> int {
+    pilot l = layer_record(id, name, LAYER_TILEMAP)
+    hp_set(l, LY_TILESET, tileset)
+    give back l
+}
+
+task layer_id(l: int) -> int {
+    give back hp_get(l, LY_ID)
+}
+
+task layer_name(l: int) -> word {
+    give back wt_get(hp_get(l, LY_NAME))
+}
+
+task layer_set_name(l: int, name: word) -> void {
+    wt_set(hp_get(l, LY_NAME), name)
+}
+
+task layer_visible(l: int) -> bool {
+    give back hp_get(l, LY_VISIBLE) != 0
+}
+
+task layer_set_visible(l: int, visible: bool) -> void {
+    if visible { hp_set(l, LY_VISIBLE, 1) } else { hp_set(l, LY_VISIBLE, 0) }
+}
+
+task layer_kind(l: int) -> int {
+    give back hp_get(l, LY_KIND)
+}
+
+-- Whether a layer has pixels to show: an image layer or a tilemap (Rust's as_image).
+task layer_has_pixels(l: int) -> bool {
+    pilot k = hp_get(l, LY_KIND)
+    give back k == LAYER_IMAGE or k == LAYER_TILEMAP
+}
+
+task layer_is_group(l: int) -> bool {
+    give back hp_get(l, LY_KIND) == LAYER_GROUP
+}
+
+task layer_is_reference(l: int) -> bool {
+    give back hp_get(l, LY_KIND) == LAYER_REFERENCE
+}
+
+task layer_is_tilemap(l: int) -> bool {
+    give back hp_get(l, LY_KIND) == LAYER_TILEMAP
+}
+
+-- 0 is invisible, 255 fully opaque. Image, tilemap and reference layers have one.
+task layer_opacity(l: int) -> int {
+    give back hp_get(l, LY_OPACITY)
+}
+
+task layer_blend(l: int) -> int {
+    give back hp_get(l, LY_BLEND)
+}
+
+-- A locked layer cannot be drawn on.
+task layer_locked(l: int) -> bool {
+    give back hp_get(l, LY_LOCKED) != 0
+}
+
+-- Drawing only recolours pixels that already exist; transparency stays as it is.
+task layer_alpha_lock(l: int) -> bool {
+    give back hp_get(l, LY_ALPHA_LOCK) != 0
+}
+
+-- Whether the Layers panel hides a group's children. Not part of undo.
+task layer_collapsed(l: int) -> bool {
+    give back hp_get(l, LY_COLLAPSED) != 0
+}
+
+-- The children of a group (a vector of layers, bottom to top); 0 (an empty vector) for
+-- any other layer.
+task layer_children(l: int) -> int {
+    give back hp_get(l, LY_CHILDREN)
+}
+
+task layer_child_count(l: int) -> int {
+    pilot c = hp_get(l, LY_CHILDREN)
+    if c <= 0 { give back 0 }
+    give back hp_len(c)
+}
+
+task layer_child(l: int, i: int) -> int {
+    give back hp_get(hp_get(l, LY_CHILDREN), i)
+}
+
+-- The tileset of a tilemap layer; -1 for any other layer.
+task layer_tileset(l: int) -> int {
+    give back hp_get(l, LY_TILESET)
+}
+
+-- The picture of a reference layer, shared with the layer.
+task layer_ref_image(l: int) -> Image {
+    give back Image { w: hp_get(l, LY_REF_W), h: hp_get(l, LY_REF_H), px: hp_get(l, LY_REF_PX) }
+}
+
+-- The canvas area a reference picture is stretched over.
+task layer_ref_rect(l: int) -> Rect {
+    give back rect(hp_get(l, LY_REF_X), hp_get(l, LY_REF_Y), hp_get(l, LY_REF_RW), hp_get(l, LY_REF_RH))
+}
+
+task layer_set_ref_rect(l: int, r: Rect) -> void {
+    hp_set(l, LY_REF_X, r.x)
+    hp_set(l, LY_REF_Y, r.y)
+    hp_set(l, LY_REF_RW, r.w)
+    hp_set(l, LY_REF_RH, r.h)
+}
+
+task layer_set_collapsed(l: int, collapsed: bool) -> void {
+    if collapsed { hp_set(l, LY_COLLAPSED, 1) } else { hp_set(l, LY_COLLAPSED, 0) }
+}
+
+-- Sets what only image (and tilemap) layers have.
+task layer_set_image_props(l: int, opacity: int, blend: int, locked: bool, alpha_lock: bool) -> void {
+    hp_set(l, LY_OPACITY, opacity)
+    hp_set(l, LY_BLEND, blend)
+    if locked { hp_set(l, LY_LOCKED, 1) } else { hp_set(l, LY_LOCKED, 0) }
+    if alpha_lock { hp_set(l, LY_ALPHA_LOCK, 1) } else { hp_set(l, LY_ALPHA_LOCK, 0) }
+}
+
+-- A copy of a layer and everything inside it. A reference picture stays shared.
+task layer_clone(l: int) -> int {
+    pilot c = hp_new(LY_SIZE, 0)
+    for each i in 0..LY_SIZE { hp_set(c, i, hp_get(l, i)) }
+    hp_set(c, LY_NAME, wt_clone(hp_get(l, LY_NAME)))
+    hp_retain(hp_get(l, LY_REF_PX))
+    if layer_is_group(l) { hp_set(c, LY_CHILDREN, tree_clone(hp_get(l, LY_CHILDREN))) }
+    give back c
+}
+
+-- A copy of a list of layers.
+task tree_clone(list: int) -> int {
+    pilot out = hp_with_capacity(hp_len(list) + 1)
+    for each i in 0..hp_len(list) { hp_push(out, layer_clone(hp_get(list, i))) }
+    give back out
+}
+
+-- Gives back a layer and everything inside it. Works without recursion, so that any tree
+-- can be freed.
+task layer_free(l: int) -> void {
+    if l <= 0 { give back }
+    pilot stack = hp_with_capacity(16)
+    hp_push(stack, l)
+    while hp_len(stack) > 0 {
+        pilot top = hp_pop(stack)
+        pilot children = hp_get(top, LY_CHILDREN)
+        if children > 0 {
+            for each i in 0..hp_len(children) { hp_push(stack, hp_get(children, i)) }
+            hp_free(children)
+        }
+        hp_release(hp_get(top, LY_REF_PX))
+        wt_free(hp_get(top, LY_NAME))
+        hp_free(top)
+    }
+    hp_free(stack)
+}
+
+-- Gives back a list of layers and the layers in it.
+task tree_free(list: int) -> void {
+    if list <= 0 { give back }
+    for each i in 0..hp_len(list) { layer_free(hp_get(list, i)) }
+    hp_free(list)
+}
+
+task layer_equal(a: int, b: int) -> bool {
+    if a == b { give back true }
+    for each i in 0..LY_SIZE {
+        pilot same = i == LY_NAME or i == LY_CHILDREN or i == LY_REF_PX or hp_get(a, i) == hp_get(b, i)
+        if not same { give back false }
+    }
+    if layer_name(a) != layer_name(b) { give back false }
+    if layer_is_reference(a) {
+        pilot pa = hp_get(a, LY_REF_PX)
+        pilot pb = hp_get(b, LY_REF_PX)
+        if pa != pb and not hp_equal(pa, pb) { give back false }
+    }
+    if layer_is_group(a) { give back tree_equal(hp_get(a, LY_CHILDREN), hp_get(b, LY_CHILDREN)) }
+    give back true
+}
+
+task tree_equal(a: int, b: int) -> bool {
+    if hp_len(a) != hp_len(b) { give back false }
+    for each i in 0..hp_len(a) {
+        if not layer_equal(hp_get(a, i), hp_get(b, i)) { give back false }
+    }
+    give back true
+}
+
+-- Pushes the ids of this layer and everything inside it onto `out`.
+task layer_subtree_ids(l: int, out: int) -> void {
+    hp_push(out, layer_id(l))
+    for each i in 0..layer_child_count(l) { layer_subtree_ids(layer_child(l, i), out) }
+}
+
+-- How many layers there are in a list, those inside groups included. Works without
+-- recursion.
+task tree_count(list: int) -> int {
+    pilot mut count = 0
+    pilot stack = hp_with_capacity(16)
+    hp_push(stack, list)
+    while hp_len(stack) > 0 {
+        pilot top = hp_pop(stack)
+        count = count + hp_len(top)
+        for each i in 0..hp_len(top) {
+            pilot children = hp_get(hp_get(top, i), LY_CHILDREN)
+            if children > 0 and hp_len(children) > 0 { hp_push(stack, children) }
+        }
+    }
+    hp_free(stack)
+    give back count
+}
+
+-- How deep the deepest layer in a list is, the layers themselves being at depth 0. Works
+-- without recursion, so that any tree can be measured.
+task tree_depth(list: int) -> int {
+    pilot mut deepest = 0
+    pilot stack = hp_with_capacity(32)
+    hp_push(stack, list)
+    hp_push(stack, 0)
+    while hp_len(stack) > 0 {
+        pilot depth = hp_pop(stack)
+        pilot top = hp_pop(stack)
+        for each i in 0..hp_len(top) {
+            if depth > deepest { deepest = depth }
+            pilot children = hp_get(hp_get(top, i), LY_CHILDREN)
+            if children > 0 and hp_len(children) > 0 {
+                hp_push(stack, children)
+                hp_push(stack, depth + 1)
+            }
+        }
+    }
+    hp_free(stack)
+    give back deepest
+}
+
+-- The layer with this id anywhere in a list, or 0.
+task tree_find(list: int, id: int) -> int {
+    for each i in 0..hp_len(list) {
+        pilot l = hp_get(list, i)
+        if layer_id(l) == id { give back l }
+        pilot children = hp_get(l, LY_CHILDREN)
+        if children > 0 {
+            pilot found = tree_find(children, id)
+            if found > 0 { give back found }
+        }
+    }
+    give back 0
+}
+
+-- Where the layer with this id sits in a list whose parent is `parent`.
+task tree_find_slot(list: int, parent: int, id: int) -> Slot {
+    for each i in 0..hp_len(list) {
+        pilot l = hp_get(list, i)
+        if layer_id(l) == id { give back slot(parent, i) }
+        pilot children = hp_get(l, LY_CHILDREN)
+        if children > 0 {
+            pilot found = tree_find_slot(children, layer_id(l), id)
+            if found.index >= 0 { give back found }
+        }
+    }
+    give back slot_none()
+}
+
+-- Appends the walk entries of a list (and everything in it) to `out`.
+task tree_collect(list: int, parent: int, depth: int, parent_shown: bool, top_down: bool, out: int) -> void {
+    pilot n = hp_len(list)
+    for each k in 0..n {
+        pilot mut index = k
+        if top_down { index = n - 1 - k }
+        pilot l = hp_get(list, index)
+        pilot shown = parent_shown and layer_visible(l)
+        hp_push(out, l)
+        hp_push(out, depth)
+        hp_push(out, parent)
+        hp_push(out, index)
+        if shown { hp_push(out, 1) } else { hp_push(out, 0) }
+        pilot children = hp_get(l, LY_CHILDREN)
+        if children > 0 { tree_collect(children, layer_id(l), depth + 1, shown, top_down, out) }
+    }
+}
+
+-- Every layer of a list in the order they are painted (bottom to top, a group just before
+-- what it contains), or with top_down in the order a layer list shows them (top to bottom,
+-- a group just above what it contains). WALK_STRIDE slots per layer; the caller frees it.
+task tree_walk(list: int, top_down: bool) -> int {
+    pilot out = hp_with_capacity(WALK_STRIDE * 8)
+    tree_collect(list, 0, 0, true, top_down, out)
+    give back out
+}
+
+task walk_len(w: int) -> int {
+    give back hp_len(w) / WALK_STRIDE
+}
+
+task walk_layer(w: int, i: int) -> int {
+    give back hp_get(w, i * WALK_STRIDE + WE_LAYER)
+}
+
+task walk_depth(w: int, i: int) -> int {
+    give back hp_get(w, i * WALK_STRIDE + WE_DEPTH)
+}
+
+task walk_slot(w: int, i: int) -> Slot {
+    give back slot(hp_get(w, i * WALK_STRIDE + WE_PARENT), hp_get(w, i * WALK_STRIDE + WE_INDEX))
+}
+
+-- Whether the layer is drawn: it and every group around it are visible.
+task walk_shown(w: int, i: int) -> bool {
+    give back hp_get(w, i * WALK_STRIDE + WE_SHOWN) != 0
+}
+
+-- Layer properties: a snapshot of what can change about a layer without the layer tree
+-- changing shape. The image part is only there for image and tilemap layers, the
+-- reference part only for reference layers. A heap record; props_free gives it back.
+pilot PR_NAME = 0
+pilot PR_VISIBLE = 1
+pilot PR_HAS_IMAGE = 2
+pilot PR_OPACITY = 3
+pilot PR_BLEND = 4
+pilot PR_LOCKED = 5
+pilot PR_ALPHA_LOCK = 6
+pilot PR_HAS_REF = 7
+pilot PR_REF_OPACITY = 8
+pilot PR_REF_X = 9
+pilot PR_REF_Y = 10
+pilot PR_REF_W = 11
+pilot PR_REF_H = 12
+pilot PR_SIZE = 13
+
+task layer_props(l: int) -> int {
+    pilot p = hp_new(PR_SIZE, 0)
+    hp_set(p, PR_NAME, wt_new(layer_name(l)))
+    hp_set(p, PR_VISIBLE, hp_get(l, LY_VISIBLE))
+    if layer_has_pixels(l) {
+        hp_set(p, PR_HAS_IMAGE, 1)
+        hp_set(p, PR_OPACITY, hp_get(l, LY_OPACITY))
+        hp_set(p, PR_BLEND, hp_get(l, LY_BLEND))
+        hp_set(p, PR_LOCKED, hp_get(l, LY_LOCKED))
+        hp_set(p, PR_ALPHA_LOCK, hp_get(l, LY_ALPHA_LOCK))
+    }
+    if layer_is_reference(l) {
+        hp_set(p, PR_HAS_REF, 1)
+        hp_set(p, PR_REF_OPACITY, hp_get(l, LY_OPACITY))
+        hp_set(p, PR_REF_X, hp_get(l, LY_REF_X))
+        hp_set(p, PR_REF_Y, hp_get(l, LY_REF_Y))
+        hp_set(p, PR_REF_W, hp_get(l, LY_REF_RW))
+        hp_set(p, PR_REF_H, hp_get(l, LY_REF_RH))
+    }
+    give back p
+}
+
+-- Props with a name and visibility only.
+task props_new(name: word, visible: bool) -> int {
+    pilot p = hp_new(PR_SIZE, 0)
+    hp_set(p, PR_NAME, wt_new(name))
+    if visible { hp_set(p, PR_VISIBLE, 1) }
+    give back p
+}
+
+task props_clone(p: int) -> int {
+    pilot c = hp_new(PR_SIZE, 0)
+    for each i in 0..PR_SIZE { hp_set(c, i, hp_get(p, i)) }
+    hp_set(c, PR_NAME, wt_clone(hp_get(p, PR_NAME)))
+    give back c
+}
+
+task props_free(p: int) -> void {
+    if p <= 0 { give back }
+    wt_free(hp_get(p, PR_NAME))
+    hp_free(p)
+}
+
+task props_name(p: int) -> word {
+    give back wt_get(hp_get(p, PR_NAME))
+}
+
+task props_set_name(p: int, name: word) -> void {
+    wt_set(hp_get(p, PR_NAME), name)
+}
+
+task props_visible(p: int) -> bool {
+    give back hp_get(p, PR_VISIBLE) != 0
+}
+
+task props_set_visible(p: int, visible: bool) -> void {
+    if visible { hp_set(p, PR_VISIBLE, 1) } else { hp_set(p, PR_VISIBLE, 0) }
+}
+
+task props_has_image(p: int) -> bool {
+    give back hp_get(p, PR_HAS_IMAGE) != 0
+}
+
+task props_opacity(p: int) -> int {
+    give back hp_get(p, PR_OPACITY)
+}
+
+task props_blend(p: int) -> int {
+    give back hp_get(p, PR_BLEND)
+}
+
+task props_locked(p: int) -> bool {
+    give back hp_get(p, PR_LOCKED) != 0
+}
+
+task props_alpha_lock(p: int) -> bool {
+    give back hp_get(p, PR_ALPHA_LOCK) != 0
+}
+
+-- Gives the props an image part.
+task props_set_image(p: int, opacity: int, blend: int, locked: bool, alpha_lock: bool) -> void {
+    hp_set(p, PR_HAS_IMAGE, 1)
+    hp_set(p, PR_OPACITY, opacity)
+    hp_set(p, PR_BLEND, blend)
+    if locked { hp_set(p, PR_LOCKED, 1) } else { hp_set(p, PR_LOCKED, 0) }
+    if alpha_lock { hp_set(p, PR_ALPHA_LOCK, 1) } else { hp_set(p, PR_ALPHA_LOCK, 0) }
+}
+
+task props_clear_image(p: int) -> void {
+    for each i in PR_HAS_IMAGE..(PR_ALPHA_LOCK + 1) { hp_set(p, i, 0) }
+}
+
+task props_has_ref(p: int) -> bool {
+    give back hp_get(p, PR_HAS_REF) != 0
+}
+
+task props_ref_opacity(p: int) -> int {
+    give back hp_get(p, PR_REF_OPACITY)
+}
+
+task props_ref_rect(p: int) -> Rect {
+    give back rect(hp_get(p, PR_REF_X), hp_get(p, PR_REF_Y), hp_get(p, PR_REF_W), hp_get(p, PR_REF_H))
+}
+
+-- Gives the props a reference part.
+task props_set_ref(p: int, opacity: int, r: Rect) -> void {
+    hp_set(p, PR_HAS_REF, 1)
+    hp_set(p, PR_REF_OPACITY, opacity)
+    hp_set(p, PR_REF_X, r.x)
+    hp_set(p, PR_REF_Y, r.y)
+    hp_set(p, PR_REF_W, r.w)
+    hp_set(p, PR_REF_H, r.h)
+}
+
+task props_equal(a: int, b: int) -> bool {
+    for each i in 1..PR_SIZE {
+        if hp_get(a, i) != hp_get(b, i) { give back false }
+    }
+    give back props_name(a) == props_name(b)
+}
+
+-- Puts props onto a layer: every layer takes the name and visibility, an image or tilemap
+-- layer the image part, a reference layer the reference part; the rest is ignored.
+task layer_apply_props(l: int, p: int) -> void {
+    layer_set_name(l, props_name(p))
+    hp_set(l, LY_VISIBLE, hp_get(p, PR_VISIBLE))
+    if layer_has_pixels(l) and props_has_image(p) {
+        hp_set(l, LY_OPACITY, hp_get(p, PR_OPACITY))
+        hp_set(l, LY_BLEND, hp_get(p, PR_BLEND))
+        hp_set(l, LY_LOCKED, hp_get(p, PR_LOCKED))
+        hp_set(l, LY_ALPHA_LOCK, hp_get(p, PR_ALPHA_LOCK))
+    }
+    if layer_is_reference(l) and props_has_ref(p) {
+        hp_set(l, LY_OPACITY, hp_get(p, PR_REF_OPACITY))
+        hp_set(l, LY_REF_X, hp_get(p, PR_REF_X))
+        hp_set(l, LY_REF_Y, hp_get(p, PR_REF_Y))
+        hp_set(l, LY_REF_RW, hp_get(p, PR_REF_W))
+        hp_set(l, LY_REF_RH, hp_get(p, PR_REF_H))
+    }
+}
