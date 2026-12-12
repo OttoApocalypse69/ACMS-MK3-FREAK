@@ -1,0 +1,97 @@
+-- Port of the tests in acms-core/src/playback.rs. The sprites are built directly rather
+-- than through a document.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_with_capacity}
+use self::palette::{pal_default}
+use self::layer::{layer_image}
+use self::sprite::{sprite_from_parts, sprite_with_tags, tag_new, MAX_FRAME_MS, DIR_FORWARD, DIR_REVERSE, DIR_PINGPONG}
+use self::playback::{sequence, playback_at, playback_frame, playback_advance, playback_until_next}
+
+-- Five frames of 100 ms, except the third, which takes 250 ms; with a tag "Run" over
+-- from..to when from >= 0.
+task sprite(from: int, to: int, direction: int) -> int {
+    pilot layers = hp_with_capacity(1)
+    hp_push(layers, layer_image(1, "Layer 1"))
+    pilot frames = hp_new(5, 100)
+    hp_set(frames, 2, 250)
+    pilot s = sprite_from_parts(4, 4, pal_default(), layers, frames, 0)
+    if from >= 0 {
+        pilot tags = hp_with_capacity(1)
+        hp_push(tags, tag_new("Run", from, to, direction, 0x000000FF))
+        sprite_with_tags(s, tags)
+    }
+    give back s
+}
+
+task plain() -> int {
+    give back sprite(-1, 0, 0)
+}
+
+task list(v: int) -> word {
+    pilot mut text = ""
+    for each i in 0..hp_len(v) { text = text + word_from_int(hp_get(v, i)) }
+    give back text
+}
+
+-- The frames shown when time passes in steps of 50 ms.
+task shown(s: int, tag: int, start: int, steps: int) -> word {
+    pilot p = playback_at(start)
+    pilot mut text = word_from_int(playback_frame(p))
+    for each i in 0..steps {
+        if playback_advance(p, s, tag, 50) { text = text + word_from_int(playback_frame(p)) }
+    }
+    give back text
+}
+
+task main() {
+    -- the_whole_sprite_loops_forwards_and_respects_durations
+    pilot s = plain()
+    test_assert_word("loop", "01234012340", shown(s, -1, 0, 26))
+    pilot p = playback_at(1)
+    test_assert("99 ms", not playback_advance(p, s, -1, 99))
+    test_assert_int("until next", 1, playback_until_next(p, s))
+    test_assert("1 ms", playback_advance(p, s, -1, 1))
+    test_assert_int("frame 2", 2, playback_frame(p))
+    -- The long frame stays for its 250 ms.
+    test_assert("249 ms", not playback_advance(p, s, -1, 249))
+    test_assert("250 ms", playback_advance(p, s, -1, 1))
+    test_assert_int("frame 3", 3, playback_frame(p))
+
+    -- one_pass_lists_the_frames_in_playing_order
+    test_assert_word("all", "01234", list(sequence(plain(), -1)))
+    test_assert_word("forward", "123", list(sequence(sprite(1, 3, DIR_FORWARD), 0)))
+    test_assert_word("reverse", "321", list(sequence(sprite(1, 3, DIR_REVERSE), 0)))
+    test_assert_word("pingpong", "1232", list(sequence(sprite(1, 3, DIR_PINGPONG), 0)))
+    test_assert_word("short", "12", list(sequence(sprite(1, 2, DIR_PINGPONG), 0)))
+    test_assert_word("single", "4", list(sequence(sprite(4, 4, DIR_PINGPONG), 0)))
+
+    -- one_big_step_passes_several_frames
+    pilot big = playback_at(0)
+    test_assert("460 ms", playback_advance(big, s, -1, 460))
+    test_assert_int("frame 3 after 460", 3, playback_frame(big))
+    -- A pause far longer than the animation does not take long to work out.
+    test_assert("long pause", not playback_advance(big, s, -1, 650 * 1000000))
+    playback_until_next(big, s)
+
+    -- a_tag_is_played_in_its_direction
+    pilot forward = sprite(1, 3, DIR_FORWARD)
+    test_assert_word("tag forward", "12312312", shown(forward, 0, 1, 24))
+    test_assert_word("jumps in", "41", shown(forward, 0, 4, 4).substring(0, 2))
+    pilot reverse = sprite(1, 3, DIR_REVERSE)
+    test_assert_word("tag reverse", "321321", shown(reverse, 0, 3, 16))
+    test_assert_word("reverse jumps in", "03", shown(reverse, 0, 0, 4).substring(0, 2))
+    pilot bounce = sprite(1, 3, DIR_PINGPONG)
+    test_assert_word("bounce", "1232123212", shown(bounce, 0, 1, 30))
+    -- A tag of one frame stays on it; a tag that is not there plays everything.
+    pilot single = sprite(2, 2, DIR_PINGPONG)
+    test_assert_word("single stays", "2", shown(single, 0, 2, 20))
+    test_assert_word("missing tag", "340", shown(single, 7, 3, 4))
+
+    -- the_longest_frames_and_pauses_neither_overflow_nor_hang
+    pilot layers = hp_with_capacity(1)
+    hp_push(layers, layer_image(1, "A"))
+    pilot long = sprite_from_parts(1, 1, pal_default(), layers, hp_new(10000, MAX_FRAME_MS), 0)
+    pilot lp = playback_at(0)
+    for each i in 0..100 { playback_advance(lp, long, -1, 4294967295) }
+    test_assert("in range", playback_frame(lp) < 10000)
+}

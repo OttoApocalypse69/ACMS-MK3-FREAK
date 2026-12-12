@@ -1,0 +1,148 @@
+-- acms::playback: playing an animation, which frame is shown as time passes. Port of
+-- acms-core/src/playback.rs.
+--
+-- A playback is a heap record [frame, returning, shown_ms]. A tag is given by its index;
+-- -1 (or any index that is not there) plays the whole sprite forwards.
+use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_with_capacity, hp_free}
+use self::sprite::{sprite_frames, sprite_tags, tag_from, tag_to, tag_direction, DIR_FORWARD, DIR_REVERSE, DIR_PINGPONG}
+
+pilot PB_FRAME = 0
+pilot PB_RETURNING = 1
+pilot PB_SHOWN = 2
+
+pilot PB_U32_MAX = 4294967295
+
+-- The span played: [from, to, direction] in pb_span_* after pb_span.
+pilot mut pb_from = 0
+pilot mut pb_to = 0
+pilot mut pb_dir = 0
+
+-- The frames that are played and how: a tag's, or all of them forwards.
+task pb_span(s: int, tag: int) -> void {
+    pilot last = hp_len(sprite_frames(s)) - 1
+    pilot tags = sprite_tags(s)
+    if tag >= 0 and tag < hp_len(tags) {
+        pilot t = hp_get(tags, tag)
+        pb_from = tag_from(t)
+        if pb_from > last { pb_from = last }
+        pb_to = tag_to(t)
+        if pb_to > last { pb_to = last }
+        pb_dir = tag_direction(t)
+    } else {
+        pb_from = 0
+        pb_to = last
+        pb_dir = DIR_FORWARD
+    }
+}
+
+-- The frames of one pass through the sprite or a tag, in the order they are shown, as a
+-- vector the caller frees. A ping-pong tag goes there and back without repeating its end
+-- frames, so that the list loops cleanly.
+task sequence(s: int, tag: int) -> int {
+    pb_span(s, tag)
+    pilot from = pb_from
+    pilot to = pb_to
+    pilot out = hp_with_capacity(to - from + 2)
+    if pb_dir == DIR_REVERSE {
+        pilot mut f = to
+        while f >= from {
+            hp_push(out, f)
+            f = f - 1
+        }
+        give back out
+    }
+    for each f in from..(to + 1) { hp_push(out, f) }
+    if pb_dir == DIR_PINGPONG {
+        pilot mut f = to - 1
+        while f > from {
+            hp_push(out, f)
+            f = f - 1
+        }
+    }
+    give back out
+}
+
+-- Starts playing at `frame`.
+task playback_at(frame: int) -> int {
+    pilot p = hp_new(3, 0)
+    hp_set(p, PB_FRAME, frame)
+    give back p
+}
+
+task playback_free(p: int) -> void {
+    hp_free(p)
+}
+
+-- The frame being shown.
+task playback_frame(p: int) -> int {
+    give back hp_get(p, PB_FRAME)
+}
+
+-- The frame after the current one. A frame outside the span (the user played a tag from
+-- somewhere else) jumps to the start of it.
+task pb_step(p: int, from: int, to: int, direction: int) -> void {
+    pilot frame = hp_get(p, PB_FRAME)
+    if frame < from or frame > to {
+        hp_set(p, PB_RETURNING, 0)
+        if direction == DIR_REVERSE { hp_set(p, PB_FRAME, to) } else { hp_set(p, PB_FRAME, from) }
+        give back
+    }
+    if from == to { give back }
+    if direction == DIR_FORWARD {
+        if frame == to { hp_set(p, PB_FRAME, from) } else { hp_set(p, PB_FRAME, frame + 1) }
+    } else if direction == DIR_REVERSE {
+        if frame == from { hp_set(p, PB_FRAME, to) } else { hp_set(p, PB_FRAME, frame - 1) }
+    } else {
+        if frame == to {
+            hp_set(p, PB_RETURNING, 1)
+        } else if frame == from {
+            hp_set(p, PB_RETURNING, 0)
+        }
+        if hp_get(p, PB_RETURNING) != 0 { hp_set(p, PB_FRAME, frame - 1) } else { hp_set(p, PB_FRAME, frame + 1) }
+    }
+}
+
+task pb_ms(frames: int, i: int) -> int {
+    pilot d = hp_get(frames, i)
+    if d < 1 { give back 1 }
+    give back d
+}
+
+-- Lets `elapsed_ms` milliseconds pass. Gives back whether another frame is shown now.
+-- `tag` is the index of the tag being looped, or -1 for the whole sprite.
+task playback_advance(p: int, s: int, tag: int, elapsed_ms: int) -> bool {
+    pb_span(s, tag)
+    pilot from = pb_from
+    pilot to = pb_to
+    pilot direction = pb_dir
+    pilot frames = sprite_frames(s)
+    pilot before = hp_get(p, PB_FRAME)
+    if before > hp_len(frames) - 1 { hp_set(p, PB_FRAME, hp_len(frames) - 1) }
+    pilot mut shown = hp_get(p, PB_SHOWN) + elapsed_ms
+    if shown > PB_U32_MAX { shown = PB_U32_MAX }
+
+    -- After a long pause (the window was hidden, say) there is no point in replaying every
+    -- loop that was missed: only where in the loop the time lands matters.
+    pilot mut all = 0
+    for each i in from..(to + 1) { all = all + pb_ms(frames, i) }
+    pilot mut cycle = all
+    if direction == DIR_PINGPONG and to > from { cycle = 2 * all - pb_ms(frames, from) - pb_ms(frames, to) }
+    if shown > 2 * cycle { shown = shown % cycle }
+
+    while shown >= pb_ms(frames, hp_get(p, PB_FRAME)) {
+        shown = shown - pb_ms(frames, hp_get(p, PB_FRAME))
+        pb_step(p, from, to, direction)
+    }
+    hp_set(p, PB_SHOWN, shown)
+    give back hp_get(p, PB_FRAME) != before
+}
+
+-- How long until the next frame is due, in milliseconds.
+task playback_until_next(p: int, s: int) -> int {
+    pilot frames = sprite_frames(s)
+    pilot mut frame = hp_get(p, PB_FRAME)
+    if frame > hp_len(frames) - 1 { frame = hp_len(frames) - 1 }
+    pilot left = pb_ms(frames, frame) - hp_get(p, PB_SHOWN)
+    if left < 1 { give back 1 }
+    give back left
+}

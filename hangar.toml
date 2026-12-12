@@ -19,6 +19,7 @@ tiles = "src/core/tiles.fk"
 palette = "src/core/palette.fk"
 layer = "src/core/layer.fk"
 sprite = "src/core/sprite.fk"
+playback = "src/core/playback.fk"
 
 [tests]
 heap = "tests/heap_test.fk"
@@ -31,3 +32,4 @@ table = "tests/table_test.fk"
 tiles = "tests/tiles_test.fk"
 palette = "tests/palette_test.fk"
 sprite = "tests/sprite_test.fk"
+playback = "tests/playback_test.fk"
