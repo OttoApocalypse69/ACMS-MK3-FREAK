@@ -14,6 +14,7 @@ image = "src/core/image.fk"
 line = "src/core/line.fk"
 selection = "src/core/selection.fk"
 pattern = "src/core/pattern.fk"
+table = "src/core/table.fk"
 
 [tests]
 heap = "tests/heap_test.fk"
@@ -22,3 +23,4 @@ geom = "tests/geom_test.fk"
 image = "tests/image_test.fk"
 selection = "tests/selection_test.fk"
 pattern = "tests/pattern_test.fk"
+table = "tests/table_test.fk"

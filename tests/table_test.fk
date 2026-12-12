@@ -1,0 +1,55 @@
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::heap::{hp_len, hp_get}
+use self::table::{im_new, im_put, im_get, im_has, im_remove, im_len, im_clone, im_sorted_keys, im_cap, im_slot_used, im_slot_key, im_slot_val, wt_new, wt_get, wt_set, wt_free, wt_clone}
+
+task main() {
+    pilot m = im_new()
+    test_assert_int("empty", 0, im_len(m))
+    test_assert_int("missing", -1, im_get(m, 5, -1))
+    for each i in 0..1000 { im_put(m, i * 7 - 300, i) }
+    test_assert_int("count", 1000, im_len(m))
+    for each i in 0..1000 { test_assert_int("lookup", i, im_get(m, i * 7 - 300, -1)) }
+    im_put(m, -300, 77)
+    test_assert_int("overwrite keeps count", 1000, im_len(m))
+    test_assert_int("overwrite", 77, im_get(m, -300, -1))
+    for each i in 0..500 { test_assert("remove", im_remove(m, i * 7 - 300)) }
+    test_assert("remove twice", not im_remove(m, -300))
+    test_assert_int("after remove", 500, im_len(m))
+    test_assert("removed gone", not im_has(m, 0 - 300 + 7))
+    test_assert_int("others kept", 999, im_get(m, 999 * 7 - 300, -1))
+    -- Reuse after many removals keeps working.
+    for each i in 0..2000 {
+        im_put(m, 100000 + i, i)
+        im_remove(m, 100000 + i)
+    }
+    test_assert_int("churn", 500, im_len(m))
+    pilot c = im_clone(m)
+    im_put(c, 1, 1)
+    test_assert("clone separate", not im_has(m, 1))
+
+    pilot s = im_new()
+    im_put(s, 30, 0)
+    im_put(s, -2, 0)
+    im_put(s, 7, 0)
+    pilot keys = im_sorted_keys(s)
+    test_assert_int("sorted 0", -2, hp_get(keys, 0))
+    test_assert_int("sorted 1", 7, hp_get(keys, 1))
+    test_assert_int("sorted 2", 30, hp_get(keys, 2))
+    pilot mut seen = 0
+    for each i in 0..im_cap(s) {
+        if im_slot_used(s, i) { seen = seen + im_slot_key(s, i) }
+    }
+    test_assert_int("slot walk", 35, seen)
+
+    pilot w = wt_new("Layer 1")
+    test_assert_word("word", "Layer 1", wt_get(w))
+    wt_set(w, "Ink")
+    test_assert_word("set word", "Ink", wt_get(w))
+    pilot w2 = wt_clone(w)
+    wt_set(w2, "Copy")
+    test_assert_word("clone separate", "Ink", wt_get(w))
+    test_assert_word("zero is empty", "", wt_get(0))
+    wt_free(w2)
+    test_assert_int("handle reused", w2, wt_new("again"))
+    say "table: ok"
+}

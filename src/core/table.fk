@@ -1,0 +1,198 @@
+-- acms::table: an int -> int hash map in a heap vector, and a table of words.
+--
+-- V3.5 has no Map, so the sprite's (layer, frame) -> cel maps use this. A map is one heap
+-- vector: [live, used, capacity] then capacity slots of (state, key, value), where state
+-- is 0 empty, 1 in use, 2 removed. Iterate with im_cap / im_slot_used / im_slot_key /
+-- im_slot_val; the order is the slot order, so callers that need a stable order sort.
+use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_clone, hp_free, hp_base, hp_at, hp_fill}
+
+pilot IM_HEAD = 3
+
+task im_with_capacity(cap: int) -> int {
+    pilot mut c = 8
+    while c < cap * 2 { c = c * 2 }
+    pilot m = hp_new(IM_HEAD + c * 3, 0)
+    hp_set(m, 2, c)
+    give back m
+}
+
+task im_new() -> int {
+    give back im_with_capacity(4)
+}
+
+task im_len(m: int) -> int {
+    give back hp_get(m, 0)
+}
+
+task im_cap(m: int) -> int {
+    give back hp_get(m, 2)
+}
+
+task im_hash(k: int, cap: int) -> int {
+    pilot h = k.wrapping_mul(0x2545F4914F6CDD1D)
+    give back h.shr_logical(17) & (cap - 1)
+}
+
+-- The slot holding `k`, or -1.
+task im_find(m: int, k: int) -> int {
+    pilot cap = hp_get(m, 2)
+    pilot base = hp_base(m) + IM_HEAD
+    pilot mut i = im_hash(k, cap)
+    for each step in 0..cap {
+        pilot at = base + i * 3
+        pilot state = hp_at(at)
+        if state == 0 { give back -1 }
+        if state == 1 and hp_at(at + 1) == k { give back i }
+        i = (i + 1) & (cap - 1)
+    }
+    give back -1
+}
+
+task im_has(m: int, k: int) -> bool {
+    give back im_find(m, k) >= 0
+}
+
+task im_get(m: int, k: int, missing: int) -> int {
+    pilot i = im_find(m, k)
+    if i < 0 { give back missing }
+    give back hp_get(m, IM_HEAD + i * 3 + 2)
+}
+
+-- Rebuilds the map with room for at least `want` entries; removed slots disappear.
+task im_rehash(m: int, want: int) -> void {
+    pilot old = hp_clone(m)
+    pilot old_cap = hp_get(old, 2)
+    pilot mut c = 8
+    while c < want * 2 { c = c * 2 }
+    while hp_len(m) < IM_HEAD + c * 3 { hp_push(m, 0) }
+    hp_fill(m, 0)
+    hp_set(m, 2, c)
+    for each i in 0..old_cap {
+        if hp_get(old, IM_HEAD + i * 3) == 1 {
+            im_put(m, hp_get(old, IM_HEAD + i * 3 + 1), hp_get(old, IM_HEAD + i * 3 + 2))
+        }
+    }
+    hp_free(old)
+}
+
+-- Sets the value of `k`, adding it if needed.
+task im_put(m: int, k: int, v: int) -> void {
+    pilot found = im_find(m, k)
+    if found >= 0 {
+        hp_set(m, IM_HEAD + found * 3 + 2, v)
+        give back
+    }
+    pilot cap = hp_get(m, 2)
+    if (hp_get(m, 1) + 1) * 4 > cap * 3 {
+        im_rehash(m, hp_get(m, 0) + 1)
+        im_put(m, k, v)
+        give back
+    }
+    pilot mut i = im_hash(k, cap)
+    while hp_get(m, IM_HEAD + i * 3) == 1 { i = (i + 1) & (cap - 1) }
+    if hp_get(m, IM_HEAD + i * 3) == 0 { hp_set(m, 1, hp_get(m, 1) + 1) }
+    hp_set(m, IM_HEAD + i * 3, 1)
+    hp_set(m, IM_HEAD + i * 3 + 1, k)
+    hp_set(m, IM_HEAD + i * 3 + 2, v)
+    hp_set(m, 0, hp_get(m, 0) + 1)
+}
+
+-- Takes `k` out. Returns whether it was there.
+task im_remove(m: int, k: int) -> bool {
+    pilot i = im_find(m, k)
+    if i < 0 { give back false }
+    hp_set(m, IM_HEAD + i * 3, 2)
+    hp_set(m, 0, hp_get(m, 0) - 1)
+    give back true
+}
+
+task im_clear(m: int) -> void {
+    pilot cap = hp_get(m, 2)
+    hp_fill(m, 0)
+    hp_set(m, 2, cap)
+}
+
+task im_clone(m: int) -> int {
+    give back hp_clone(m)
+}
+
+task im_free(m: int) -> void {
+    hp_free(m)
+}
+
+task im_slot_used(m: int, i: int) -> bool {
+    give back hp_get(m, IM_HEAD + i * 3) == 1
+}
+
+task im_slot_key(m: int, i: int) -> int {
+    give back hp_get(m, IM_HEAD + i * 3 + 1)
+}
+
+task im_slot_val(m: int, i: int) -> int {
+    give back hp_get(m, IM_HEAD + i * 3 + 2)
+}
+
+task im_slot_set_val(m: int, i: int, v: int) -> void {
+    hp_set(m, IM_HEAD + i * 3 + 2, v)
+}
+
+-- Every key in the map, as a new heap vector in ascending order.
+task im_sorted_keys(m: int) -> int {
+    pilot cap = hp_get(m, 2)
+    pilot out = hp_new(0, 0)
+    for each i in 0..cap {
+        if hp_get(m, IM_HEAD + i * 3) == 1 {
+            pilot k = hp_get(m, IM_HEAD + i * 3 + 1)
+            hp_push(out, k)
+            pilot mut j = hp_len(out) - 1
+            while j > 0 and hp_get(out, j - 1) > k {
+                hp_set(out, j, hp_get(out, j - 1))
+                j = j - 1
+            }
+            hp_set(out, j, k)
+        }
+    }
+    give back out
+}
+
+-- Words: names of layers, tags, slices and the like. A word handle is an int; 0 is "".
+pilot mut wt_words: List<word> = [""]
+pilot mut wt_spare: List<int> = [0]
+pilot mut wt_ready = false
+
+task wt_init() -> void {
+    if wt_ready { give back }
+    wt_spare.clear()
+    wt_ready = true
+}
+
+task wt_new(text: word) -> int {
+    wt_init()
+    if wt_spare.length() > 0 {
+        pilot h = wt_spare.pop()
+        wt_words[h] = text
+        give back h
+    }
+    wt_words.push(text)
+    give back wt_words.length() - 1
+}
+
+task wt_get(h: int) -> word {
+    if h <= 0 { give back "" }
+    give back wt_words[h]
+}
+
+task wt_set(h: int, text: word) -> void {
+    if h > 0 { wt_words[h] = text }
+}
+
+task wt_clone(h: int) -> int {
+    if h <= 0 { give back 0 }
+    give back wt_new(wt_words[h])
+}
+
+task wt_free(h: int) -> void {
+    if h <= 0 { give back }
+    wt_words[h] = ""
+    wt_spare.push(h)
+}
