@@ -300,3 +300,43 @@ task hp_live_slots() -> int {
 task hp_garbage_slots() -> int {
     give back hp_garbage
 }
+
+-- Sorts a vector from low to high in place (a bottom-up merge sort, so it is stable and
+-- never worse than n log n).
+task hp_sort(h: int) -> void {
+    pilot n = hp_len(h)
+    if n < 2 { give back }
+    pilot mut src = hp_clone(h)
+    pilot mut dst = hp_new(n, 0)
+    pilot mut width = 1
+    while width < n {
+        pilot mut lo = 0
+        while lo < n {
+            pilot mut mid = lo + width
+            if mid > n { mid = n }
+            pilot mut hi = lo + width * 2
+            if hi > n { hi = n }
+            pilot mut a = lo
+            pilot mut b = mid
+            pilot mut k = lo
+            while k < hi {
+                if a < mid and (b >= hi or hp_get(src, a) <= hp_get(src, b)) {
+                    hp_set(dst, k, hp_get(src, a))
+                    a = a + 1
+                } else {
+                    hp_set(dst, k, hp_get(src, b))
+                    b = b + 1
+                }
+                k = k + 1
+            }
+            lo = hi
+        }
+        pilot t = src
+        src = dst
+        dst = t
+        width = width * 2
+    }
+    hp_copy(src, 0, h, 0, n)
+    hp_free(src)
+    hp_free(dst)
+}
