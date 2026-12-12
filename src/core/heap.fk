@@ -12,6 +12,7 @@ pilot mut hp_off: List<int> = [0]
 pilot mut hp_len_of: List<int> = [0]
 pilot mut hp_cap_of: List<int> = [0]
 pilot mut hp_spare: List<int> = [0]
+pilot mut hp_refs_of: List<int> = [0]
 pilot mut hp_ready = false
 pilot mut hp_garbage = 0
 pilot mut hp_live = 0
@@ -26,6 +27,8 @@ task hp_init() -> void {
     hp_len_of.clear()
     hp_cap_of.clear()
     hp_spare.clear()
+    hp_refs_of.clear()
+    hp_refs_of.push(0)
     -- Handle 0: the "none" vector, always empty, never freed.
     hp_off.push(0)
     hp_len_of.push(0)
@@ -34,10 +37,15 @@ task hp_init() -> void {
 }
 
 task hp_take_handle() -> int {
-    if hp_spare.length() > 0 { give back hp_spare.pop() }
+    if hp_spare.length() > 0 {
+        pilot h = hp_spare.pop()
+        hp_refs_of[h] = 1
+        give back h
+    }
     hp_off.push(0)
     hp_len_of.push(0)
     hp_cap_of.push(0)
+    hp_refs_of.push(1)
     give back hp_off.length() - 1
 }
 
@@ -223,8 +231,38 @@ task hp_equal(a: int, b: int) -> bool {
     give back true
 }
 
+-- Shared ownership, for data that several owners hold at once (a picture used by linked
+-- cels and by undo history). A new vector has one owner; hp_release frees it when the
+-- last one lets go. hp_free frees at once, whatever the count.
+task hp_retain(h: int) -> int {
+    if h > 0 { hp_refs_of[h] = hp_refs_of[h] + 1 }
+    give back h
+}
+
+task hp_release(h: int) -> void {
+    if not hp_valid(h) { give back }
+    pilot n = hp_refs_of[h] - 1
+    hp_refs_of[h] = n
+    if n <= 0 { hp_free(h) }
+}
+
+task hp_refs(h: int) -> int {
+    if not hp_valid(h) { give back 0 }
+    give back hp_refs_of[h]
+}
+
+-- A vector this owner may write to: itself when nobody else holds it, otherwise a fresh
+-- copy (and the owner's share of the old one is released), like Arc::make_mut.
+task hp_unique(h: int) -> int {
+    if h <= 0 or hp_refs_of[h] <= 1 { give back h }
+    pilot c = hp_clone(h)
+    hp_release(h)
+    give back c
+}
+
 task hp_free(h: int) -> void {
     if not hp_valid(h) { give back }
+    hp_refs_of[h] = 0
     hp_garbage = hp_garbage + hp_cap_of[h]
     hp_live = hp_live - hp_cap_of[h]
     hp_cap_of[h] = -1

@@ -1,5 +1,5 @@
 use std::test::{test_assert, test_assert_int}
-use self::heap::{hp_new, hp_with_capacity, hp_len, hp_get, hp_set, hp_push, hp_pop, hp_insert, hp_remove, hp_find, hp_clone, hp_equal, hp_free, hp_valid, hp_compact, hp_copy, hp_live_slots, hp_garbage_slots}
+use self::heap::{hp_new, hp_with_capacity, hp_len, hp_get, hp_set, hp_push, hp_pop, hp_insert, hp_remove, hp_find, hp_clone, hp_equal, hp_free, hp_valid, hp_compact, hp_copy, hp_live_slots, hp_garbage_slots, hp_retain, hp_release, hp_refs, hp_unique}
 
 task main() {
     pilot a = hp_new(3, 7)
@@ -63,5 +63,18 @@ task main() {
     hp_push(f, 6)
     test_assert_int("push after compaction", 6, hp_get(f, 2))
     test_assert("live slots", hp_live_slots() > 0)
+
+    -- Shared ownership.
+    pilot s = hp_new(3, 1)
+    test_assert_int("one owner", 1, hp_refs(s))
+    hp_retain(s)
+    test_assert_int("two owners", 2, hp_refs(s))
+    pilot w = hp_unique(s)
+    test_assert("shared gives a copy", w != s)
+    test_assert_int("copy is separate", 1, hp_refs(w))
+    test_assert_int("original lost one owner", 1, hp_refs(s))
+    test_assert_int("sole owner writes in place", s, hp_unique(s))
+    hp_release(s)
+    test_assert("last release frees", not hp_valid(s))
     say "heap: ok"
 }
