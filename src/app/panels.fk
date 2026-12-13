@@ -5,14 +5,14 @@
 -- panels.rs runs a command (app_* seams below).
 use self::heap::{hp_get, hp_set, hp_len, hp_free, hp_find}
 use self::stroke::{Brush, BRUSH_ROUND, BRUSH_SQUARE, MAX_BRUSH_SIZE, brush_new, brush_is_custom}
-use self::tool::{OPT_INK, OPT_PIXEL_PERFECT, OPT_SHAPE_FILLED, OPT_FILL_CONTIGUOUS, OPT_TOLERANCE, OPT_GRADIENT_DITHER, OPT_TILE, OPT_TILE_AUTO, OPTION_BRUSH, OPTION_INK, OPTION_PIXEL_PERFECT, OPTION_SHAPE_FILL, OPTION_SIMILARITY, OPTION_GRADIENT, OPTION_TILES, OPTION_SLICES, OPTION_SELECTION_MODE, INK_KIND_COUNT, INK_KIND_SHADE, ink_kind_name}
+use self::tool::{OPT_INK, OPT_TILED, OPT_PIXEL_PERFECT, OPT_SHAPE_FILLED, OPT_FILL_CONTIGUOUS, OPT_TOLERANCE, OPT_GRADIENT_DITHER, OPT_TILE, OPT_TILE_AUTO, OPTION_BRUSH, OPTION_INK, OPTION_PIXEL_PERFECT, OPTION_SYMMETRY, OPTION_SHAPE_FILL, OPTION_SIMILARITY, OPTION_GRADIENT, OPTION_TILES, OPTION_SLICES, OPTION_SELECTION_MODE, INK_KIND_COUNT, INK_KIND_SHADE, ink_kind_name}
 use self::slider::{Slider, sl_int, sl_show}
 use self::color::{color_to_hex, color_from_hex}
 use self::editor::{ed_primary, ed_secondary, ed_set_primary, ed_set_secondary, ed_swap_colors, ed_tool_count, ed_tool_id, ed_tool_name, ed_active_tool, ed_document, ed_tool_options, ed_options, ed_brush, ed_set_brush}
 use self::emath::{ERect, height, intersect, ALIGN_MIN, ALIGN_CENTER}
 use self::fmath::{fadd, fmul, fsub, fclamp}
 use self::style::{Style, TS_MONOSPACE, WRAP_TRUNCATE, tokens, strong_text_color}
-use self::context::{SENSE_CLICK, SENSE_DRAG}
+use self::context::{SENSE_CLICK, SENSE_DRAG, id_word}
 use self::shapes::{SK_INSIDE, SK_MIDDLE}
 use self::ui::{Ui, Response, ui_horizontal_begin, ui_scope_begin, ui_scope_end, ui_style_mut, ui_available_width, ui_available_rect_before_wrap, ui_allocate_exact_size, ae_rect, painter_with_clip, painter_rect_filled, painter_rect_stroke, ub_new, ub_max_rect, ui_with_layout_begin, layout_top_down, layout_top_down_justified, ui_add_space, ui_horizontal_wrapped_begin, painter_path}
 use self::widgets::{WText, rich, wt_weak, label, ui_label, checkbox, ui_button, ui_heading, button_new, button_selected, button_frame, button_ui, button_small, button_enabled, wt, Button}
@@ -20,7 +20,10 @@ use self::text_edit::{te_singleline, te_font, te_desired_width, te_show}
 use self::ecolor::{Hsva, hsva_from_srgba_unmultiplied, hsva_to_srgba_unmultiplied, color32_from_rgba_unmultiplied}
 use self::color_picker::{color_picker_hsva_2d, show_color_at, ALPHA_ONLY_BLEND}
 use self::palette::{pal_len, pal_color, pal_ramp_count, pal_ramp}
-use self::sprite::{sprite_palette}
+use self::sprite::{sprite_palette, sprite_symmetry, sprite_symmetry_count}
+use self::layer::{SYM_RADIAL, MAX_RADIAL, sym_name}
+use self::combo_box::{combo_box}
+use self::drag_value::{dv_int, dv_show}
 use self::document::{doc_sprite}
 use self::appstate::{AppFlags}
 
@@ -83,6 +86,20 @@ task weak_label(u: Ui, text: word) -> void {
     label(u, wt_weak(rich(text)))
 }
 
+-- panels.rs symmetry_options: nothing without a document.
+task symmetry_options(u: Ui, ed: int, tiled: bool) -> void {
+    pilot d = ed_document(ed)
+    if d == 0 { give back }
+    pilot s = doc_sprite(d)
+    pilot sym = sprite_symmetry(s)
+    ui_label(u, "Symmetry")
+    pilot h = ui_horizontal_begin(u)
+    combo_box(h, id_word("symmetry"), wt(sym_name(sym)), 96.0)
+    if sym == SYM_RADIAL { dv_show(h, dv_int(sprite_symmetry_count(s), 2, MAX_RADIAL)) }
+    ui_scope_end(u, h)
+    checkbox(u, tiled, "Tiled")
+}
+
 task tool_options(u: Ui, ed: int) -> void {
     pilot kinds = ed_tool_options(ed)
     if hp_len(kinds) == 0 {
@@ -124,7 +141,7 @@ task tool_options(u: Ui, ed: int) -> void {
             }
         }
         if kind == OPTION_PIXEL_PERFECT { toggle(u, ed, OPT_PIXEL_PERFECT, "Pixel-perfect") }
-        -- OPTION_SYMMETRY shows nothing without a document. TODO: the symmetry ComboBox.
+        if kind == OPTION_SYMMETRY { symmetry_options(u, ed, hp_get(opts, OPT_TILED) != 0) }
         if kind == OPTION_SHAPE_FILL {
             toggle(u, ed, OPT_SHAPE_FILLED, "Filled")
             weak_label(u, "Hold Shift for a square or circle.")
