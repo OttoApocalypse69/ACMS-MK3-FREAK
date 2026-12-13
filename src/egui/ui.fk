@@ -1148,6 +1148,11 @@ task ui_allocate_space(u: Ui, w: num, h: num) -> ERect {
     give back wr
 }
 
+-- Ui::rect_contains_pointer: the pointer is over the visible part of r, on this Ui's layer.
+task ui_rect_contains_pointer(u: Ui, r: ERect) -> bool {
+    give back in_has_pointer and ix_top_layer == ui_layer(u) and contains(intersect(ui_clip(u), r), in_px, in_py)
+}
+
 task ui_interact(u: Ui, r: ERect, id: int, sense: int) -> Response {
     give back create_widget(id, r, intersect(ui_clip(u), r), sense, ui_layer(u), u.enabled)
 }
