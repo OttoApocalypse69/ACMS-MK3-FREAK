@@ -356,11 +356,15 @@ shape Button {
     selected: int
     enabled: bool
     sense: int
+    prefix: WText
+    has_prefix: bool
+    gap: num
+    wrap: int
 }
 
 -- Button::new (frame -1 = the style's button_frame, selected -1 = not selectable).
 task button_new(w: WText) -> Button {
-    give back Button { text: w, shortcut: wt(""), has_shortcut: false, fill: -1, stroke_w: -1.0, stroke_c: 0, small: false, frame: -1, frame_when_inactive: true, min_w: 0.0, min_h: 0.0, radius: -1, selected: -1, enabled: true, sense: SENSE_CLICK }
+    give back Button { text: w, shortcut: wt(""), has_shortcut: false, fill: -1, stroke_w: -1.0, stroke_c: 0, small: false, frame: -1, frame_when_inactive: true, min_w: 0.0, min_h: 0.0, radius: -1, selected: -1, enabled: true, sense: SENSE_CLICK, prefix: wt(""), has_prefix: false, gap: -1.0, wrap: -1 }
 }
 
 -- Button::shortcut_text: a grow atom, then the text made weak.
@@ -377,6 +381,30 @@ task button_selected(b: Button, selected: bool) -> Button {
 
 task button_frame(b: Button, frame: bool) -> Button {
     if frame { b.frame = 1 } else { b.frame = 0 }
+    give back b
+}
+
+-- A text atom in front of the button's text (DragValue::prefix).
+task button_prefix(b: Button, w: WText) -> Button {
+    b.prefix = w
+    b.has_prefix = true
+    give back b
+}
+
+-- Button::gap: the space between atoms (-1 = spacing.icon_spacing).
+task button_gap(b: Button, gap: num) -> Button {
+    b.gap = gap
+    give back b
+}
+
+-- Button::wrap_mode (-1 = the Ui's wrap mode).
+task button_wrap(b: Button, mode: int) -> Button {
+    b.wrap = mode
+    give back b
+}
+
+task button_sense(b: Button, sense: int) -> Button {
+    b.sense = sense
     give back b
 }
 
@@ -483,7 +511,9 @@ task button_ui(u: Ui, b: Button) -> Response {
     pilot avail_h = at_least(au_h, min_h)
     pilot inner_avail_w = fsub(avail_w, fadd(ml, ml))
     pilot mut wrap = ui_wrap_mode(u)
-    pilot gap = s.icon_spacing
+    if b.wrap != -1 { wrap = b.wrap }
+    pilot mut gap = s.icon_spacing
+    if b.gap >= 0.0 { gap = b.gap }
     -- The text atom shrinks unless the wrap mode is Extend; the shortcut never does.
     pilot mut n_atoms = 1
     pilot mut sc_g = -1
@@ -496,6 +526,14 @@ task button_ui(u: Ui, b: Button) -> Response {
         inner_w = fadd(inner_w, galley_w(sc_g))
         intrinsic_w = fadd(intrinsic_w, gl_get(sc_g, L_ISX))
         cross = emax(cross, galley_h(sc_g))
+    }
+    pilot mut pf_g = -1
+    if b.has_prefix {
+        n_atoms = n_atoms + 1
+        pf_g = wt_galley(u, b.prefix, WRAP_EXTEND, inner_avail_w, TS_BODY)
+        inner_w = fadd(inner_w, galley_w(pf_g))
+        intrinsic_w = fadd(intrinsic_w, gl_get(pf_g, L_ISX))
+        cross = emax(cross, galley_h(pf_g))
     }
     if n_atoms > 1 {
         pilot gaps = fmul(gap, (n_atoms - 1).to_num())
@@ -532,6 +570,13 @@ task button_ui(u: Ui, b: Button) -> Response {
         }
         pilot aligned = align_size_within_rect(ax, ay, block_w, cross, inner)
         pilot mut cursor = aligned.x0
+        if b.has_prefix {
+            pilot pw = galley_w(pf_g)
+            pilot cell0 = rect(cursor, aligned.y0, fadd(cursor, pw), aligned.y1)
+            pilot item0 = align_size_within_rect(ALIGN_CENTER, ALIGN_CENTER, pw, galley_h(pf_g), cell0)
+            painter_galley_at(u.painter, -1, item0.x0, item0.y0, pf_g, bs_text, -1, 0.0, TRANSPARENT)
+            cursor = fadd(fadd(cursor, pw), gap)
+        }
         pilot tw = galley_w(g)
         pilot cell = rect(cursor, aligned.y0, fadd(cursor, tw), aligned.y1)
         pilot item = align_size_within_rect(ALIGN_CENTER, ALIGN_CENTER, tw, galley_h(g), cell)
