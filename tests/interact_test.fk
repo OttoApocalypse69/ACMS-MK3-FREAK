@@ -19,7 +19,11 @@
 --         opens at once (sizing pass, then fading in),
 --   p158: the "Hide" tooltip fully shown,
 --   p172: the eye clicked (layer hidden; a click closes the tooltip),
---   p186: the layers panel's New clicked (a second layer).
+--   p186: the layers panel's New clicked (a second layer),
+--   p203: the colour panel's hex field clicked: focused, cursor at the pointer,
+--   p210: Ctrl+A: all of "#000000" selected,
+--   p213: "ff0000" typed over it; p213/soft8.png is the Rust frame,
+--   p217: Enter: the field lets go of focus and the primary colour becomes #FF0000.
 use std::test::{test_assert, test_assert_int}
 use self::atlas::{TF_TWO_COVERAGE, at_new}
 use self::font::{fn_forget_allocations}
@@ -34,7 +38,7 @@ use self::image::{img_get}
 use self::png::{png_decode}
 use self::iofile::{io_read_file}
 
-pilot SCRIPT = "12 move 40 109; 16 press 0; 18 release 0; 24 move 345 603; 26 press 0; 28 release 0; 34 move 20 86; 36 press 0; 38 release 0; 40 move 400 150; 42 press 0; 44 move 500 200; 46 move 600 300; 48 release 0; 52 wheel line 0 1; 58 press 2; 60 move 620 340; 62 release 2; 70 move 40 132; 124 move 1025 678; 166 press 0; 168 release 0; 176 move 1022 593; 178 press 0; 180 release 0"
+pilot SCRIPT = "12 move 40 109; 16 press 0; 18 release 0; 24 move 345 603; 26 press 0; 28 release 0; 34 move 20 86; 36 press 0; 38 release 0; 40 move 400 150; 42 press 0; 44 move 500 200; 46 move 600 300; 48 release 0; 52 wheel line 0 1; 58 press 2; 60 move 620 340; 62 release 2; 70 move 40 132; 124 move 1025 678; 166 press 0; 168 release 0; 176 move 1022 593; 178 press 0; 180 release 0; 200 move 1180 89; 202 press 0; 204 release 0; 208 mods 10; 208 key A 1; 209 key A 0; 210 mods 0; 212 text ff0000; 214 key Enter 1; 215 key Enter 0"
 pilot DIR = "tests/samples/screens/interact/"
 
 pilot mut pass = 0
@@ -91,4 +95,11 @@ task main() {
     check_at(158, "eye tooltip shown")
     check_at(172, "eye clicked")
     check_at(186, "New layer clicked")
+    check_at(203, "hex field focused")
+    check_at(210, "hex field all selected")
+    check_at(213, "hex typed")
+    pilot typed = sc_paint(DIR + "p213/soft8.png")
+    say "p213 pixels like Rust: {typed} of 1024000"
+    test_assert("p213: at least 99.9% of the Rust frame", typed * 1000 >= 1280 * 800 * 999)
+    check_at(217, "hex applied with Enter")
 }
