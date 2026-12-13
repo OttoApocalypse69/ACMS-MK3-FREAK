@@ -8,6 +8,15 @@
 -- canvas (Playing's frames and clock are not ported yet); play_tag: the tag Play loops, -1
 -- for every frame; the onion skin (acms-core OnionSkin); cel_range: the cels selected in the
 -- timeline, layer -1 for none.
+use self::fmath::{f32r, fmul}
+
+-- Screen pixels per sprite pixel (state.rs ZOOM_LEVELS): whole numbers when zoomed in, so
+-- every sprite pixel is the same size on screen; simple fractions when zoomed out.
+pilot ZOOM_LEVELS: List<num> = [0.125, 1.0 / 6.0, 0.25, 1.0 / 3.0, 0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0, 24.0, 32.0, 48.0, 64.0]
+pilot ZOOM_100 = 5
+-- Space kept free around the sprite when it is zoomed to fit, in screen pixels.
+pilot FIT_MARGIN = 24.0
+
 shape AppFlags {
     playing: bool
     play_tag: int
@@ -19,10 +28,20 @@ shape AppFlags {
     range_layer: int
     range_anchor: int
     range_extent: int
+    -- ViewState: the zoom level (an index into ZOOM_LEVELS), the offset of the sprite's
+    -- centre from the viewport's in physical pixels, the pixel grid, the canvas size as of
+    -- the last frame (physical pixels) and whether the canvas should zoom to fit.
+    zoom_index: int
+    pan_x: num
+    pan_y: num
+    show_grid: bool
+    viewport_w: num
+    viewport_h: num
+    fit_pending: bool
 }
 
 task app_state_new() -> AppFlags {
-    give back AppFlags { playing: false, play_tag: -1, onion_enabled: false, onion_before: 1, onion_after: 1, onion_opacity: 96, onion_tint: true, range_layer: -1, range_anchor: 0, range_extent: 0 }
+    give back AppFlags { playing: false, play_tag: -1, onion_enabled: false, onion_before: 1, onion_after: 1, onion_opacity: 96, onion_tint: true, range_layer: -1, range_anchor: 0, range_extent: 0, zoom_index: ZOOM_100, pan_x: 0.0, pan_y: 0.0, show_grid: true, viewport_w: 0.0, viewport_h: 0.0, fit_pending: false }
 }
 
 -- CelRange::contains.
@@ -35,4 +54,25 @@ task range_contains(st: AppFlags, layer: int, frame: int) -> bool {
         hi = st.range_anchor
     }
     give back frame >= lo and frame <= hi
+}
+
+-- ViewState::zoom.
+task view_zoom(st: AppFlags) -> num {
+    give back f32r(ZOOM_LEVELS[st.zoom_index])
+}
+
+-- ViewState::fit: centres the sprite at the largest zoom level at which all of it shows.
+task view_fit(st: AppFlags, sprite_w: int, sprite_h: int) -> void {
+    pilot mut room_w = st.viewport_w - 2.0 * FIT_MARGIN
+    pilot mut room_h = st.viewport_h - 2.0 * FIT_MARGIN
+    if room_w < 1.0 { room_w = 1.0 }
+    if room_h < 1.0 { room_h = 1.0 }
+    pilot mut best = 0
+    for each i in 0..ZOOM_LEVELS.length() {
+        pilot z = f32r(ZOOM_LEVELS[i])
+        if fmul(sprite_w.to_num(), z) <= room_w and fmul(sprite_h.to_num(), z) <= room_h { best = i }
+    }
+    st.zoom_index = best
+    st.pan_x = 0.0
+    st.pan_y = 0.0
 }
