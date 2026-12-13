@@ -16,8 +16,14 @@ use self::context::{ctx_begin_pass, ctx_end_pass, id_word}
 use self::mesh::{sm_reset}
 use self::text::{tl_reset}
 use self::emath::{ALIGN_CENTER}
-use self::ui::{Ui, ui_new_root, ui_horizontal_begin, ui_scope_end, ui_with_layout_begin, layout_right_to_left}
-use self::widgets::{rich, wt_weak, label, ui_label, ui_separator}
+use self::ui::{Ui, ui_allocate_exact_size, ae_rect, ui_new_root, ui_horizontal_begin, ui_scope_end, ui_with_layout_begin, layout_right_to_left}
+use self::widgets::{rich, wt_weak, wt_color, label, ui_label, ui_monospace, ui_separator}
+use self::editor::{ed_draw_block}
+use self::sprite::{SE_LAYER_LOCKED, SE_LAYER_HIDDEN, SE_STAMP_MODE, SE_NOT_A_TILEMAP, SE_NOT_AN_IMAGE_LAYER}
+use self::color::{color_r, color_g, color_b, color_a, color_to_hex}
+use self::ecolor::{color32_from_rgba_unmultiplied}
+use self::color_picker::{show_color_at}
+use self::context::{SENSE_HOVER}
 use self::containers::{panel_top, panel_bottom, panel_begin, panel_end, central_begin, central_end, frame_new, frame_fill, menubar_begin, menubar_end, menu_button}
 use self::dock::{SPLIT_LEFT, SPLIT_RIGHT, SPLIT_BELOW, ds_a, ds_b, dock_new, dock_split, dock_tabs1, dock_tabs2, dock_tabs4, dock_tab_info, dock_tab_body_override, acms_dock_style, dock_begin, dock_next, dock_tab, dock_tab_ui, dock_leaf_end, dock_end}
 use self::appstate::{AppState, app_state_new, st_open_document, st_document_title, st_title_of}
@@ -142,7 +148,25 @@ task status_bar(u: Ui) -> void {
     }
     pilot s = doc_sprite(d)
     pilot h = ui_horizontal_begin(u)
-    label(h, wt_weak(rich("—")))
+    -- Left: what is under the pointer.
+    pilot block = ed_draw_block(app_ed)
+    if block != 0 {
+        label(h, wt_color(rich(draw_block_message(block)), h.style.warn_fg_color))
+        ui_separator(h)
+    }
+    pilot cv = app_canvas
+    if cv.has_hover and cv.hover_x >= 0 and cv.hover_y >= 0 and cv.hover_x < sprite_width(s) and cv.hover_y < sprite_height(s) {
+        pilot c = cv.hover_color
+        ui_monospace(h, "{cv.hover_x}, {cv.hover_y}")
+        ui_allocate_exact_size(h, 14.0, 14.0, SENSE_HOVER)
+        show_color_at(h.painter, color32_from_rgba_unmultiplied(color_r(c), color_g(c), color_b(c), color_a(c)), ae_rect)
+        pilot mut name = "transparent"
+        if color_a(c) != 0 { name = color_to_hex(c) }
+        ui_monospace(h, name)
+    } else {
+        label(h, wt_weak(rich("—")))
+    }
+    -- Right: the sprite and the view.
     pilot r = ui_with_layout_begin(h, layout_right_to_left(ALIGN_CENTER))
     pilot frame = doc_active_frame(d) + 1
     pilot frames = sprite_frame_count(s)
@@ -155,6 +179,18 @@ task status_bar(u: Ui) -> void {
     ui_label(r, "{sw} × {sh} px")
     ui_scope_end(h, r)
     ui_scope_end(u, h)
+}
+
+-- status.rs draw_block_message: why drawing has no effect, in words.
+task draw_block_message(code: int) -> word {
+    pilot mut k = code
+    if code < 0 { k = 0 - code }
+    if k == SE_LAYER_LOCKED { give back "The selected layer is locked" }
+    if k == SE_LAYER_HIDDEN { give back "The selected layer is hidden" }
+    if k == SE_STAMP_MODE { give back "Tilemaps are in stamp mode: use the Tile Stamp, or switch to auto mode" }
+    if k == SE_NOT_A_TILEMAP { give back "The Tile Stamp works on tilemap layers: select one" }
+    if k == SE_NOT_AN_IMAGE_LAYER { give back "A group or reference layer is selected: select a layer to draw on" }
+    give back "Nothing can be drawn here"
 }
 
 -- AcmsApp::frame, in the 1280 x 800 window the screen tests use.
@@ -186,7 +222,7 @@ task app_frame_at(w: num, h: num, time: num) -> void {
         if tab == P_TIMELINE { timeline(dock_tab_ui(), app_reg, app_ed, app_flags, app_timeline) }
         if tab == P_COLOUR { colour(dock_tab_ui(), app_ed, app_colour) }
         if tab == P_CANVAS {
-            if has_doc { canvas(dock_tab_ui(), app_ed, app_flags, app_theme, app_canvas, document_titles()) } else { canvas_empty(dock_tab_ui(), app_theme) }
+            if has_doc { canvas(dock_tab_ui(), app_reg, app_ed, app_flags, app_theme, app_canvas, document_titles()) } else { canvas_empty(dock_tab_ui(), app_theme) }
         }
         if tab == P_PALETTE { palette_panel(dock_tab_ui(), app_ed, app_flags) }
         if tab == P_LAYERS { layers(dock_tab_ui(), app_ed, app_layers) }
