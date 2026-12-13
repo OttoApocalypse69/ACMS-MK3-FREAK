@@ -1,0 +1,392 @@
+-- acms::tiled: exporting tilesets and tilemaps. Port of acms-io/src/tiled.rs: a tileset as a
+-- PNG, a tilemap as a Tiled map (.tmj, https://doc.mapeditor.org/en/stable/reference/json-map-format/)
+-- or as CSV.
+use self::heap::{hp_with_capacity, hp_get, hp_len, hp_push, hp_free}
+use self::image::{Image, img_free}
+use self::layer::{layer_id, layer_name, layer_visible, layer_opacity, walk_len, walk_layer}
+use self::tiles::{tileset_id, tileset_name, tileset_tile_width, tileset_tile_height, tileset_len, tileset_atlas, tileset_atlas_columns, tileset_atlas_width, tileset_atlas_height, grid_get}
+use self::sprite::{sprite_walk, sprite_tilesets, sprite_tileset_of, sprite_grid, sprite_grid_width, sprite_grid_height, sprite_frame_count}
+use self::png::{png_encode, check_export_size}
+use self::json::{jw_reset, jw_key, jw_int, jw_bool, jw_text, jw_item, jw_begin_object, jw_end_object, jw_begin_array, jw_end_array}
+use self::iofile::{io_status, io_unsupported, io_write_atomically, io_with_file_name}
+use self::palfile::{pf_stem}
+use self::opacity_text::{opacity_text}
+
+-- The largest global tile number a Tiled map holds (Tiled reads them as u32).
+pilot TILED_MAX_GID = 4294967295
+
+-- A name that is safe as part of a file name on every system: ASCII letters, digits, '-'
+-- and '_' stay, every other character becomes one '_'.
+task file_part(name: word) -> word {
+    pilot b = ByteBuffer::new()
+    for each i in 0..name.byte_length() {
+        pilot c = name.byte_at(i)
+        pilot keep = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or c == 95
+        if keep {
+            b.write_byte(c)
+        } else if c < 128 or c >= 192 {
+            -- A UTF-8 continuation byte (128..191) belongs to a character already replaced.
+            b.write_byte(95)
+        }
+    }
+    pilot cleaned = b.to_word()
+    b.release()
+    if cleaned == "" { give back "unnamed" }
+    give back cleaned
+}
+
+-- The picture of a tileset as it is exported: its tiles in rows, about square, without
+-- margin or spacing. The caller frees it; tileset_atlas_columns says how many to a row.
+task tileset_image(set: int) -> Image {
+    give back tileset_atlas(set, tileset_atlas_columns(set))
+}
+
+-- 0, or -IOE_UNSUPPORTED for a tileset whose picture would be larger than ACMS writes.
+task check_atlas(set: int) -> int {
+    pilot columns = tileset_atlas_columns(set)
+    give back check_export_size(tileset_atlas_width(set, columns), tileset_atlas_height(set, columns))
+}
+
+-- Writes a tileset's picture to a PNG file. 0 or -IOE_*.
+task export_tileset(set: int, path: word) -> int {
+    pilot checked = check_atlas(set)
+    if checked < 0 { give back checked }
+    pilot img = tileset_image(set)
+    pilot bytes = png_encode(img)
+    img_free(img)
+    if io_status < 0 {
+        bytes.release()
+        give back io_status
+    }
+    pilot r = io_write_atomically(path, bytes)
+    bytes.release()
+    give back r
+}
+
+-- A tilemap cel as CSV, the way Tiled writes it: one line per row, the number of each tile
+-- counted from 0, and -1 where there is none. `grid` may be 0 (no tiles).
+task tilemap_csv(grid: int, width: int, height: int) -> word {
+    pilot b = ByteBuffer::new()
+    for each y in 0..height {
+        for each x in 0..width {
+            if x > 0 { b.write_byte(44) }
+            pilot mut tile = 0
+            if grid != 0 { tile = grid_get(grid, x, y) }
+            b.write_word(word_from_int(tile - 1))
+        }
+        b.write_byte(10)
+    }
+    pilot out = b.to_word()
+    b.release()
+    give back out
+}
+
+-- The tilemap layers of a sprite, bottom to top, as a heap vector of pairs [layer record,
+-- tileset record]. The records belong to the sprite; the caller frees the vector.
+task tilemap_layers(s: int) -> int {
+    pilot w = sprite_walk(s)
+    pilot out = hp_with_capacity(8)
+    for each i in 0..walk_len(w) {
+        pilot l = walk_layer(w, i)
+        pilot set = sprite_tileset_of(s, layer_id(l))
+        if set != 0 {
+            hp_push(out, l)
+            hp_push(out, set)
+        }
+    }
+    hp_free(w)
+    give back out
+}
+
+-- Whether any tilemap layer in `layers` (from tilemap_layers) draws from `set`.
+task layers_use(layers: int, set: int) -> bool {
+    pilot mut i = 1
+    while i < hp_len(layers) {
+        if tileset_id(hp_get(layers, i)) == tileset_id(set) { give back true }
+        i = i + 2
+    }
+    give back false
+}
+
+-- The global number Tiled gives tile `tile` of `set`, given the first number of every
+-- tileset in use (`firsts`, in the sprite's tileset order, 0 for a set not in the map). A
+-- tile the set does not have is no tile.
+task tiled_gid(set: int, index: int, firsts: List<int>, tile: int) -> int {
+    if tile == 0 or firsts[index] == 0 or tile > tileset_len(set) { give back 0 }
+    give back firsts[index] + tile - 1
+}
+
+-- Where `set` is in the sprite's list of tilesets.
+task tileset_index(sets: int, set: int) -> int {
+    for each i in 0..hp_len(sets) {
+        if tileset_id(hp_get(sets, i)) == tileset_id(set) { give back i }
+    }
+    give back -1
+}
+
+-- One frame of a sprite's tilemap layers as a Tiled map in JSON (.tmj). `images` gives the
+-- file name of each tileset's picture relative to the map, in the sprite's tileset order.
+-- On failure gives back "" with io_status set to -IOE_UNSUPPORTED.
+--
+-- A Tiled map has one tile size, so every tilemap layer must use tiles of the same size.
+-- Layers that are not tilemaps are not part of the map.
+task tiled_map(s: int, frame: int, images: List<word>) -> word {
+    io_status = 0
+    pilot layers = tilemap_layers(s)
+    if hp_len(layers) == 0 {
+        hp_free(layers)
+        io_unsupported("the sprite has no tilemap layers")
+        give back ""
+    }
+    pilot first = hp_get(layers, 1)
+    pilot tw = tileset_tile_width(first)
+    pilot th = tileset_tile_height(first)
+    pilot mut i = 1
+    while i < hp_len(layers) {
+        pilot set = hp_get(layers, i)
+        if tileset_tile_width(set) != tw or tileset_tile_height(set) != th {
+            hp_free(layers)
+            io_unsupported("the tilemap layers use tiles of different sizes; a Tiled map has one tile size")
+            give back ""
+        }
+        i = i + 2
+    }
+    if frame < 0 or frame >= sprite_frame_count(s) {
+        hp_free(layers)
+        io_unsupported("there is no frame " + word_from_int(frame + 1))
+        give back ""
+    }
+    pilot width = sprite_grid_width(s, first)
+    pilot height = sprite_grid_height(s, first)
+
+    -- The tilesets in use, each with the global number of its first tile.
+    pilot sets = sprite_tilesets(s)
+    pilot mut firsts: List<int> = []
+    pilot mut next = 1
+    for each k in 0..hp_len(sets) {
+        pilot set = hp_get(sets, k)
+        if layers_use(layers, set) and tileset_len(set) > 0 {
+            firsts.push(next)
+            if next + tileset_len(set) > TILED_MAX_GID {
+                hp_free(layers)
+                io_unsupported("the tilesets have more tiles than Tiled can number")
+                give back ""
+            }
+            next = next + tileset_len(set)
+        } else {
+            firsts.push(0)
+        }
+    }
+
+    -- serde_json's json! keeps object keys sorted (no preserve_order), so they are
+    -- written in that order here too.
+    pilot out = ByteBuffer::new()
+    jw_reset()
+    jw_begin_object(out)
+    jw_key(out, "compressionlevel")
+    jw_int(out, -1)
+    jw_key(out, "height")
+    jw_int(out, height)
+    jw_key(out, "infinite")
+    jw_bool(out, false)
+    jw_key(out, "layers")
+    jw_begin_array(out)
+    pilot mut n = 0
+    while n * 2 < hp_len(layers) {
+        pilot l = hp_get(layers, n * 2)
+        pilot set = hp_get(layers, n * 2 + 1)
+        pilot index = tileset_index(sets, set)
+        pilot grid = sprite_grid(s, layer_id(l), frame)
+        jw_begin_object(out)
+        jw_key(out, "data")
+        jw_begin_array(out)
+        for each y in 0..height {
+            for each x in 0..width {
+                pilot mut tile = 0
+                if grid != 0 { tile = grid_get(grid, x, y) }
+                jw_int(out, tiled_gid(set, index, firsts, tile))
+            }
+        }
+        jw_end_array(out)
+        jw_key(out, "height")
+        jw_int(out, height)
+        jw_key(out, "id")
+        jw_int(out, n + 1)
+        jw_key(out, "name")
+        jw_text(out, layer_name(l))
+        jw_key(out, "opacity")
+        jw_item(out)
+        out.write_word(opacity_text(layer_opacity(l)))
+        jw_key(out, "type")
+        jw_text(out, "tilelayer")
+        jw_key(out, "visible")
+        jw_bool(out, layer_visible(l))
+        jw_key(out, "width")
+        jw_int(out, width)
+        jw_key(out, "x")
+        jw_int(out, 0)
+        jw_key(out, "y")
+        jw_int(out, 0)
+        jw_end_object(out)
+        n = n + 1
+    }
+    jw_end_array(out)
+    jw_key(out, "nextlayerid")
+    jw_int(out, hp_len(layers) / 2 + 1)
+    jw_key(out, "nextobjectid")
+    jw_int(out, 1)
+    jw_key(out, "orientation")
+    jw_text(out, "orthogonal")
+    jw_key(out, "renderorder")
+    jw_text(out, "right-down")
+    jw_key(out, "tiledversion")
+    jw_text(out, "1.10.2")
+    jw_key(out, "tileheight")
+    jw_int(out, th)
+    jw_key(out, "tilesets")
+    jw_begin_array(out)
+    for each k in 0..hp_len(sets) {
+        if firsts[k] > 0 {
+            pilot set = hp_get(sets, k)
+            -- Only the size of the picture is needed here, not the picture.
+            pilot columns = tileset_atlas_columns(set)
+            jw_begin_object(out)
+            jw_key(out, "columns")
+            jw_int(out, columns)
+            jw_key(out, "firstgid")
+            jw_int(out, firsts[k])
+            jw_key(out, "image")
+            jw_text(out, images[k])
+            jw_key(out, "imageheight")
+            jw_int(out, tileset_atlas_height(set, columns))
+            jw_key(out, "imagewidth")
+            jw_int(out, tileset_atlas_width(set, columns))
+            jw_key(out, "margin")
+            jw_int(out, 0)
+            jw_key(out, "name")
+            jw_text(out, tileset_name(set))
+            jw_key(out, "spacing")
+            jw_int(out, 0)
+            jw_key(out, "tilecount")
+            jw_int(out, tileset_len(set))
+            jw_key(out, "tileheight")
+            jw_int(out, tileset_tile_height(set))
+            jw_key(out, "tilewidth")
+            jw_int(out, tileset_tile_width(set))
+            jw_end_object(out)
+        }
+    }
+    jw_end_array(out)
+    jw_key(out, "tilewidth")
+    jw_int(out, tw)
+    jw_key(out, "type")
+    jw_text(out, "map")
+    jw_key(out, "version")
+    jw_text(out, "1.10")
+    jw_key(out, "width")
+    jw_int(out, width)
+    jw_end_object(out)
+    hp_free(layers)
+    pilot text = out.to_word()
+    out.release()
+    give back text
+}
+
+-- The picture file of each of the sprite's tilesets when a map is written with this stem:
+-- "<stem>_<tileset>_<id>.png", in the sprite's tileset order.
+task tiled_image_names(s: int, stem: word) -> List<word> {
+    pilot sets = sprite_tilesets(s)
+    pilot mut names: List<word> = []
+    for each k in 0..hp_len(sets) {
+        pilot set = hp_get(sets, k)
+        names.push(stem + "_" + file_part(tileset_name(set)) + "_" + word_from_int(tileset_id(set)) + ".png")
+    }
+    give back names
+}
+
+-- Writes one frame's tilemap as a Tiled map to `path`, and next to it the picture of each
+-- tileset it uses, named "<map>_<tileset>_<id>.png". Gives back every file written, the
+-- map first; on failure io_status is -IOE_* (the files written so far stay listed).
+task export_tiled(s: int, frame: int, path: word) -> List<word> {
+    io_status = 0
+    pilot mut written: List<word> = []
+    pilot names = tiled_image_names(s, pf_stem(path))
+    pilot layers = tilemap_layers(s)
+    pilot sets = sprite_tilesets(s)
+    for each k in 0..hp_len(sets) {
+        if layers_use(layers, hp_get(sets, k)) {
+            if check_atlas(hp_get(sets, k)) < 0 {
+                hp_free(layers)
+                give back written
+            }
+        }
+    }
+    pilot map = tiled_map(s, frame, names)
+    if io_status < 0 {
+        hp_free(layers)
+        give back written
+    }
+    pilot bytes = ByteBuffer::new()
+    bytes.write_word(map)
+    pilot r = io_write_atomically(path, bytes)
+    bytes.release()
+    if r < 0 {
+        hp_free(layers)
+        give back written
+    }
+    written.push(path)
+    for each k in 0..hp_len(sets) {
+        pilot set = hp_get(sets, k)
+        if layers_use(layers, set) and tileset_len(set) > 0 {
+            pilot file = io_with_file_name(path, names[k])
+            if export_tileset(set, file) < 0 {
+                hp_free(layers)
+                give back written
+            }
+            written.push(file)
+        }
+    }
+    hp_free(layers)
+    give back written
+}
+
+-- Writes one frame's tilemap layers as CSV: the only layer to `path` itself, or with several
+-- layers one file each, named "<file>_<layer>_<id>.csv". Gives back the files written; on
+-- failure io_status is -IOE_*.
+task export_csv(s: int, frame: int, path: word) -> List<word> {
+    io_status = 0
+    pilot mut written: List<word> = []
+    pilot layers = tilemap_layers(s)
+    if hp_len(layers) == 0 {
+        hp_free(layers)
+        io_unsupported("the sprite has no tilemap layers")
+        give back written
+    }
+    if frame < 0 or frame >= sprite_frame_count(s) {
+        hp_free(layers)
+        io_unsupported("there is no frame " + word_from_int(frame + 1))
+        give back written
+    }
+    pilot stem = pf_stem(path)
+    pilot count = hp_len(layers) / 2
+    for each n in 0..count {
+        pilot l = hp_get(layers, n * 2)
+        pilot set = hp_get(layers, n * 2 + 1)
+        pilot csv = tilemap_csv(sprite_grid(s, layer_id(l), frame), sprite_grid_width(s, set), sprite_grid_height(s, set))
+        pilot mut file = path
+        if count > 1 {
+            file = io_with_file_name(path, stem + "_" + file_part(layer_name(l)) + "_" + word_from_int(layer_id(l)) + ".csv")
+        }
+        pilot bytes = ByteBuffer::new()
+        bytes.write_word(csv)
+        pilot r = io_write_atomically(file, bytes)
+        bytes.release()
+        if r < 0 {
+            hp_free(layers)
+            give back written
+        }
+        written.push(file)
+    }
+    hp_free(layers)
+    give back written
+}

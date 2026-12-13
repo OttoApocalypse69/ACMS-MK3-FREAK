@@ -38,6 +38,8 @@ zip = "src/io/zip.fk"
 acms = "src/io/acms.fk"
 palfile = "src/io/palfile.fk"
 netpbm = "src/io/netpbm.fk"
+opacity_text = "src/io/opacity_text.fk"
+tiled = "src/io/tiled.fk"
 
 [tests]
 heap = "tests/heap_test.fk"
