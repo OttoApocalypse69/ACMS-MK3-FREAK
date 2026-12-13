@@ -1,0 +1,207 @@
+-- acms::iofile: the errors of the file formats, and reading and writing whole files.
+-- Port of acms-io/src/lib.rs.
+--
+-- Failing tasks give back -IOE_* (or set io_status to it when they give back something
+-- else); io_reason holds the text that goes with it, and io_message(code) is the message
+-- the Rust IoError displays as.
+--
+-- Rust's write_atomically takes a closure that writes into the file. Here the bytes are
+-- made first and io_write_atomically puts them in place.
+use self::sprite::{sprite_error_text}
+
+pilot IOE_IO = 1
+pilot IOE_ARCHIVE = 2
+pilot IOE_MANIFEST = 3
+pilot IOE_PNG_DECODE = 4
+pilot IOE_PNG_ENCODE = 5
+pilot IOE_GIF_ENCODE = 6
+pilot IOE_TOO_NEW = 7
+pilot IOE_INVALID = 8
+pilot IOE_UNSUPPORTED = 9
+pilot IOE_SPRITE = 10
+
+pilot mut io_reason: word = ""
+-- For IOE_TOO_NEW: the version found and the newest one read.
+pilot mut io_found = 0
+pilot mut io_supported = 0
+-- For IOE_SPRITE: the SE_* code (its numbers are in sp_err_a..d).
+pilot mut io_sprite_code = 0
+-- 0, or -IOE_* after a task that gives back something other than a status failed.
+pilot mut io_status = 0
+
+task io_fail(code: int, reason: word) -> int {
+    io_reason = reason
+    io_status = 0 - code
+    give back 0 - code
+}
+
+task io_invalid(reason: word) -> int {
+    give back io_fail(IOE_INVALID, reason)
+}
+
+task io_unsupported(reason: word) -> int {
+    give back io_fail(IOE_UNSUPPORTED, reason)
+}
+
+-- A sprite error (an SE_* code, or -code) as an IO error.
+task io_sprite(code: int) -> int {
+    pilot mut c = code
+    if c < 0 { c = 0 - c }
+    io_sprite_code = c
+    give back io_fail(IOE_SPRITE, sprite_error_text(c))
+}
+
+task io_too_new(found: int, supported: int) -> int {
+    io_found = found
+    io_supported = supported
+    give back io_fail(IOE_TOO_NEW, "")
+}
+
+task io_message(code: int) -> word {
+    pilot mut c = code
+    if c < 0 { c = 0 - c }
+    pilot r = io_reason
+    if c == IOE_IO { give back r }
+    if c == IOE_ARCHIVE { give back "not a readable .acms archive ({r})" }
+    if c == IOE_MANIFEST { give back "the manifest is not valid ({r})" }
+    if c == IOE_PNG_DECODE { give back "could not read a PNG image ({r})" }
+    if c == IOE_PNG_ENCODE { give back "could not write a PNG image ({r})" }
+    if c == IOE_GIF_ENCODE { give back "could not write a GIF ({r})" }
+    if c == IOE_TOO_NEW {
+        pilot found = io_found
+        pilot supported = io_supported
+        give back "this file uses format version {found}, but this version of ACMS only reads up to version {supported}"
+    }
+    if c == IOE_INVALID { give back "the file is damaged: {r}" }
+    if c == IOE_UNSUPPORTED { give back r }
+    if c == IOE_SPRITE { give back "the file does not describe a valid sprite: {r}" }
+    give back ""
+}
+
+-- Most bytes a file that is opened may have. Larger files are refused before anything is
+-- read. (Rust allows 256 MB; FREAK 0.16 reads at most 64 MiB in one go.)
+pilot MAX_FILE_BYTES = 64 * 1024 * 1024
+pilot IO_FS_READ_MOST = 64 * 1024 * 1024
+
+task io_too_large(limit: int) -> int {
+    pilot mb = limit / (1024 * 1024)
+    give back io_unsupported("the file is larger than {mb} MB, the most ACMS opens")
+}
+
+-- Reads a whole file of at most `limit` bytes; only ordinary files are read. On failure
+-- io_status is -IOE_* and the buffer is empty.
+task io_read_file_limited(path: word, limit: int) -> ByteBuffer {
+    io_status = 0
+    pilot stat = fs::stat_checked(path)
+    if fs::result_ok(stat) {
+        pilot kind = fs::result_kind(stat)
+        pilot size = fs::result_size(stat)
+        fs::result_release(stat)
+        if kind == 2 {
+            io_unsupported("this is not a file")
+            give back ByteBuffer::new()
+        }
+        if size > limit {
+            io_too_large(limit)
+            give back ByteBuffer::new()
+        }
+    } else {
+        pilot why = fs::result_error(stat)
+        fs::result_release(stat)
+        io_fail(IOE_IO, why)
+        give back ByteBuffer::new()
+    }
+    pilot mut most = limit
+    if most > IO_FS_READ_MOST { most = IO_FS_READ_MOST }
+    pilot read = fs::read_bytes_limit_ticket(path, most)
+    if not fs::result_ok(read) {
+        pilot why = fs::result_error(read)
+        fs::result_release(read)
+        -- The file may have grown past the limit while it was read.
+        if why.contains("limit") { io_too_large(limit) } else { io_fail(IOE_IO, why) }
+        give back ByteBuffer::new()
+    }
+    pilot bytes: ByteBuffer = fs::result_bytes(read)
+    fs::result_release(read)
+    if bytes.length() > limit {
+        bytes.clear()
+        io_too_large(limit)
+    }
+    give back bytes
+}
+
+task io_read_file(path: word) -> ByteBuffer {
+    give back io_read_file_limited(path, MAX_FILE_BYTES)
+}
+
+-- Where the last path separator in `path` is, or -1.
+task io_last_separator(path: word) -> int {
+    pilot mut at = -1
+    for each i in 0..path.byte_length() {
+        pilot b = path.byte_at(i)
+        if b == 47 or b == 92 { at = i }
+    }
+    give back at
+}
+
+-- The last part of a path ("file" if there is none).
+task io_file_name(path: word) -> word {
+    pilot at = io_last_separator(path)
+    pilot name = path.substring(at + 1, path.byte_length() - at - 1)
+    if name == "" { give back "file" }
+    give back name
+}
+
+-- `path` with its last part replaced by `name`.
+task io_with_file_name(path: word, name: word) -> word {
+    pilot at = io_last_separator(path)
+    if at < 0 { give back name }
+    give back path.substring(0, at + 1) + name
+}
+
+pilot mut io_temp_counter = 0
+
+-- Writes a file so that it is either complete or not there at all: the bytes go to a new
+-- temporary file next to `path`, which replaces `path` only once everything is written. An
+-- existing file (or link) under the temporary name is never written through.
+task io_write_atomically(path: word, bytes: ByteBuffer) -> int {
+    pilot name = io_file_name(path)
+    pilot pid = process::pid()
+    pilot mut temp = ""
+    pilot mut last = "no temporary file could be made"
+    pilot mut tries = 0
+    while temp == "" and tries < 16 {
+        pilot count = io_temp_counter
+        io_temp_counter = io_temp_counter + 1
+        pilot candidate = io_with_file_name(path, ".{name}.{pid}-{count}.tmp")
+        pilot made = fs::exclusive_create(candidate, "")
+        if fs::result_ok(made) {
+            temp = candidate
+        } else {
+            last = fs::result_error(made)
+            -- Only a name that is taken is worth another try.
+            if not fs::exists(candidate) { tries = 16 }
+        }
+        fs::result_release(made)
+        tries = tries + 1
+    }
+    if temp == "" { give back io_fail(IOE_IO, last) }
+    pilot written = fs::write_bytes_checked(temp, bytes)
+    pilot wrote = fs::result_ok(written)
+    pilot mut why = ""
+    if not wrote { why = fs::result_error(written) }
+    fs::result_release(written)
+    if not wrote {
+        fs::result_release(fs::remove_checked(temp))
+        give back io_fail(IOE_IO, why)
+    }
+    pilot moved = fs::rename_checked(temp, path)
+    pilot ok_moved = fs::result_ok(moved) or fs::result_completed(moved)
+    if not ok_moved { why = fs::result_error(moved) }
+    fs::result_release(moved)
+    if not ok_moved {
+        fs::result_release(fs::remove_checked(temp))
+        give back io_fail(IOE_IO, why)
+    }
+    give back 0
+}
