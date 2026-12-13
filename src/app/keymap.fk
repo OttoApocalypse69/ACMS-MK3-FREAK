@@ -1,0 +1,146 @@
+-- acms::keymap: key chords to command ids (acms-app keymap.rs), the built-in defaults.
+--
+-- Chords are written as text ("Ctrl+Shift+P"); Ctrl means Cmd on macOS. The bindings are
+-- kept most specific first (most modifiers), like Keymap::bind sorts them.
+-- Not ported yet: arguments, the user's keymap file, triggered().
+use self::input::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_COMMAND, key_name, key_from_name}
+
+pilot KM_DEFAULTS = "Ctrl+N file.new|Ctrl+O file.open|Ctrl+S file.save|Ctrl+Shift+S file.save_as|Ctrl+E file.export_png|Ctrl+W file.close|Ctrl+Tab doc.next|Ctrl+Shift+Tab doc.previous|Ctrl+Q app.quit|Ctrl+X edit.cut|Ctrl+C edit.copy|Ctrl+V edit.paste|Delete edit.clear|Ctrl+A select.all|Ctrl+D select.none|Ctrl+Shift+I select.invert|Ctrl+Z edit.undo|Ctrl+Shift+Z edit.redo|Ctrl+Y edit.redo|B tool.pencil|E tool.eraser|I tool.eyedropper|L tool.line|U tool.rectangle|Shift+U tool.ellipse|G tool.bucket|Shift+G tool.gradient|V tool.move|M tool.select_rectangle|Q tool.lasso|W tool.magic_wand|X color.swap|Ctrl+Shift+N layer.new|Ctrl+B brush.from_selection|Alt+N frame.new|Alt+D frame.duplicate|Period frame.next|Comma frame.previous|Home frame.first|End frame.last|Enter playback.toggle|F3 onion.toggle|T tool.tile_stamp|C tool.slice|F2 layer.rename|Ctrl+Plus view.zoom_in|Ctrl+Equals view.zoom_in|Ctrl+Minus view.zoom_out|Ctrl+0 view.zoom_fit|Ctrl+G view.toggle_grid|Ctrl+Shift+P view.command_palette|Ctrl+K view.command_palette|Ctrl+Shift+T view.toggle_theme|Ctrl+Shift+R view.reset_layout"
+
+pilot mut km_key: List<int> = []
+pilot mut km_mods: List<int> = []
+pilot mut km_cmd: List<word> = []
+pilot mut km_ready = false
+
+-- parse_chord: the key (-1 if the chord is malformed) and its modifiers in pc_mods.
+pilot mut pc_mods = 0
+
+task parse_chord(text: word) -> int {
+    pilot parts = text.split("+")
+    pc_mods = 0
+    pilot n = parts.length()
+    if n == 0 { give back -1 }
+    pilot key = key_from_name(parts[n - 1].trim())
+    if key < 0 { give back -1 }
+    for each i in 0..n - 1 {
+        pilot p = parts[i].trim()
+        pilot mut bit = 0
+        if p == "Ctrl" or p == "ctrl" or p == "Cmd" or p == "cmd" or p == "Command" or p == "command" { bit = MOD_COMMAND }
+        if p == "Shift" or p == "shift" { bit = MOD_SHIFT }
+        if p == "Alt" or p == "alt" or p == "Option" or p == "option" { bit = MOD_ALT }
+        if bit == 0 { give back -1 }
+        if (pc_mods & bit) == 0 { pc_mods = pc_mods + bit }
+    }
+    give back key
+}
+
+-- format_chord: the way parse_chord reads it.
+task format_chord(key: int, mods: int) -> word {
+    pilot mut t = ""
+    if (mods & (MOD_COMMAND | MOD_CTRL)) != 0 { t = t + "Ctrl+" }
+    if (mods & MOD_SHIFT) != 0 { t = t + "Shift+" }
+    if (mods & MOD_ALT) != 0 { t = t + "Alt+" }
+    give back t + key_name(key)
+}
+
+-- Context::format_shortcut off macOS (ModifierNames::NAMES): Ctrl, Alt, Shift, then the key.
+task format_shortcut(key: int, mods: int) -> word {
+    pilot mut t = ""
+    if (mods & (MOD_COMMAND | MOD_CTRL)) != 0 { t = "Ctrl" }
+    if (mods & MOD_ALT) != 0 {
+        if t.length() > 0 { t = t + "+" }
+        t = t + "Alt"
+    }
+    if (mods & MOD_SHIFT) != 0 {
+        if t.length() > 0 { t = t + "+" }
+        t = t + "Shift"
+    }
+    if t.length() > 0 { t = t + "+" }
+    give back t + key_name(key)
+}
+
+task modifier_count(mods: int) -> int {
+    pilot mut n = 0
+    if (mods & (MOD_COMMAND | MOD_CTRL)) != 0 { n = n + 1 }
+    if (mods & MOD_SHIFT) != 0 { n = n + 1 }
+    if (mods & MOD_ALT) != 0 { n = n + 1 }
+    give back n
+}
+
+-- Keymap::bind: replaces what the chord did, then keeps the most specific chords first
+-- (a stable sort, like sort_by_key).
+task km_bind(key: int, mods: int, cmd: word) -> void {
+    km_unbind(key, mods)
+    pilot c = modifier_count(mods)
+    pilot mut at = km_key.length()
+    pilot mut i = km_key.length() - 1
+    while i >= 0 and modifier_count(km_mods[i]) < c {
+        at = i
+        i = i - 1
+    }
+    km_key.push(0)
+    km_mods.push(0)
+    km_cmd.push("")
+    pilot mut j = km_key.length() - 1
+    while j > at {
+        km_key[j] = km_key[j - 1]
+        km_mods[j] = km_mods[j - 1]
+        km_cmd[j] = km_cmd[j - 1]
+        j = j - 1
+    }
+    km_key[at] = key
+    km_mods[at] = mods
+    km_cmd[at] = cmd
+}
+
+task km_unbind(key: int, mods: int) -> void {
+    pilot mut i = 0
+    while i < km_key.length() {
+        if km_key[i] == key and km_mods[i] == mods {
+            for each j in i..km_key.length() - 1 {
+                km_key[j] = km_key[j + 1]
+                km_mods[j] = km_mods[j + 1]
+                km_cmd[j] = km_cmd[j + 1]
+            }
+            km_key.pop()
+            km_mods.pop()
+            km_cmd.pop()
+        } else {
+            i = i + 1
+        }
+    }
+}
+
+-- Keymap::with_defaults.
+task km_defaults() -> void {
+    km_key.clear()
+    km_mods.clear()
+    km_cmd.clear()
+    pilot rows = KM_DEFAULTS.split("|")
+    for each r in 0..rows.length() {
+        pilot cols = rows[r].split(" ")
+        pilot key = parse_chord(cols[0])
+        if key >= 0 { km_bind(key, pc_mods, cols[1]) }
+    }
+    km_ready = true
+}
+
+task km_init() -> void {
+    if not km_ready { km_defaults() }
+}
+
+-- The first binding that runs a command (shortcuts_for(..).next()); -1 if none.
+task km_first_for(cmd: word) -> int {
+    km_init()
+    for each i in 0..km_key.length() {
+        if km_cmd[i] == cmd { give back i }
+    }
+    give back -1
+}
+
+-- panels.rs with_shortcut: "Label (Shortcut)", or the label alone.
+task with_shortcut(label: word, cmd: word) -> word {
+    pilot i = km_first_for(cmd)
+    if i < 0 { give back label }
+    give back label + " (" + format_shortcut(km_key[i], km_mods[i]) + ")"
+}
