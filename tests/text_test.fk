@@ -1,0 +1,246 @@
+-- Text layout (acms::font + acms::text) against the Rust build.
+--
+-- tools/rust-harness dumps every galley of a frame to galleys.lines: the LayoutJob that
+-- made it and what epaint's layout made of it (rows, glyphs, uv rects). The FREAK layout
+-- runs the same jobs and must give the same galleys. Atlas positions depend on the order
+-- glyphs were first drawn over the whole run, so uv rects are compared by size, offset and
+-- the pixels they cover in each atlas, not by where they are.
+use std::test::{test_assert, test_assert_int}
+use self::image::{Image, img_get}
+use self::iofile::{io_read_file}
+use self::png::{png_decode}
+use self::mesh::{sm_reset, sm_x, sm_y, sm_c, sm_i}
+use self::atlas::{TF_TWO_COVERAGE, at_new, at_get}
+use self::font::{FAMILY_PROPORTIONAL, FAMILY_MONOSPACE, fn_forget_allocations, fn_missing, fn_metrics, fm_ascent, fm_row_height, round_ui, ga_x0, ga_y0, ga_x1, ga_y1}
+use self::text::{G_CHR, G_X, G_Y, G_ADV, G_LH, G_FFH, G_FFA, G_FH, G_FA, G_UV, G_FV, R_X, R_Y, R_SX, R_SY, R_NL, R_G0, R_NG, R_MV0, R_MNV, R_MI0, R_MNI, R_MB, R_GIS, R_GVR0, R_GVR1, L_PPP, L_RECT, L_MB, L_ELIDED, L_ISX, L_ISY, L_NR, tl_reset, job_new, job_wrap, job_layout_options, job_section, section_format, section_lines, layout_job, gl_rows, gl_row, gl_get, rw_get, gy_get}
+use self::fmath::{fadd}
+
+pilot START = "tests/samples/screens/start/"
+
+task hex_digit(c: int) -> int {
+    if c >= 48 and c <= 57 { give back c - 48 }
+    if c >= 97 and c <= 102 { give back c - 87 }
+    if c >= 65 and c <= 70 { give back c - 55 }
+    give back 0
+}
+
+task hex(w: word) -> int {
+    pilot mut v = 0
+    for each i in 0..w.byte_length() { v = v * 16 + hex_digit(w.byte_at(i)) }
+    give back v
+}
+
+task hex_text(w: word) -> word {
+    if w == "-" { give back "" }
+    pilot b = ByteBuffer::new()
+    pilot mut i = 0
+    while i + 1 < w.byte_length() {
+        b.write_byte(hex_digit(w.byte_at(i)) * 16 + hex_digit(w.byte_at(i + 1)))
+        i = i + 2
+    }
+    pilot t = b.to_word()
+    b.release()
+    give back t
+}
+
+task read_lines(path: word) -> List<word> {
+    pilot bytes = io_read_file(path)
+    pilot text = bytes.to_word()
+    bytes.release()
+    give back text.split("\n")
+}
+
+task fnum(f: List<word>, i: int) -> num {
+    give back f[i].to_num()
+}
+
+task fint(f: List<word>, i: int) -> int {
+    give back f[i].to_num().to_int()
+}
+
+pilot mut bad = 0
+pilot mut first_bad = ""
+
+task note(what: word) -> void {
+    bad = bad + 1
+    if first_bad == "" { first_bad = what }
+}
+
+task same(what: word, ours: num, rust: num) -> void {
+    if ours != rust { note("{what}: {ours}, Rust {rust}") }
+}
+
+task same_int(what: word, ours: int, rust: int) -> void {
+    if ours != rust { note("{what}: {ours}, Rust {rust}") }
+}
+
+task the_metrics_match_egui() -> void {
+    -- Ubuntu-Light 14 pt: ascent 13.0625, row height 16.125 (epaint's StyledMetrics).
+    fn_metrics(0, 1.0, 14.0)
+    test_assert("ascent", fm_ascent == 13.0625)
+    test_assert("row height", fm_row_height == 16.125)
+}
+
+-- Lays out every job in galleys.lines and compares the galleys (and row meshes with
+-- shapes.lines). Returns the number of galleys.
+task compare_galleys(dir: word) -> int {
+    at_new(2048, 32, TF_TWO_COVERAGE)
+    fn_forget_allocations()
+    sm_reset()
+    tl_reset()
+    pilot atlas = png_decode(io_read_file(dir + "tex-m0-linear.png"))
+    pilot lines = read_lines(dir + "galleys.lines")
+    pilot meshes = read_lines(dir + "shapes.lines")
+    pilot mut mesh_line = 0
+    pilot mut galleys = 0
+    pilot mut j = -1
+    pilot mut g = -1
+    pilot mut row = 0
+    pilot mut glyph = 0
+    pilot mut row_pool = 0
+    pilot mut glyph_pool = 0
+    for each li in 0..lines.length() {
+        pilot f = lines[li].split(" ")
+        pilot kind = f[0]
+        if kind == "job" {
+            j = job_new(hex_text(f[1]))
+            job_wrap(j, fnum(f, 2), fint(f, 3), f[4] == "1", fint(f, 5))
+            job_layout_options(j, fnum(f, 6), f[7] == "1", fint(f, 8), f[9] == "1", f[10] == "1", f[11] == "1")
+        } else if kind == "sec" {
+            pilot s = job_section(j, fnum(f, 1), fint(f, 2), fint(f, 3), fnum(f, 4), fint(f, 5), hex(f[6]))
+            section_format(s, fnum(f, 7), fnum(f, 8), hex(f[9]), fnum(f, 10), f[11] == "1", fint(f, 16))
+            section_lines(s, fnum(f, 12), hex(f[13]), fnum(f, 14), hex(f[15]))
+        } else if kind == "galley" {
+            g = layout_job(j, fnum(f, 1))
+            galleys = galleys + 1
+            pilot at = "galley {galleys}"
+            for each k in 0..4 {
+                same(at + " rect", gl_get(g, L_RECT + k), fnum(f, 2 + k))
+                same(at + " mesh bounds", gl_get(g, L_MB + k), fnum(f, 6 + k))
+            }
+            same(at + " elided", gl_get(g, L_ELIDED), fnum(f, 10))
+            same(at + " intrinsic width", round_ui(gl_get(g, L_ISX)), fnum(f, 11))
+            same(at + " intrinsic height", round_ui(gl_get(g, L_ISY)), fnum(f, 12))
+            same_int(at + " rows", gl_rows(g), fint(f, 13))
+            row = 0
+        } else if kind == "grow" {
+            pilot at = "galley {galleys} row {row}"
+            if row < gl_rows(g) {
+                row_pool = gl_row(g, row)
+                same(at + " x", rw_get(row_pool, R_X), fnum(f, 1))
+                same(at + " y", rw_get(row_pool, R_Y), fnum(f, 2))
+                same(at + " width", rw_get(row_pool, R_SX), fnum(f, 3))
+                same(at + " height", rw_get(row_pool, R_SY), fnum(f, 4))
+                same(at + " newline", rw_get(row_pool, R_NL), fnum(f, 5))
+                same(at + " glyphs", rw_get(row_pool, R_NG), fnum(f, 6))
+                same(at + " glyph index start", rw_get(row_pool, R_GIS), fnum(f, 7))
+                same(at + " vertices", rw_get(row_pool, R_MNV), fnum(f, 8))
+                glyph_pool = rw_get(row_pool, R_G0).to_int()
+                compare_row_mesh(at, row_pool, meshes, mesh_line)
+            }
+            -- The next row line in shapes.lines.
+            pilot mut m = mesh_line
+            while m < meshes.length() and not meshes[m].starts_with("row ") { m = m + 1 }
+            mesh_line = m + 1
+            row = row + 1
+            glyph = 0
+        } else if kind == "glyph" {
+            pilot at = "galley {galleys} row {row} glyph {glyph}"
+            if glyph < rw_get(row_pool, R_NG).to_int() {
+                pilot q = glyph_pool + glyph
+                same(at + " char", gy_get(q, G_CHR), fnum(f, 1))
+                same(at + " x", gy_get(q, G_X), fnum(f, 2))
+                same(at + " y", gy_get(q, G_Y), fnum(f, 3))
+                same(at + " advance", gy_get(q, G_ADV), fnum(f, 4))
+                same(at + " line height", gy_get(q, G_LH), fnum(f, 5))
+                same(at + " face height", gy_get(q, G_FFH), fnum(f, 6))
+                same(at + " face ascent", gy_get(q, G_FFA), fnum(f, 7))
+                same(at + " font height", gy_get(q, G_FH), fnum(f, 8))
+                same(at + " font ascent", gy_get(q, G_FA), fnum(f, 9))
+                same(at + " first vertex", gy_get(q, G_FV), fnum(f, 18))
+                compare_uv(at, gy_get(q, G_UV).to_int(), f, atlas)
+            }
+            glyph = glyph + 1
+        }
+    }
+    give back galleys
+}
+
+-- The glyph's uv rect: same offset and size, and the same atlas pixels under it.
+task compare_uv(at: word, a: int, f: List<word>, atlas: Image) -> void {
+    pilot rx0 = fint(f, 14)
+    pilot ry0 = fint(f, 15)
+    pilot rw = fint(f, 16) - rx0
+    pilot rh = fint(f, 17) - ry0
+    if a < 0 {
+        if rw != 0 or rh != 0 { note(at + ": no uv rect, Rust has one") }
+        give back
+    }
+    pilot w = ga_x1[a] - ga_x0[a]
+    pilot h = ga_y1[a] - ga_y0[a]
+    if w != rw or h != rh {
+        note(at + ": uv rect {w}x{h}, Rust {rw}x{rh}")
+        give back
+    }
+    for each y in 0..h {
+        for each x in 0..w {
+            if at_get(ga_x0[a] + x, ga_y0[a] + y) != img_get(atlas, rx0 + x, ry0 + y) {
+                note(at + ": atlas pixel {x},{y}")
+            }
+        }
+    }
+}
+
+-- The row's sub-mesh against the next "row" line of shapes.lines: positions, colours and
+-- indices (uvs are atlas positions; compare_uv checks what they point at).
+task compare_row_mesh(at: word, r: int, meshes: List<word>, from: int) -> void {
+    pilot mut m = from
+    while m < meshes.length() and not meshes[m].starts_with("row ") { m = m + 1 }
+    if m >= meshes.length() {
+        note(at + ": no row mesh in shapes.lines")
+        give back
+    }
+    pilot f = meshes[m].split(" ")
+    -- row rx ry mb(4) gvr0 gvr1 tex nv (x y u v c)* ni (i)*
+    for each k in 0..4 { same(at + " row mesh bounds", rw_get(r, R_MB + k), fnum(f, 3 + k)) }
+    same(at + " glyph vertex start", rw_get(r, R_GVR0), fnum(f, 7))
+    same(at + " glyph vertex end", rw_get(r, R_GVR1), fnum(f, 8))
+    pilot nv = fint(f, 10)
+    pilot v0 = rw_get(r, R_MV0).to_int()
+    if rw_get(r, R_MNV).to_int() != nv { give back }
+    pilot mut k = 11
+    for each q in 0..nv {
+        if sm_x[v0 + q] != fnum(f, k) or sm_y[v0 + q] != fnum(f, k + 1) or sm_c[v0 + q] != hex(f[k + 4]) {
+            pilot ox = sm_x[v0 + q]
+            pilot oy = sm_y[v0 + q]
+            pilot rx = f[k]
+            pilot ry = f[k + 1]
+            note(at + " vertex {q}: {ox},{oy}, Rust {rx},{ry}")
+        }
+        k = k + 5
+    }
+    pilot ni = fint(f, k)
+    pilot i0 = rw_get(r, R_MI0).to_int()
+    if rw_get(r, R_MNI).to_int() != ni {
+        note(at + " index count")
+        give back
+    }
+    for each q in 0..ni {
+        if sm_i[i0 + q] != fint(f, k + 1 + q) { note(at + " index {q}") }
+    }
+}
+
+task the_start_screen_lays_out_like_rust() -> void {
+    bad = 0
+    first_bad = ""
+    pilot n = compare_galleys(START)
+    test_assert_int("galleys", n, 62)
+    if bad != 0 { say "first difference: {first_bad}" }
+    test_assert_int("glyphs without a baked raster", fn_missing, 0)
+    test_assert_int("differences", bad, 0)
+}
+
+task main() {
+    the_metrics_match_egui()
+    the_start_screen_lays_out_like_rust()
+}
