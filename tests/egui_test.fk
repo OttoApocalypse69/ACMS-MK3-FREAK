@@ -5,8 +5,12 @@
 -- central panel) and its shapes must be those of that file, field for field.
 use std::test::{test_assert, test_assert_int}
 use self::iofile::{io_read_file}
-use self::mesh::{sm_reset, sm_x, sm_y, sm_c, sm_i}
-use self::atlas::{TF_TWO_COVERAGE, at_new}
+use self::mesh::{TEX_FONT, sm_reset, sm_x, sm_y, sm_c, sm_i}
+use self::tess::{ts_begin, ts_add_disc, tessellate_shapes}
+use self::raster::{rt_texture, rt_set, fb_clear, fb_get, rasterize}
+use self::png::{png_decode}
+use self::image::{img_get}
+use self::atlas::{TF_TWO_COVERAGE, at_new, at_w, at_h, at_get, at_disc_count, at_disc_r, at_disc_w, at_disc_u0, at_disc_v0, at_disc_u1, at_disc_v1}
 use self::font::{fn_forget_allocations}
 use self::text::{tl_reset}
 use self::shapes::{sh_d, SH_RECT, SH_SEG, SH_CIRCLE, SH_PATH, SH_MESH, SH_TEXT, SH_HEAD, SH_TEXT_ROW, sh_count}
@@ -251,6 +255,33 @@ task the_start_screen_chrome_matches_rust() -> void {
     test_assert("every start screen shape matches Rust", bad == 0)
 }
 
+-- The frame through the FREAK tessellator and rasterizer, with the FREAK font atlas, against
+-- the screenshot of the Rust app under Xvfb.
+task the_start_screen_paints_like_xvfb() -> void {
+    ts_begin(1.0, at_w, at_h)
+    for each k in 0..at_disc_count() {
+        ts_add_disc(at_disc_r(k), at_disc_w(k), at_disc_u0(k), at_disc_v0(k), at_disc_u1(k), at_disc_v1(k))
+    }
+    tessellate_shapes()
+    pilot k = rt_texture(TEX_FONT, at_w, at_h, true)
+    for each y in 0..at_h {
+        for each x in 0..at_w { rt_set(k, x, y, at_get(x, y)) }
+    }
+    fb_clear(1280, 800, 0x000000FF)
+    rasterize(1.0)
+    pilot img = png_decode(io_read_file(START + "xvfb.png"))
+    pilot mut same = 0
+    for each y in 0..img.h {
+        for each x in 0..img.w {
+            if (fb_get(x, y) | 255) == (img_get(img, x, y) | 255) { same = same + 1 }
+        }
+    }
+    pilot total = img.w * img.h
+    say "same pixels as Xvfb: {same} / {total}"
+    test_assert("at least 99.5% of the Xvfb frame", same * 1000 >= total * 995)
+}
+
 task main() {
     the_start_screen_chrome_matches_rust()
+    the_start_screen_paints_like_xvfb()
 }
