@@ -1,8 +1,7 @@
 -- The app's base commands (acms-app commands.rs tests), run through the registry the
 -- way menus, shortcuts and the palette run them.
 --
--- Fixture: fx_reg is the registry (register_builtin), and each test makes its own state
--- with fixture_new or fixture_with_sprite (a blank 16 x 16 sprite open).
+-- The fixture (registry, fixture_new, fixture_with_sprite, draw_line...) is acms::cmdfixture.
 --
 -- Not ported yet: every_default_shortcut_points_at_a_registered_command (waits for the
 -- keymap), and the dock half of reset_layout_brings_closed_panels_back (the dock state is
@@ -21,80 +20,10 @@ use self::iofile::{io_read_file}
 use self::png::{png_decode}
 use self::testkit::{testkit_temp_path, testkit_cleanup}
 use self::appstate::{AppState, DLG_NONE, DLG_NEW_SPRITE, DLG_EXPORT_PNG, DLG_MESSAGE, DLG_CONFIRM_DISCARD, FR_NONE, FR_OPEN, FR_SAVE_AS, FR_EXPORT_PNG, app_state_new, view_zoom, log_push, log_len, log_at, st_has_unsaved_changes}
-use self::commands::{commands_new, cmd_run, cmd_run0, cmd_try_run}
+use self::cmdfixture::{FX_RED, fixture_new, fixture_with_sprite, run, run_with, try_run, disabled, size_params, path_params, sprite_of, draw_line, pixel, confirm_pending}
 
-pilot RED = 0xFF0000FF
+pilot RED = FX_RED
 pilot TRANSPARENT = 0
-
-pilot mut fx_reg = 0
-
-task fixture_new() -> AppState {
-    pilot st = app_state_new()
-    fx_reg = commands_new()
-    give back st
-}
-
-task fixture_with_sprite() -> AppState {
-    pilot st = fixture_new()
-    run_with(st, "file.new", params_with_int(params_with_int(params_new(), "width", 16), "height", 16))
-    give back st
-}
-
-task run(st: AppState, id: word) -> void {
-    cmd_run0(fx_reg, st, id)
-}
-
--- Runs with these params and frees them.
-task run_with(st: AppState, id: word, p: int) -> void {
-    cmd_run(fx_reg, st, id, p)
-    params_free(p)
-}
-
--- CommandRegistry::run: 0, or the negative CE_* code. Frees the params.
-task try_run(st: AppState, id: word, p: int) -> int {
-    pilot r = cmd_try_run(fx_reg, st, id, p)
-    params_free(p)
-    give back r
-}
-
-task disabled(st: AppState, id: word) -> bool {
-    give back try_run(st, id, params_new()) == 0 - CE_DISABLED
-}
-
-task sprite_of(st: AppState) -> int {
-    give back doc_sprite(ed_document(st.ed))
-}
-
--- A horizontal red line on row y of the selected layer, as one stroke.
-task draw_line(st: AppState, y: int) -> void {
-    ed_set_primary(st.ed, RED)
-    ed_pointer_down(st.ed, pointer_event(2, y, BUTTON_PRIMARY))
-    ed_pointer_move(st.ed, pointer_event(10, y, BUTTON_PRIMARY))
-    ed_pointer_up(st.ed, pointer_event(10, y, BUTTON_PRIMARY))
-}
-
--- A pixel of the bottom layer the sprite was created with.
-task pixel(st: AppState, x: int, y: int) -> int {
-    give back sprite_pixel(sprite_of(st), 1, 0, x, y)
-}
-
--- Answers the pending "discard changes?" dialog with yes.
-task confirm_pending(st: AppState) -> void {
-    test_assert_int("a confirmation is pending", DLG_CONFIRM_DISCARD, st.dlg_kind)
-    pilot next_id = st.dlg_then
-    pilot p = st.dlg_params
-    st.dlg_kind = DLG_NONE
-    st.dlg_params = 0
-    run_with(st, next_id, p)
-}
-
-task size_params(w: int, h: int) -> int {
-    give back params_with_int(params_with_int(params_new(), "width", w), "height", h)
-}
-
-task path_params(path: word) -> int {
-    give back params_with_text(params_new(), "path", path)
-}
 
 task new_without_a_size_opens_the_dialog_and_with_a_size_creates_the_sprite() -> void {
     pilot st = fixture_new()
@@ -372,7 +301,7 @@ task unsaved_changes_are_never_thrown_away_without_asking() -> void {
     test_assert_int("still two documents", 2, ed_document_count(st.ed))
 
     run(st, "app.quit")
-    confirm_pending(st)
+    test_assert("a confirmation is pending", confirm_pending(st))
     test_assert("quitting", st.quit_requested)
     sprite_free(drawn)
 }

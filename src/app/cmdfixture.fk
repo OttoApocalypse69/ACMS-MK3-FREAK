@@ -1,0 +1,220 @@
+-- acms::cmdfixture: the registry and helpers the command tests share (the `testing`
+-- module of acms-app commands.rs, plus the helpers each *_commands.rs test module repeats).
+--
+--     pilot st = fixture_with_sprite()     -- a blank 16 x 16 sprite open
+--     run(st, "frame.new")
+--     run_with(st, "frame.goto", params_with_int(params_new(), "frame", 1))
+--
+-- run_with and try_run take the params over and free them.
+use std::string::{string_contains}
+use self::heap::{hp_len, hp_get, hp_free}
+use self::geom::{rect}
+use self::image::{img_filled, img_free}
+use self::command::{CE_DISABLED, params_new, params_free, params_with_int, params_with_bool, params_with_text}
+use self::sprite::{sprite_pixel, sprite_frame_count, sprite_cel, cel_x}
+use self::document::{doc_sprite, doc_active_frame, doc_history_len, doc_history_name, tx_set_pixels}
+use self::tool::{BUTTON_PRIMARY, pointer_event}
+use self::editor::{ed_document, ed_set_primary, ed_pointer_down, ed_pointer_move, ed_pointer_up}
+use self::appstate::{AppState, DLG_NONE, DLG_MESSAGE, DLG_CONFIRM_DISCARD, app_state_new}
+use self::cmdkit::{tx_open, tx_close}
+use self::commands::{commands_new, cmd_run, cmd_run0, cmd_try_run, cmd_is_enabled}
+
+pilot FX_RED = 0xFF0000FF
+-- The layer a new sprite starts with.
+pilot FX_L1 = 1
+
+pilot mut fx_reg = 0
+
+task fixture_new() -> AppState {
+    pilot st = app_state_new()
+    fx_reg = commands_new()
+    give back st
+}
+
+-- With a blank 16 x 16 sprite open.
+task fixture_with_sprite() -> AppState {
+    pilot st = fixture_new()
+    run_with(st, "file.new", size_params(16, 16))
+    give back st
+}
+
+task run(st: AppState, id: word) -> void {
+    cmd_run0(fx_reg, st, id)
+}
+
+task run_with(st: AppState, id: word, p: int) -> void {
+    cmd_run(fx_reg, st, id, p)
+    params_free(p)
+}
+
+-- CommandRegistry::run: 0, or the negative CE_* code.
+task try_run(st: AppState, id: word, p: int) -> int {
+    pilot r = cmd_try_run(fx_reg, st, id, p)
+    params_free(p)
+    give back r
+}
+
+task is_enabled(st: AppState, id: word) -> bool {
+    give back cmd_is_enabled(fx_reg, st, id)
+}
+
+-- Running it bare is refused as disabled.
+task disabled(st: AppState, id: word) -> bool {
+    give back try_run(st, id, params_new()) == 0 - CE_DISABLED
+}
+
+task size_params(w: int, h: int) -> int {
+    give back params_with_int(params_with_int(params_new(), "width", w), "height", h)
+}
+
+task path_params(path: word) -> int {
+    give back params_with_text(params_new(), "path", path)
+}
+
+task int_param(name: word, v: int) -> int {
+    give back params_with_int(params_new(), name, v)
+}
+
+task text_param(name: word, v: word) -> int {
+    give back params_with_text(params_new(), name, v)
+}
+
+task doc_of(st: AppState) -> int {
+    give back ed_document(st.ed)
+}
+
+task sprite_of(st: AppState) -> int {
+    give back doc_sprite(ed_document(st.ed))
+}
+
+-- A horizontal red line on row y (x 2..10) of the selected layer, as one stroke.
+task draw_line(st: AppState, y: int) -> void {
+    ed_set_primary(st.ed, FX_RED)
+    ed_pointer_down(st.ed, pointer_event(2, y, BUTTON_PRIMARY))
+    ed_pointer_move(st.ed, pointer_event(10, y, BUTTON_PRIMARY))
+    ed_pointer_up(st.ed, pointer_event(10, y, BUTTON_PRIMARY))
+}
+
+-- A pixel of the bottom layer the sprite was created with, on frame 0.
+task pixel(st: AppState, x: int, y: int) -> int {
+    give back sprite_pixel(sprite_of(st), FX_L1, 0, x, y)
+}
+
+-- Answers the pending "discard changes?" dialog with yes.
+task confirm_pending(st: AppState) -> bool {
+    if st.dlg_kind != DLG_CONFIRM_DISCARD { give back false }
+    pilot next_id = st.dlg_then
+    pilot p = st.dlg_params
+    st.dlg_kind = DLG_NONE
+    st.dlg_params = 0
+    run_with(st, next_id, p)
+    give back true
+}
+
+-- The text of the message the last command showed, which it takes down; "<no message>"
+-- if no message is up.
+task message(st: AppState) -> word {
+    if st.dlg_kind != DLG_MESSAGE { give back "<no message>" }
+    st.dlg_kind = DLG_NONE
+    give back st.dlg_text
+}
+
+-- The message says this.
+task message_says(st: AppState, part: word) -> bool {
+    give back string_contains(message(st), part)
+}
+
+task says(text: word, part: word) -> bool {
+    give back string_contains(text, part)
+}
+
+-- The undo history's step names.
+task history_len(st: AppState) -> int {
+    give back doc_history_len(doc_of(st))
+}
+
+task history_at(st: AppState, i: int) -> word {
+    give back doc_history_name(doc_of(st), i)
+}
+
+-- The last `n` step names, joined by " | ".
+task history_tail(st: AppState, n: int) -> word {
+    pilot len = history_len(st)
+    pilot first = len - n
+    pilot mut out = ""
+    for each i in first..len {
+        if out != "" { out = out + " | " }
+        out = out + history_at(st, i)
+    }
+    give back out
+}
+
+-- Some step of the history is called this.
+task history_has(st: AppState, name: word) -> bool {
+    for each i in 0..history_len(st) {
+        if history_at(st, i) == name { give back true }
+    }
+    give back false
+}
+
+task frame(st: AppState) -> int {
+    give back doc_active_frame(doc_of(st))
+}
+
+task frames(st: AppState) -> int {
+    give back sprite_frame_count(sprite_of(st))
+}
+
+-- Paints one red pixel at (x, 0) on the frame being shown, as a step called "Mark".
+task mark(st: AppState, x: int) -> void {
+    pilot f = frame(st)
+    pilot dot = img_filled(1, 1, FX_RED)
+    pilot d = tx_open(st)
+    tx_close(d, "Mark", tx_set_pixels(d, FX_L1, f, rect(x, 0, 1, 1), dot))
+    img_free(dot)
+}
+
+-- Where the mark of each frame is, as "0 1 - 3" (- for a frame with no cel).
+task marks(st: AppState) -> word {
+    pilot s = sprite_of(st)
+    pilot mut out = ""
+    for each f in 0..sprite_frame_count(s) {
+        if f > 0 { out = out + " " }
+        pilot c = sprite_cel(s, FX_L1, f)
+        if c == 0 {
+            out = out + "-"
+        } else {
+            pilot x = cel_x(c)
+            out = out + "{x}"
+        }
+    }
+    give back out
+}
+
+-- timeline.select on layer 1.
+task select(st: AppState, f: int, extend: bool) -> void {
+    run_with(st, "timeline.select", params_with_bool(params_with_int(params_with_int(params_new(), "layer", FX_L1), "frame", f), "extend", extend))
+}
+
+-- A sprite with four frames, marked at x = 0, 1, 2 and 3, showing the first.
+task four_frames() -> AppState {
+    pilot st = fixture_with_sprite()
+    mark(st, 0)
+    for each x in 1..4 {
+        run(st, "frame.new")
+        mark(st, x)
+    }
+    run(st, "frame.first")
+    give back st
+}
+
+-- A heap vector as "a b c".
+task ints_text(v: int) -> word {
+    pilot mut out = ""
+    for each i in 0..hp_len(v) {
+        if i > 0 { out = out + " " }
+        pilot x = hp_get(v, i)
+        out = out + "{x}"
+    }
+    give back out
+}
