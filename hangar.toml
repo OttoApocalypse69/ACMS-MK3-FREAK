@@ -62,6 +62,7 @@ widgets = "src/egui/widgets.fk"
 containers = "src/egui/containers.fk"
 scroll = "src/egui/scroll.fk"
 dock = "src/egui/dock.fk"
+text_edit = "src/egui/text_edit.fk"
 
 [tests]
 heap = "tests/heap_test.fk"

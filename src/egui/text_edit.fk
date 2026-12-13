@@ -1,0 +1,193 @@
+-- acms::text_edit: egui's TextEdit (egui 0.36.2 widgets/text_edit/builder.rs).
+--
+-- A TextEdit is a shape holding its text: te_show changes te.text when the user edits it.
+-- This first part lays out and paints it, with the AtomLayout of a single growing,
+-- shrinking text atom inside Frame::new().inner_margin(margin). Not ported yet: keyboard
+-- focus, editing events, the cursor and selection (text_selection), hint texts, prefixes
+-- and suffixes, passwords.
+use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fround}
+use self::emath::{ERect, ALIGN_MIN, ALIGN_MAX, rect, rect_from_min_size, width, height, at_least, at_most, emax, emin, expand, intersect, sub_margin, add_margin, align_size_within_rect, floor_ui}
+use self::style::{Style, WV, TS_MONOSPACE, TS_BODY, TRANSPARENT, style_wv, text_edit_bg_color}
+use self::context::{id_with, mem_find, mem_get_or_insert, md_d, in_ppp, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG}
+use self::shapes::{SK_INSIDE}
+use self::text::{ELLIPSIS, NO_ROW_LIMIT, job_wrap, job_new, job_section, section_format, job_layout_options, layout_job, gl_get, L_RECT}
+use self::ui::{Ui, Response, Painter, ui_available_size, au_w, au_h, ui_allocate_space, ui_interact, ui_next_auto_id, ui_make_persistent_id, ui_is_rect_visible, response_state, painter_rect_at, painter_galley, painter_with_clip, galley_w, galley_h}
+use self::widgets::{font_resolve, fr_size, fr_family, fr_row_height, margin_round}
+
+shape TextEdit {
+    text: word
+    multiline: bool
+    desired_width: num
+    desired_rows: int
+    font: int
+    text_color: int
+    clip_text: bool
+    margin_x: num
+    margin_y: num
+    interactive: bool
+    align_x: int
+    align_y: int
+    bg: int
+    has_id_salt: bool
+    id_salt: int
+    min_w: num
+    min_h: num
+}
+
+-- TextEdit::multiline (desired_width -1 = the style's text_edit_width, font -1 = default).
+task te_multiline(text: word) -> TextEdit {
+    give back TextEdit { text: text, multiline: true, desired_width: -1.0, desired_rows: 4, font: -1, text_color: -1, clip_text: false, margin_x: 4.0, margin_y: 2.0, interactive: true, align_x: ALIGN_MIN, align_y: ALIGN_MIN, bg: -1, has_id_salt: false, id_salt: 0, min_w: 0.0, min_h: 0.0 }
+}
+
+task te_singleline(text: word) -> TextEdit {
+    pilot te = te_multiline(text)
+    te.multiline = false
+    te.desired_rows = 1
+    te.clip_text = true
+    give back te
+}
+
+task te_font(te: TextEdit, text_style: int) -> TextEdit {
+    te.font = text_style
+    give back te
+}
+
+task te_desired_width(te: TextEdit, w: num) -> TextEdit {
+    te.desired_width = w
+    give back te
+}
+
+task te_id_salt(te: TextEdit, salt: int) -> TextEdit {
+    te.has_id_salt = true
+    te.id_salt = salt
+    give back te
+}
+
+task te_interactive(te: TextEdit, v: bool) -> TextEdit {
+    te.interactive = v
+    give back te
+}
+
+-- TextEditState's text_offset, in memory under the widget id (2 nums).
+task te_state_key(id: int) -> int {
+    give back id_with(id, 0x7465787465646974)
+}
+
+-- Where te_show put the text (TextEditOutput's galley_pos and text_clip_rect).
+pilot mut te_galley = 0
+pilot mut te_inner = ERect { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+
+task te_show(u: Ui, te: TextEdit) -> Response {
+    pilot s = u.style
+    pilot mut color = te.text_color
+    if color == -1 { color = s.override_text_color }
+    if color == -1 { color = s.w_inactive.fg_stroke_c }
+    font_resolve(s, te.font, TS_BODY)
+    pilot size = fr_size
+    pilot family = fr_family
+    pilot row_height = fr_row_height()
+    pilot line_height = fadd(row_height, s.extra_text_line_spacing)
+    ui_available_size(u)
+    pilot available_width = at_least(au_w, 24.0)
+    pilot avail_h = au_h
+    pilot mut desired = te.desired_width
+    if desired < 0.0 { desired = s.text_edit_width }
+    desired = at_least(desired, te.min_w)
+    pilot allocate_width = at_least(at_most(desired, available_width), te.min_w)
+    pilot rows = emax(te.desired_rows.to_num(), 1.0)
+    pilot min_inner_height = fmul(rows, line_height)
+    pilot mut id = 0
+    if te.has_id_salt {
+        id = ui_make_persistent_id(u, te.id_salt)
+    } else {
+        id = ui_next_auto_id(u)
+        -- skip_ahead_auto_ids(1).
+        u.next_auto = u.next_auto.wrapping_add(1)
+    }
+    pilot mut sense = SENSE_HOVER
+    if te.interactive { sense = SENSE_CLICK | SENSE_DRAG }
+    -- AtomLayout::measure with Frame::new().inner_margin(margin).
+    pilot mx = te.margin_x
+    pilot my = te.margin_y
+    pilot min_height = at_least(fadd(min_inner_height, fadd(my, my)), te.min_h)
+    pilot mut aw = at_least(at_most(available_width, allocate_width), allocate_width)
+    pilot ah = at_least(avail_h, min_height)
+    pilot inner_avail_w = fsub(aw, fadd(mx, mx))
+    pilot g = te_layout(te, size, family, color, line_height, inner_avail_w)
+    pilot mut atom_w = galley_w(g)
+    pilot atom_h = at_least(galley_h(g), min_inner_height)
+    if te.clip_text { atom_w = at_most(atom_w, inner_avail_w) }
+    pilot outer_w = at_least(fadd(atom_w, fadd(mx, mx)), allocate_width)
+    pilot outer_h = at_least(fadd(atom_h, fadd(my, my)), min_height)
+    pilot r = ui_allocate_space(u, outer_w, outer_h)
+    pilot resp = ui_interact(u, r, id, sense)
+    -- The frame egui puts on it after allocating (text is mutable here).
+    pilot v = style_wv(s, response_state(resp))
+    pilot mut bg = te.bg
+    if bg == -1 { bg = text_edit_bg_color(s) }
+    pilot sw = v.bg_stroke_w
+    pilot sc = v.bg_stroke_c
+    pilot add = margin_round(fsub(v.expansion, sw))
+    pilot in_x = fadd(mx, add)
+    pilot in_y = fadd(my, add)
+    pilot outer = margin_round(0.0 - v.expansion)
+    pilot ml = fadd(fadd(in_x, sw), outer)
+    pilot mt = fadd(fadd(in_y, sw), outer)
+    pilot inner_rect = sub_margin(r, ml, ml, mt, mt)
+    painter_rect_at(u.painter, -1, add_margin(inner_rect, fadd(in_x, sw), fadd(in_x, sw), fadd(in_y, sw), fadd(in_y, sw)), v.cr_nw, v.cr_ne, v.cr_sw, v.cr_se, bg, sw, sc, SK_INSIDE)
+    -- The text atom's cell: it grows to the inner width, aligned by te.align.
+    pilot extra = emax(fsub(width(inner_rect), atom_w), 0.0)
+    pilot cell = rect(inner_rect.x0, inner_rect.y0, fadd(inner_rect.x0, fadd(atom_w, floor_ui(extra))), inner_rect.y1)
+    pilot text_rect = align_size_within_rect(te.align_x, te.align_y, atom_w, atom_h, cell)
+    te_inner = text_rect
+    te_galley = g
+    pilot painter = painter_with_clip(u.painter, intersect(expand(text_rect, 1.0), u.painter.clip))
+    pilot gw = galley_w(g)
+    pilot gh = galley_h(g)
+    pilot placed = intersect(align_size_within_rect(te.align_x, te.align_y, gw, gh, text_rect), text_rect)
+    pilot mut gx = placed.x0
+    pilot gy = placed.y0
+    pilot align_off_x = fsub(text_rect.x0, gx)
+    pilot align_off_y = fsub(text_rect.y0, gy)
+    pilot key = te_state_key(id)
+    pilot mut off_x = 0.0
+    pilot at = mem_find(key)
+    if at >= 0 { off_x = md_d[at] }
+    if te.clip_text and align_off_x == 0.0 {
+        -- No focus yet, so the cursor is at 0.
+        pilot cursor_x = 0.0
+        if not (off_x <= cursor_x and cursor_x <= fadd(off_x, width(text_rect))) {
+            if cursor_x < off_x { off_x = cursor_x } else { off_x = fsub(cursor_x, width(text_rect)) }
+        }
+        off_x = at_least(at_most(off_x, fsub(gw, width(text_rect))), 0.0)
+        gx = fsub(gx, off_x)
+    } else {
+        off_x = align_off_x
+    }
+    pilot slot = mem_get_or_insert(key, 2)
+    md_d[slot] = off_x
+    md_d[slot + 1] = align_off_y
+    if ui_is_rect_visible(u, text_rect) {
+        painter_galley(painter, fsub(gx, gl_get(g, L_RECT)), gy, g, color)
+    }
+    give back resp
+}
+
+-- The default layouter: LayoutJob::simple(_singleline) with the line height and
+-- keep_trailing_whitespace.
+task te_layout(te: TextEdit, size: num, family: int, color: int, line_height: num, wrap_width: num) -> int {
+    pilot j = job_new(te.text)
+    pilot sec = job_section(j, 0.0, 0, te.text.byte_length(), size, family, color)
+    section_format(sec, 0.0, line_height, TRANSPARENT, 1.0, false, ALIGN_MAX)
+    if te.multiline {
+        job_layout_options(j, 0.0, true, te.align_x, false, true, true)
+        job_wrap_width(j, wrap_width)
+    } else {
+        job_layout_options(j, 0.0, false, te.align_x, false, true, true)
+    }
+    give back layout_job(j, in_ppp)
+}
+
+task job_wrap_width(j: int, w: num) -> void {
+    job_wrap(j, w, NO_ROW_LIMIT, false, ELLIPSIS)
+}
