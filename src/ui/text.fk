@@ -1,0 +1,1345 @@
+-- acms::text: egui's text layout. Port of epaint 0.36.2 text_layout.rs, the layout parts
+-- of text_layout_types.rs (LayoutJob, Galley, rounding) and GalleyCache::layout_internal's
+-- paragraph splitting (fonts.rs), on top of acms::font.
+--
+-- Records live in flat pools (no nested lists in V3.5):
+--   * jobs (jb_*) with their sections (sc_*), as LayoutJob / LayoutSection / TextFormat;
+--   * galleys: gl_d, GL_STRIDE numbers per galley;
+--   * rows: rw_d, RW_STRIDE numbers per row. A row's mesh is a sub-mesh (acms::mesh sm_*)
+--     with texel uvs, as epaint's RowVisuals;
+--   * glyphs: gy_d, GY_STRIDE numbers per glyph.
+-- All arithmetic follows epaint's f32 steps (acms::fmath).
+use std::math
+use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fround, ffloor, fmax, fmin, round_to_pixels, round_to_pixel_center}
+use self::font::{FAMILY_PROPORTIONAL, FAMILY_MONOSPACE, TAB_SIZE, THIN_SPACE_WIDTH, fn_load, fn_resolve_face, fn_metrics, fn_family_metrics, fn_face_glyph_info, fn_glyph_info, fn_kern, fn_ligature, fn_cmap, fn_allocate_glyph, fn_alloc_is_nothing, fm_px_scale, fm_ascent, fm_row_height, gi_id, gi_adv, fa_alloc, fa_x, lg_gid, lg_adv, lg_n, ga_ox, ga_oy, ga_sx, ga_sy, ga_x0, ga_y0, ga_x1, ga_y1, round_ui, floor_ui, is_cjk, is_cjk_break_allowed, is_whitespace, is_ascii_punctuation, utf8_len, utf8_at}
+use self::mesh::{sm_vertex, sm_index, sm_vertex_count, sm_index_count, sm_x, sm_y, ms_x, ms_y, ms_u, ms_v, ms_c, ms_i, ms_v0}
+use self::tess::{tp_clear, tp_add_line_segment, stroke_and_fill_path}
+use self::shapes::{SK_MIDDLE}
+
+-- Align (emath): Min, Center, Max.
+pilot ALIGN_MIN = 0
+pilot ALIGN_CENTER = 1
+pilot ALIGN_MAX = 2
+
+pilot ELLIPSIS = 8230
+pilot NO_ROW_LIMIT = -1
+
+-- Glyph record (epaint Glyph).
+pilot G_CHR = 0
+pilot G_X = 1
+pilot G_Y = 2
+pilot G_ADV = 3
+pilot G_LH = 4
+pilot G_FFH = 5
+pilot G_FFA = 6
+pilot G_FH = 7
+pilot G_FA = 8
+pilot G_UV = 9
+pilot G_SEC = 10
+pilot G_FV = 11
+pilot GY_STRIDE = 12
+
+-- Row record (PlacedRow + Row + RowVisuals).
+pilot R_X = 0
+pilot R_Y = 1
+pilot R_SX = 2
+pilot R_SY = 3
+pilot R_NL = 4
+pilot R_G0 = 5
+pilot R_NG = 6
+pilot R_SEC0 = 7
+pilot R_MV0 = 8
+pilot R_MNV = 9
+pilot R_MI0 = 10
+pilot R_MNI = 11
+pilot R_MB = 12
+pilot R_GIS = 16
+pilot R_GVR0 = 17
+pilot R_GVR1 = 18
+pilot RW_STRIDE = 19
+
+-- Galley record.
+pilot L_PPP = 0
+pilot L_RECT = 1
+pilot L_MB = 5
+pilot L_ELIDED = 9
+pilot L_ISX = 10
+pilot L_ISY = 11
+pilot L_R0 = 12
+pilot L_NR = 13
+pilot L_JOB = 14
+pilot GL_STRIDE = 15
+
+-- Jobs.
+pilot mut jb_text: List<word> = [""]
+pilot mut jb_wrap: List<num> = [0.0]
+pilot mut jb_rows: List<int> = [0]
+pilot mut jb_anywhere: List<bool> = [false]
+pilot mut jb_overflow: List<int> = [0]
+pilot mut jb_frmh: List<num> = [0.0]
+pilot mut jb_bonl: List<bool> = [false]
+pilot mut jb_halign: List<int> = [0]
+pilot mut jb_justify: List<bool> = [false]
+pilot mut jb_round: List<bool> = [false]
+pilot mut jb_keepws: List<bool> = [false]
+pilot mut jb_s0: List<int> = [0]
+pilot mut jb_ns: List<int> = [0]
+
+-- Sections and their TextFormat.
+pilot mut sc_lead: List<num> = [0.0]
+pilot mut sc_b0: List<int> = [0]
+pilot mut sc_b1: List<int> = [0]
+pilot mut sc_size: List<num> = [0.0]
+pilot mut sc_family: List<int> = [0]
+pilot mut sc_color: List<int> = [0]
+pilot mut sc_els: List<num> = [0.0]
+pilot mut sc_lh: List<num> = [0.0]
+pilot mut sc_bg: List<int> = [0]
+pilot mut sc_expand: List<num> = [0.0]
+pilot mut sc_italics: List<bool> = [false]
+pilot mut sc_ulw: List<num> = [0.0]
+pilot mut sc_ulc: List<int> = [0]
+pilot mut sc_stw: List<num> = [0.0]
+pilot mut sc_stc: List<int> = [0]
+pilot mut sc_valign: List<int> = [0]
+
+-- Galleys, rows, glyphs.
+pilot mut gl_d: List<num> = [0.0]
+pilot mut rw_d: List<num> = [0.0]
+pilot mut gy_d: List<num> = [0.0]
+
+-- Layout scratch: paragraphs (cursor in physical pixels, first glyph, section at start,
+-- empty height), their glyphs, and rows before they go into the pools.
+pilot mut pa_cursor: List<num> = [0.0]
+pilot mut pa_g0: List<int> = [0]
+pilot mut pa_sec0: List<int> = [0]
+pilot mut pa_empty_h: List<num> = [0.0]
+pilot mut pg: List<num> = [0.0]
+pilot mut sr: List<num> = [0.0]
+pilot mut sg: List<num> = [0.0]
+
+-- Shaping scratch for one run.
+pilot mut run_chr: List<int> = [0]
+pilot mut sh_gid: List<int> = [0]
+pilot mut sh_adv: List<int> = [0]
+pilot mut sh_cl: List<int> = [0]
+
+-- Shaping context (ShapingContext).
+pilot mut cx_ppp = 1.0
+pilot mut cx_size = 14.0
+pilot mut cx_family = 0
+pilot mut cx_lh = 0.0
+pilot mut cx_els = 0.0
+pilot mut cx_sec = 0
+pilot mut cx_fh = 0.0
+pilot mut cx_fa = 0.0
+pilot mut cx_first = true
+pilot mut cx_prev_cluster = -1
+
+pilot mut tl_ready = false
+
+pilot mut tl_inf = 0.0
+
+task tl_init() -> void {
+    if tl_ready { give back }
+    tl_reset()
+}
+
+-- Forgets every job, galley, row and glyph.
+task tl_reset() -> void {
+    tl_ready = true
+    fn_load()
+    pilot zero = 0.0
+    tl_inf = 1.0 / zero
+    jb_text.clear()
+    jb_wrap.clear()
+    jb_rows.clear()
+    jb_anywhere.clear()
+    jb_overflow.clear()
+    jb_frmh.clear()
+    jb_bonl.clear()
+    jb_halign.clear()
+    jb_justify.clear()
+    jb_round.clear()
+    jb_keepws.clear()
+    jb_s0.clear()
+    jb_ns.clear()
+    sc_lead.clear()
+    sc_b0.clear()
+    sc_b1.clear()
+    sc_size.clear()
+    sc_family.clear()
+    sc_color.clear()
+    sc_els.clear()
+    sc_lh.clear()
+    sc_bg.clear()
+    sc_expand.clear()
+    sc_italics.clear()
+    sc_ulw.clear()
+    sc_ulc.clear()
+    sc_stw.clear()
+    sc_stc.clear()
+    sc_valign.clear()
+    gl_d.clear()
+    rw_d.clear()
+    gy_d.clear()
+}
+
+task tl_infinity() -> num {
+    tl_init()
+    give back tl_inf
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Building jobs.
+
+-- LayoutJob::default() with this text: no wrapping, break on newlines, left aligned.
+task job_new(text: word) -> int {
+    tl_init()
+    jb_text.push(text)
+    jb_wrap.push(tl_inf)
+    jb_rows.push(NO_ROW_LIMIT)
+    jb_anywhere.push(false)
+    jb_overflow.push(ELLIPSIS)
+    jb_frmh.push(0.0)
+    jb_bonl.push(true)
+    jb_halign.push(ALIGN_MIN)
+    jb_justify.push(false)
+    jb_round.push(true)
+    jb_keepws.push(false)
+    jb_s0.push(sc_lead.length())
+    jb_ns.push(0)
+    give back jb_text.length() - 1
+}
+
+-- TextWrapping: max width, max rows (NO_ROW_LIMIT = usize::MAX), break anywhere and the
+-- overflow character (-1 = none).
+task job_wrap(j: int, max_width: num, max_rows: int, anywhere: bool, overflow: int) -> void {
+    jb_wrap[j] = f32r(max_width)
+    jb_rows[j] = max_rows
+    jb_anywhere[j] = anywhere
+    jb_overflow[j] = overflow
+}
+
+task job_layout_options(j: int, first_row_min_height: num, break_on_newline: bool, halign: int, justify: bool, round_output: bool, keep_trailing_whitespace: bool) -> void {
+    jb_frmh[j] = f32r(first_row_min_height)
+    jb_bonl[j] = break_on_newline
+    jb_halign[j] = halign
+    jb_justify[j] = justify
+    jb_round[j] = round_output
+    jb_keepws[j] = keep_trailing_whitespace
+}
+
+-- Appends a section to job j (the job's sections must be added before the next job is
+-- made). TextFormat starts at its defaults: no letter spacing, no line height, no
+-- background, expand_bg 1, upright, no lines, valign bottom.
+task job_section(j: int, leading_space: num, b0: int, b1: int, size: num, family: int, color: int) -> int {
+    sc_lead.push(f32r(leading_space))
+    sc_b0.push(b0)
+    sc_b1.push(b1)
+    sc_size.push(f32r(size))
+    sc_family.push(family)
+    sc_color.push(color)
+    sc_els.push(0.0)
+    sc_lh.push(-1.0)
+    sc_bg.push(0)
+    sc_expand.push(1.0)
+    sc_italics.push(false)
+    sc_ulw.push(0.0)
+    sc_ulc.push(0)
+    sc_stw.push(0.0)
+    sc_stc.push(0)
+    sc_valign.push(ALIGN_MAX)
+    jb_ns[j] = jb_ns[j] + 1
+    give back sc_lead.length() - 1
+}
+
+-- The rest of a section's TextFormat (line height -1 = None).
+task section_format(s: int, extra_letter_spacing: num, line_height: num, background: int, expand_bg: num, italics: bool, valign: int) -> void {
+    sc_els[s] = f32r(extra_letter_spacing)
+    sc_lh[s] = line_height
+    if line_height >= 0.0 { sc_lh[s] = f32r(line_height) }
+    sc_bg[s] = background
+    sc_expand[s] = f32r(expand_bg)
+    sc_italics[s] = italics
+    sc_valign[s] = valign
+}
+
+task section_lines(s: int, underline_w: num, underline_c: int, strike_w: num, strike_c: int) -> void {
+    sc_ulw[s] = f32r(underline_w)
+    sc_ulc[s] = underline_c
+    sc_stw[s] = f32r(strike_w)
+    sc_stc[s] = strike_c
+}
+
+-- LayoutJob::simple: wraps at wrap_width (infinity for none) and breaks on newlines.
+task job_simple(text: word, size: num, family: int, color: int, wrap_width: num) -> int {
+    pilot j = job_new(text)
+    job_section(j, 0.0, 0, text.byte_length(), size, family, color)
+    jb_wrap[j] = f32r(wrap_width)
+    give back j
+}
+
+-- Copies job j's settings (not its text or sections) to a new job.
+task job_like(j: int, text: word) -> int {
+    pilot k = job_new(text)
+    jb_wrap[k] = jb_wrap[j]
+    jb_rows[k] = jb_rows[j]
+    jb_anywhere[k] = jb_anywhere[j]
+    jb_overflow[k] = jb_overflow[j]
+    jb_frmh[k] = jb_frmh[j]
+    jb_bonl[k] = jb_bonl[j]
+    jb_halign[k] = jb_halign[j]
+    jb_justify[k] = jb_justify[j]
+    jb_round[k] = jb_round[j]
+    jb_keepws[k] = jb_keepws[j]
+    give back k
+}
+
+-- A copy of section s for job j with a new byte range and leading space.
+task section_like(j: int, s: int, leading_space: num, b0: int, b1: int) -> int {
+    pilot t = job_section(j, leading_space, b0, b1, sc_size[s], sc_family[s], sc_color[s])
+    sc_els[t] = sc_els[s]
+    sc_lh[t] = sc_lh[s]
+    sc_bg[t] = sc_bg[s]
+    sc_expand[t] = sc_expand[s]
+    sc_italics[t] = sc_italics[s]
+    sc_ulw[t] = sc_ulw[s]
+    sc_ulc[t] = sc_ulc[s]
+    sc_stw[t] = sc_stw[s]
+    sc_stc[t] = sc_stc[s]
+    sc_valign[t] = sc_valign[s]
+    give back t
+}
+
+task effective_wrap_width(j: int) -> num {
+    if jb_round[j] { give back fadd(jb_wrap[j], 0.5) }
+    give back jb_wrap[j]
+}
+
+task align_factor(a: int) -> num {
+    if a == ALIGN_MIN { give back 0.0 }
+    if a == ALIGN_CENTER { give back 0.5 }
+    give back 1.0
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Glyph records in a pool (one of pg, sg, gy_d).
+
+task g_push(pool: List<num>, chr: int, x: num, adv: num, lh: num, ffh: num, ffa: num, fh: num, fa: num, uv: int, sec: int) -> void {
+    pool.push(chr.to_num())
+    pool.push(x)
+    pool.push(0.0)
+    pool.push(adv)
+    pool.push(lh)
+    pool.push(ffh)
+    pool.push(ffa)
+    pool.push(fh)
+    pool.push(fa)
+    pool.push(uv.to_num())
+    pool.push(sec.to_num())
+    pool.push(0.0)
+}
+
+task pg_count() -> int {
+    give back pg.length() / GY_STRIDE
+}
+
+task g_max_x(pool: List<num>, g: int) -> num {
+    give back fadd(pool[g * GY_STRIDE + G_X], pool[g * GY_STRIDE + G_ADV])
+}
+
+task g_chr(pool: List<num>, g: int) -> int {
+    give back pool[g * GY_STRIDE + G_CHR].to_int()
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Shaping (layout_section, segment_into_runs, layout_shaped_run).
+
+task pa_new(sec: int) -> void {
+    pa_cursor.push(0.0)
+    pa_g0.push(pg_count())
+    pa_sec0.push(sec)
+    pa_empty_h.push(0.0)
+}
+
+task pa_last() -> int {
+    give back pa_cursor.length() - 1
+}
+
+task pa_glyphs(p: int) -> int {
+    if p + 1 < pa_g0.length() { give back pa_g0[p + 1] - pa_g0[p] }
+    give back pg_count() - pa_g0[p]
+}
+
+-- Unicode Mn/Mc/Me for the scripts the app can show.
+task is_combining_mark(c: int) -> bool {
+    give back (c >= 0x0300 and c <= 0x036F) or (c >= 0x1AB0 and c <= 0x1AFF) or (c >= 0x1DC0 and c <= 0x1DFF) or (c >= 0x20D0 and c <= 0x20FF) or (c >= 0xFE20 and c <= 0xFE2F)
+}
+
+-- Characters that extend the grapheme before them (marks, joiners, variation selectors).
+task extends_grapheme(c: int) -> bool {
+    give back is_combining_mark(c) or c == 0x200D or (c >= 0xFE00 and c <= 0xFE0F) or (c >= 0x1F3FB and c <= 0x1F3FF)
+}
+
+task ctx_glyph(chr: int, physical_x: int, adv_px: num, ffh: num, ffa: num, uv: int) -> void {
+    g_push(pg, chr, fdiv(physical_x.to_num(), cx_ppp), fdiv(adv_px, cx_ppp), cx_lh, ffh, ffa, cx_fh, cx_fa, uv, cx_sec)
+}
+
+-- emit_continuation_glyphs for run characters [c0, c1) of which `count` got glyphs.
+task emit_continuation(p: int, c0: int, c1: int, count: int, ffh: num, ffa: num) -> void {
+    if c1 - c0 <= count { give back }
+    pilot px = fround(pa_cursor[p]).to_int()
+    for each k in c0 + count..c1 { ctx_glyph(run_chr[k], px, 0.0, ffh, ffa, -1) }
+}
+
+-- The model of harfrust's output for a run: longest ligature first, then pair kerning on
+-- the advance of the first glyph of each pair. Clusters are run character indices.
+task shape_run(face: int) -> void {
+    sh_gid.clear()
+    sh_adv.clear()
+    sh_cl.clear()
+    pilot n = run_chr.length()
+    pilot mut i = 0
+    while i < n {
+        pilot l = fn_ligature(face, run_chr, i, n)
+        if l >= 0 {
+            sh_gid.push(lg_gid[l])
+            sh_adv.push(lg_adv[l])
+            sh_cl.push(i)
+            i = i + lg_n[l]
+        } else {
+            pilot e = fn_cmap(face, run_chr[i])
+            if e < 0 {
+                sh_gid.push(0)
+                sh_adv.push(0)
+            } else {
+                sh_gid.push(e >> 24)
+                sh_adv.push(e & 0xFFFFFF)
+            }
+            sh_cl.push(i)
+            i = i + 1
+        }
+    }
+    for each k in 0..sh_gid.length() - 1 {
+        sh_adv[k] = sh_adv[k] + fn_kern(face, sh_gid[k], sh_gid[k + 1])
+    }
+}
+
+task layout_shaped_run(p: int, face: int) -> void {
+    fn_metrics(face, cx_ppp, cx_size)
+    pilot px_scale = fm_px_scale
+    pilot ffh = fm_row_height
+    pilot ffa = fm_ascent
+    cx_prev_cluster = -1
+    pilot mut cluster_start = 0
+    pilot mut cluster_count = 0
+    for each k in 0..sh_gid.length() {
+        pilot gid = sh_gid[k]
+        pilot cluster = sh_cl[k]
+        pilot chr = run_chr[cluster]
+        pilot mut adv_px = fmul(sh_adv[k].to_num(), px_scale)
+        if chr == 9 or chr == 0x2009 or chr == 0x202F {
+            pilot sf = fn_resolve_face(cx_family, 32)
+            fn_face_glyph_info(sf, 32)
+            pilot space_px = fmul(gi_adv, px_scale)
+            if chr == 9 { adv_px = fmul(TAB_SIZE, space_px) } else { adv_px = fmul(THIN_SPACE_WIDTH, space_px) }
+        }
+        pilot fresh = cx_prev_cluster != cluster
+        if fresh {
+            if cx_prev_cluster >= 0 { emit_continuation(p, cluster_start, cluster, cluster_count, ffh, ffa) }
+            if not cx_first { pa_cursor[p] = fadd(pa_cursor[p], fmul(cx_els, cx_ppp)) }
+            cluster_start = cluster
+            cluster_count = 0
+            cx_first = false
+        }
+        cx_prev_cluster = cluster
+        pilot mut skip = false
+        if gid == 0 {
+            if is_combining_mark(chr) or not fresh {
+                skip = true
+            } else {
+                pilot fb = fn_resolve_face(cx_family, chr)
+                fn_metrics(fb, cx_ppp, cx_size)
+                pilot fb_scale = fm_px_scale
+                pilot fb_h = fm_row_height
+                pilot fb_a = fm_ascent
+                fn_glyph_info(cx_family, fb, chr)
+                pilot fb_adv = fmul(gi_adv, fb_scale)
+                fn_allocate_glyph(fb, gi_id, pa_cursor[p], is_cjk(chr))
+                pilot uv = fa_alloc
+                pilot x = fa_x
+                pa_cursor[p] = fadd(pa_cursor[p], fb_adv)
+                ctx_glyph(chr, x, fb_adv, fb_h, fb_a, uv)
+                fn_metrics(face, cx_ppp, cx_size)
+            }
+        } else {
+            fn_allocate_glyph(face, gid, pa_cursor[p], is_cjk(chr))
+            pilot uv = fa_alloc
+            pilot x = fa_x
+            pa_cursor[p] = fadd(pa_cursor[p], adv_px)
+            ctx_glyph(chr, x, adv_px, ffh, ffa, uv)
+        }
+        if not skip { cluster_count = cluster_count + 1 }
+    }
+    if cx_prev_cluster >= 0 { emit_continuation(p, cluster_start, run_chr.length(), cluster_count, ffh, ffa) }
+}
+
+-- Shapes text[b0, b1) of section s (one paragraph segment) into paragraph p.
+task layout_segment(p: int, text: word, b0: int, b1: int) -> void {
+    -- segment_into_runs: graphemes stay together; a run is one face.
+    pilot mut at = b0
+    pilot mut run_face = -1
+    run_chr.clear()
+    while at < b1 {
+        pilot c = utf8_at(text, at)
+        pilot mut face = run_face
+        if run_chr.length() == 0 or not extends_grapheme(c) { face = fn_resolve_face(cx_family, c) }
+        if face != run_face and run_chr.length() > 0 {
+            shape_run(run_face)
+            layout_shaped_run(p, run_face)
+            run_chr.clear()
+        }
+        run_face = face
+        run_chr.push(c)
+        at = at + utf8_len(text.byte_at(at))
+    }
+    if run_chr.length() > 0 {
+        shape_run(run_face)
+        layout_shaped_run(p, run_face)
+    }
+}
+
+task layout_section(j: int, s: int, ppp: num) -> void {
+    pilot font_size = sc_size[s]
+    fn_family_metrics(sc_family[s], ppp, font_size)
+    cx_fh = fm_row_height
+    cx_fa = fm_ascent
+    cx_lh = cx_fh
+    if sc_lh[s] >= 0.0 { cx_lh = sc_lh[s] }
+    cx_els = sc_els[s]
+    cx_ppp = ppp
+    cx_size = font_size
+    cx_family = sc_family[s]
+    cx_sec = s
+    pilot mut p = pa_last()
+    if pa_glyphs(p) == 0 { pa_empty_h[p] = cx_lh }
+    pa_cursor[p] = fadd(pa_cursor[p], fmul(sc_lead[s], ppp))
+    cx_first = pa_glyphs(p) == 0
+    cx_prev_cluster = -1
+    pilot text = jb_text[j]
+    pilot b1 = sc_b1[s]
+    pilot mut seg0 = sc_b0[s]
+    pilot mut going = true
+    while going {
+        pilot mut seg1 = b1
+        if jb_bonl[j] {
+            pilot mut q = seg0
+            while q < b1 and text.byte_at(q) != 10 { q = q + 1 }
+            seg1 = q
+        }
+        if seg1 > seg0 { layout_segment(p, text, seg0, seg1) }
+        if seg1 < b1 {
+            pa_new(s)
+            p = pa_last()
+            pa_empty_h[p] = cx_lh
+            cx_first = true
+            seg0 = seg1 + 1
+        } else {
+            going = false
+        }
+    }
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Rows (calculate_intrinsic_size, rows_from_paragraphs, line_break).
+
+pilot mut is_x = 0.0
+pilot mut is_y = 0.0
+
+task calculate_intrinsic_size(j: int, ppp: num) -> void {
+    is_x = 0.0
+    is_y = 0.0
+    for each p in 0..pa_cursor.length() {
+        is_x = fmax(is_x, fdiv(pa_cursor[p], ppp))
+        pilot n = pa_glyphs(p)
+        pilot mut h = pa_empty_h[p]
+        if n > 0 {
+            h = pg[pa_g0[p] * GY_STRIDE + G_LH]
+            for each k in 1..n { h = fmax(h, pg[(pa_g0[p] + k) * GY_STRIDE + G_LH]) }
+        }
+        if p == 0 { h = fmax(h, jb_frmh[j]) }
+        is_y = fadd(is_y, round_to_pixels(h, ppp))
+    }
+}
+
+-- A scratch row with glyphs [g0, g0 + ng) of sg.
+task sr_push(x: num, y: num, sx: num, sy: num, nl: bool, g0: int, ng: int, sec0: int) -> void {
+    sr.push(x)
+    sr.push(y)
+    sr.push(sx)
+    sr.push(sy)
+    if nl { sr.push(1.0) } else { sr.push(0.0) }
+    sr.push(g0.to_num())
+    sr.push(ng.to_num())
+    sr.push(sec0.to_num())
+    for each k in R_MV0..RW_STRIDE { sr.push(0.0) }
+}
+
+task sr_count() -> int {
+    give back sr.length() / RW_STRIDE
+}
+
+task sg_count() -> int {
+    give back sg.length() / GY_STRIDE
+}
+
+-- Copies paragraph glyph i to sg, moved left by dx.
+task sg_copy(i: int, dx: num) -> void {
+    for each f in 0..GY_STRIDE { sg.push(pg[i * GY_STRIDE + f]) }
+    pilot x = (sg_count() - 1) * GY_STRIDE + G_X
+    sg[x] = fsub(sg[x], dx)
+}
+
+-- RowBreakCandidates.
+pilot mut rb_space = -1
+pilot mut rb_cjk = -1
+pilot mut rb_pre_cjk = -1
+pilot mut rb_dash = -1
+pilot mut rb_punct = -1
+pilot mut rb_anyw = -1
+
+task rb_clear() -> void {
+    rb_space = -1
+    rb_cjk = -1
+    rb_pre_cjk = -1
+    rb_dash = -1
+    rb_punct = -1
+    rb_anyw = -1
+}
+
+-- add(index, glyphs[index..]) for paragraph glyphs [index, g1).
+task rb_add(index: int, g1: int) -> void {
+    pilot c = g_chr(pg, index)
+    pilot has_next = index + 1 < g1
+    pilot mut next = -1
+    if has_next { next = g_chr(pg, index + 1) }
+    if is_whitespace(c) and c != 0xA0 {
+        rb_space = index
+    } else if is_cjk(c) and (not has_next or is_cjk_break_allowed(next)) {
+        rb_cjk = index
+    } else if c == 45 {
+        rb_dash = index
+    } else if is_ascii_punctuation(c) {
+        rb_punct = index
+    } else if has_next and is_cjk(next) {
+        rb_pre_cjk = index
+    }
+    rb_anyw = index
+}
+
+task rb_word_boundary() -> int {
+    pilot mut b = rb_space
+    if rb_cjk > b { b = rb_cjk }
+    if rb_pre_cjk > b { b = rb_pre_cjk }
+    give back b
+}
+
+task rb_has_good(anywhere: bool) -> bool {
+    if anywhere { give back rb_anyw >= 0 }
+    give back rb_word_boundary() >= 0
+}
+
+task rb_get(anywhere: bool) -> int {
+    if anywhere { give back rb_anyw }
+    if rb_word_boundary() >= 0 { give back rb_word_boundary() }
+    if rb_dash >= 0 { give back rb_dash }
+    if rb_punct >= 0 { give back rb_punct }
+    give back rb_anyw
+}
+
+task rb_forget_before(index: int) -> void {
+    if rb_space < index { rb_space = -1 }
+    if rb_cjk < index { rb_cjk = -1 }
+    if rb_pre_cjk < index { rb_pre_cjk = -1 }
+    if rb_dash < index { rb_dash = -1 }
+    if rb_punct < index { rb_punct = -1 }
+    if rb_anyw < index { rb_anyw = -1 }
+}
+
+pilot mut tl_elided = false
+
+task row_limit_reached(j: int) -> bool {
+    give back jb_rows[j] != NO_ROW_LIMIT and jb_rows[j] <= sr_count()
+}
+
+task line_break(j: int, p: int) -> void {
+    pilot wrap_width = effective_wrap_width(j)
+    pilot anywhere = jb_anywhere[j]
+    rb_clear()
+    pilot g0 = pa_g0[p]
+    pilot g1 = g0 + pa_glyphs(p)
+    pilot mut first_indent = pg[g0 * GY_STRIDE + G_X]
+    pilot mut row_start_x = 0.0
+    pilot mut row_start = g0
+    pilot mut i = g0
+    pilot mut going = true
+    while going and i < g1 {
+        if row_limit_reached(j) {
+            tl_elided = true
+            going = false
+        } else {
+            pilot width = fsub(g_max_x(pg, i), row_start_x)
+            if wrap_width < width {
+                if first_indent > 0.0 and not rb_has_good(anywhere) {
+                    sr_push(0.0, 0.0, 0.0, 0.0, false, sg_count(), 0, pa_sec0[p])
+                    row_start_x = fadd(row_start_x, first_indent)
+                    first_indent = 0.0
+                } else {
+                    pilot kept = rb_get(anywhere)
+                    if kept >= 0 {
+                        pilot s0 = sg_count()
+                        for each k in row_start..kept + 1 { sg_copy(k, row_start_x) }
+                        pilot sec0 = sg[s0 * GY_STRIDE + G_SEC].to_int()
+                        pilot max_x = g_max_x(sg, sg_count() - 1)
+                        sr_push(0.0, 0.0, max_x, 0.0, false, s0, kept + 1 - row_start, sec0)
+                        row_start = kept + 1
+                        row_start_x = pg[row_start * GY_STRIDE + G_X]
+                        rb_forget_before(row_start)
+                    }
+                }
+            }
+            rb_add(i, g1)
+            i = i + 1
+        }
+    }
+    if row_start < g1 {
+        if row_limit_reached(j) {
+            tl_elided = true
+        } else {
+            pilot pmin = fsub(pg[row_start * GY_STRIDE + G_X], row_start_x)
+            pilot pmax = fsub(g_max_x(pg, g1 - 1), row_start_x)
+            pilot s0 = sg_count()
+            pilot shift = fadd(row_start_x, pmin)
+            for each k in row_start..g1 { sg_copy(k, shift) }
+            pilot sec0 = sg[s0 * GY_STRIDE + G_SEC].to_int()
+            sr_push(pmin, 0.0, fsub(pmax, pmin), 0.0, false, s0, g1 - row_start, sec0)
+        }
+    }
+}
+
+task rows_from_paragraphs(j: int, ppp: num) -> void {
+    pilot np = pa_cursor.length()
+    pilot mut p = 0
+    pilot mut going = true
+    while going and p < np {
+        if row_limit_reached(j) {
+            tl_elided = true
+            going = false
+        } else {
+            pilot last_paragraph = p + 1 == np
+            pilot n = pa_glyphs(p)
+            if n == 0 {
+                sr_push(0.0, 0.0, 0.0, pa_empty_h[p], not last_paragraph, sg_count(), 0, pa_sec0[p])
+            } else {
+                pilot width = fdiv(pa_cursor[p], ppp)
+                if width <= effective_wrap_width(j) {
+                    pilot s0 = sg_count()
+                    for each k in pa_g0[p]..pa_g0[p] + n { sg_copy(k, 0.0) }
+                    sr_push(0.0, 0.0, width, 0.0, not last_paragraph, s0, n, pa_sec0[p])
+                } else {
+                    line_break(j, p)
+                    if last_paragraph { sr[(sr_count() - 1) * RW_STRIDE + R_NL] = 0.0 } else { sr[(sr_count() - 1) * RW_STRIDE + R_NL] = 1.0 }
+                }
+            }
+            p = p + 1
+        }
+    }
+}
+
+-- replace_last_glyph_with_overflow_character on the last scratch row.
+task replace_last_glyph(j: int, ppp: num) -> void {
+    pilot oc = jb_overflow[j]
+    if oc < 0 { give back }
+    pilot r = (sr_count() - 1) * RW_STRIDE
+    pilot mut sec = sr[r + R_SEC0].to_int()
+    if sr[r + R_NG] > 0.0 { sec = sg[(sg_count() - 1) * GY_STRIDE + G_SEC].to_int() }
+    pilot mut going = true
+    while going {
+        pilot els = sc_els[sec]
+        pilot family = sc_family[sec]
+        pilot size = sc_size[sec]
+        pilot face = fn_resolve_face(family, oc)
+        fn_metrics(face, ppp, size)
+        pilot px_scale = fm_px_scale
+        pilot ffh = fm_row_height
+        pilot ffa = fm_ascent
+        fn_glyph_info(family, face, oc)
+        pilot gid = gi_id
+        pilot mut ox = 0.0
+        pilot ng = sr[r + R_NG].to_int()
+        if ng > 0 { ox = fadd(g_max_x(sg, sg_count() - 1), els) }
+        pilot adv_px = fmul(gi_adv, px_scale)
+        pilot w = fdiv(adv_px, ppp)
+        if fadd(ox, w) <= effective_wrap_width(j) or ng == 0 {
+            fn_allocate_glyph(face, gid, fmul(ox, ppp), is_cjk(oc))
+            pilot uv = fa_alloc
+            pilot x = fa_x
+            fn_family_metrics(family, ppp, size)
+            pilot mut lh = fm_row_height
+            if sc_lh[sec] >= 0.0 { lh = sc_lh[sec] }
+            g_push(sg, oc, fdiv(x.to_num(), ppp), fdiv(adv_px, ppp), lh, ffh, ffa, fm_row_height, fm_ascent, uv, sec)
+            sr[r + R_NG] = (ng + 1).to_num()
+            going = false
+        } else {
+            if ng > 0 {
+                sec = sg[(sg_count() - 1) * GY_STRIDE + G_SEC].to_int()
+                for each f in 0..GY_STRIDE { sg.pop() }
+                sr[r + R_NG] = (ng - 1).to_num()
+            } else {
+                sec = sr[r + R_SEC0].to_int()
+            }
+        }
+    }
+}
+
+task halign_and_justify_row(r: int, halign: int, wrap_width: num, justify: bool, keep_ws: bool, ppp: num) -> void {
+    pilot ng = sr[r + R_NG].to_int()
+    if ng == 0 { give back }
+    pilot g0 = sr[r + R_G0].to_int()
+    pilot mut lead = 0
+    while lead < ng and is_whitespace(g_chr(sg, g0 + lead)) { lead = lead + 1 }
+    pilot mut a = lead
+    pilot mut b = ng
+    if lead == ng {
+        a = 0
+    } else if not keep_ws {
+        pilot mut trail = 0
+        while trail < ng and is_whitespace(g_chr(sg, g0 + ng - 1 - trail)) { trail = trail + 1 }
+        b = ng - trail
+    }
+    pilot n = b - a
+    pilot omin = sg[(g0 + a) * GY_STRIDE + G_X]
+    pilot omax = g_max_x(sg, g0 + b - 1)
+    pilot owidth = fsub(omax, omin)
+    pilot mut target = owidth
+    if justify and n > 1 { target = wrap_width }
+    pilot mut tmin = 0.0
+    pilot mut tmax = target
+    if halign == ALIGN_CENTER {
+        tmin = fdiv(0.0 - target, 2.0)
+        tmax = fdiv(target, 2.0)
+    } else if halign == ALIGN_MAX {
+        tmin = 0.0 - target
+        tmax = 0.0
+    }
+    pilot mut spaces = 0
+    for each k in a..b {
+        if is_whitespace(g_chr(sg, g0 + k)) { spaces = spaces + 1 }
+    }
+    pilot mut per_glyph = 0.0
+    if n != 1 { per_glyph = fdiv(fsub(target, owidth), fsub(n.to_num(), 1.0)) }
+    per_glyph = fmax(per_glyph, 0.0)
+    pilot mut per_space = 0.0
+    if spaces > 0 and spaces < n {
+        per_glyph = fdiv(ffloor(fmul(per_glyph, ppp)), ppp)
+        per_space = fdiv(fsub(fsub(target, owidth), fmul(per_glyph, fsub(n.to_num(), 1.0))), spaces.to_num())
+    }
+    sr[r + R_X] = round_to_pixels(tmin, ppp)
+    pilot mut tx = fsub(0.0 - omin, fmul(per_glyph, a.to_num()))
+    for each k in 0..ng {
+        pilot x = (g0 + k) * GY_STRIDE + G_X
+        sg[x] = round_to_pixels(fadd(sg[x], tx), ppp)
+        tx = fadd(tx, per_glyph)
+        if is_whitespace(g_chr(sg, g0 + k)) { tx = fadd(tx, per_space) }
+    }
+    sr[r + R_SX] = fsub(tmax, tmin)
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Tessellating rows into sub-meshes (tessellate_row and friends).
+
+pilot mut mb_x0 = 0.0
+pilot mut mb_y0 = 0.0
+pilot mut mb_x1 = 0.0
+pilot mut mb_y1 = 0.0
+pilot mut rm_v0 = 0
+
+task sm_rect_uv(x0: num, y0: num, x1: num, y1: num, u0: num, v0: num, u1: num, v1: num, c: int) -> void {
+    pilot idx = sm_vertex_count() - rm_v0
+    sm_index(idx)
+    sm_index(idx + 1)
+    sm_index(idx + 2)
+    sm_index(idx + 2)
+    sm_index(idx + 1)
+    sm_index(idx + 3)
+    sm_vertex(x0, y0, u0, v0, c)
+    sm_vertex(x1, y0, u1, v0, c)
+    sm_vertex(x0, y1, u0, v1, c)
+    sm_vertex(x1, y1, u1, v1, c)
+}
+
+task glyph_top(g: int) -> num {
+    give back fsub(sg[g * GY_STRIDE + G_Y], sg[g * GY_STRIDE + G_FA])
+}
+
+-- add_row_backgrounds.
+task add_row_backgrounds(r: int, ppp: num) -> void {
+    pilot g0 = sr[r + R_G0].to_int()
+    pilot ng = sr[r + R_NG].to_int()
+    pilot mut open = false
+    pilot mut rc = 0
+    pilot mut rx0 = 0.0
+    pilot mut ry0 = 0.0
+    pilot mut ry1 = 0.0
+    pilot mut rexp = 0.0
+    pilot mut last_right = 0.0
+    for each k in 0..ng {
+        pilot g = g0 + k
+        pilot s = sg[g * GY_STRIDE + G_SEC].to_int()
+        pilot color = sc_bg[s]
+        pilot top = glyph_top(g)
+        pilot bottom = fadd(top, sg[g * GY_STRIDE + G_LH])
+        if color == 0 {
+            if open { bg_rect(rx0, ry0, last_right, ry1, rexp, rc, ppp) }
+            open = false
+        } else if open {
+            if not (rc == color and ry0 == top and ry1 == bottom and sc_expand[s] == rexp) {
+                bg_rect(rx0, ry0, last_right, ry1, rexp, rc, ppp)
+                rc = color
+                rx0 = sg[g * GY_STRIDE + G_X]
+                ry0 = top
+                ry1 = bottom
+                rexp = sc_expand[s]
+            }
+        } else {
+            open = true
+            rc = color
+            rx0 = sg[g * GY_STRIDE + G_X]
+            ry0 = top
+            ry1 = bottom
+            rexp = sc_expand[s]
+        }
+        last_right = g_max_x(sg, g)
+    }
+    if open { bg_rect(rx0, ry0, last_right, ry1, rexp, rc, ppp) }
+}
+
+task bg_rect(x0: num, y0: num, x1: num, y1: num, e: num, c: int, ppp: num) -> void {
+    pilot ax = round_to_pixels(fsub(x0, e), ppp)
+    pilot ay = round_to_pixels(fsub(y0, e), ppp)
+    pilot bx = round_to_pixels(fadd(x1, e), ppp)
+    pilot by = round_to_pixels(fadd(y1, e), ppp)
+    sm_rect_uv(ax, ay, bx, by, 0.0, 0.0, 0.0, 0.0, c)
+}
+
+task tessellate_glyphs(r: int, ppp: num) -> void {
+    pilot g0 = sr[r + R_G0].to_int()
+    pilot ng = sr[r + R_NG].to_int()
+    for each k in 0..ng {
+        pilot g = (g0 + k) * GY_STRIDE
+        sg[g + G_FV] = (sm_vertex_count() - rm_v0).to_num()
+        pilot a = sg[g + G_UV].to_int()
+        if not fn_alloc_is_nothing(a) {
+            pilot left = round_to_pixels(fadd(sg[g + G_X], ga_ox[a]), ppp)
+            pilot top = round_to_pixels(fadd(sg[g + G_Y], ga_oy[a]), ppp)
+            pilot right = fadd(left, ga_sx[a])
+            pilot bottom = fadd(top, ga_sy[a])
+            pilot s = sg[g + G_SEC].to_int()
+            pilot c = sc_color[s]
+            pilot u0 = ga_x0[a].to_num()
+            pilot v0 = ga_y0[a].to_num()
+            pilot u1 = ga_x1[a].to_num()
+            pilot v1 = ga_y1[a].to_num()
+            if sc_italics[s] {
+                pilot idx = sm_vertex_count() - rm_v0
+                sm_index(idx)
+                sm_index(idx + 1)
+                sm_index(idx + 2)
+                sm_index(idx + 2)
+                sm_index(idx + 1)
+                sm_index(idx + 3)
+                pilot shift = fmul(fmul(fsub(bottom, top), 0.25), 1.0)
+                sm_vertex(fadd(left, shift), top, u0, v0, c)
+                sm_vertex(fadd(right, shift), top, u1, v0, c)
+                sm_vertex(left, bottom, u0, v1, c)
+                sm_vertex(right, bottom, u1, v1, c)
+            } else {
+                sm_rect_uv(left, top, right, bottom, u0, v0, u1, v1, c)
+            }
+        }
+    }
+}
+
+-- Stroke::round_center_to_pixel for a horizontal line's y.
+task line_center(w: num, y: num, ppp: num) -> num {
+    pilot pixel_size = fdiv(1.0, ppp)
+    pilot odd = math::floor(fadd(fmul(fmul(ppp, w), 0.5), 0.25))
+    pilot fr = fsub(fadd(fmul(fmul(ppp, w), 0.5), 0.25), odd)
+    if w <= pixel_size or fr > 0.5 { give back round_to_pixel_center(y, ppp) }
+    give back round_to_pixels(y, ppp)
+}
+
+-- Path::stroke_open of one horizontal line into the row's sub-mesh: the tessellator writes
+-- to the output mesh, so the triangles are moved over from there.
+task hline(x0: num, x1: num, y: num, w: num, c: int, ppp: num) -> void {
+    pilot nv0 = ms_x.length()
+    pilot ni0 = ms_i.length()
+    tp_clear()
+    tp_add_line_segment(x0, y, x1, y)
+    stroke_and_fill_path(fdiv(1.0, ppp), false, w, c, SK_MIDDLE, 0)
+    pilot base = sm_vertex_count() - rm_v0
+    for each k in ni0..ms_i.length() { sm_index(ms_i[k] + ms_v0 - nv0 + base) }
+    for each k in nv0..ms_x.length() { sm_vertex(ms_x[k], ms_y[k], ms_u[k], ms_v[k], ms_c[k]) }
+    while ms_i.length() > ni0 { ms_i.pop() }
+    while ms_x.length() > nv0 {
+        ms_x.pop()
+        ms_y.pop()
+        ms_u.pop()
+        ms_v.pop()
+        ms_c.pop()
+    }
+}
+
+-- add_row_hline: underline (strike = false) or strikethrough.
+task add_row_hline(r: int, strike: bool, ppp: num) -> void {
+    pilot g0 = sr[r + R_G0].to_int()
+    pilot ng = sr[r + R_NG].to_int()
+    pilot mut open = false
+    pilot mut lw = 0.0
+    pilot mut lc = 0
+    pilot mut lx = 0.0
+    pilot mut ly = 0.0
+    pilot mut last_right = 0.0
+    for each k in 0..ng {
+        pilot g = g0 + k
+        pilot s = sg[g * GY_STRIDE + G_SEC].to_int()
+        pilot mut w = sc_ulw[s]
+        pilot mut c = sc_ulc[s]
+        pilot top = glyph_top(g)
+        pilot mut y = fadd(top, sg[g * GY_STRIDE + G_LH])
+        if strike {
+            w = sc_stw[s]
+            c = sc_stc[s]
+            y = fadd(top, fmul(0.5, sg[g * GY_STRIDE + G_LH]))
+        }
+        y = line_center(w, y, ppp)
+        if w <= 0.0 or c == 0 {
+            if open { hline(lx, last_right, ly, lw, lc, ppp) }
+            open = false
+        } else if open {
+            if not (lw == w and lc == c and ly == y) {
+                hline(lx, last_right, ly, lw, lc, ppp)
+                lw = w
+                lc = c
+                lx = sg[g * GY_STRIDE + G_X]
+                ly = y
+            }
+        } else {
+            open = true
+            lw = w
+            lc = c
+            lx = sg[g * GY_STRIDE + G_X]
+            ly = y
+        }
+        last_right = g_max_x(sg, g)
+    }
+    if open { hline(lx, last_right, ly, lw, lc, ppp) }
+}
+
+task tessellate_row(j: int, r: int, ppp: num) -> void {
+    rm_v0 = sm_vertex_count()
+    pilot i0 = sm_index_count()
+    sr[r + R_MV0] = rm_v0.to_num()
+    sr[r + R_MI0] = i0.to_num()
+    mb_x0 = tl_inf
+    mb_y0 = tl_inf
+    mb_x1 = 0.0 - tl_inf
+    mb_y1 = 0.0 - tl_inf
+    if sr[r + R_NG] > 0.0 {
+        pilot mut any_bg = false
+        pilot mut any_ul = false
+        pilot mut any_st = false
+        for each k in 0..jb_ns[j] {
+            pilot s = jb_s0[j] + k
+            if sc_bg[s] != 0 { any_bg = true }
+            if sc_ulw[s] != 0.0 or sc_ulc[s] != 0 { any_ul = true }
+            if sc_stw[s] != 0.0 or sc_stc[s] != 0 { any_st = true }
+        }
+        if any_bg { add_row_backgrounds(r, ppp) }
+        sr[r + R_GIS] = (sm_index_count() - i0).to_num()
+        sr[r + R_GVR0] = (sm_vertex_count() - rm_v0).to_num()
+        tessellate_glyphs(r, ppp)
+        sr[r + R_GVR1] = (sm_vertex_count() - rm_v0).to_num()
+        if any_ul { add_row_hline(r, false, ppp) }
+        if any_st { add_row_hline(r, true, ppp) }
+        for each v in rm_v0..sm_vertex_count() {
+            mb_x0 = fmin(mb_x0, sm_x[v])
+            mb_y0 = fmin(mb_y0, sm_y[v])
+            mb_x1 = fmax(mb_x1, sm_x[v])
+            mb_y1 = fmax(mb_y1, sm_y[v])
+        }
+    }
+    sr[r + R_MNV] = (sm_vertex_count() - rm_v0).to_num()
+    sr[r + R_MNI] = (sm_index_count() - i0).to_num()
+    sr[r + R_MB] = mb_x0
+    sr[r + R_MB + 1] = mb_y0
+    sr[r + R_MB + 2] = mb_x1
+    sr[r + R_MB + 3] = mb_y1
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Galleys.
+
+-- Rect::union of galley g's rect slot (at) with (x0, y0, x1, y1).
+task gl_union(at: int, x0: num, y0: num, x1: num, y1: num) -> void {
+    gl_d[at] = fmin(gl_d[at], x0)
+    gl_d[at + 1] = fmin(gl_d[at + 1], y0)
+    gl_d[at + 2] = fmax(gl_d[at + 2], x1)
+    gl_d[at + 3] = fmax(gl_d[at + 3], y1)
+}
+
+-- A new galley record: rect ZERO, mesh bounds NOTHING, no rows yet.
+task gl_new(j: int, ppp: num) -> int {
+    pilot g = gl_d.length() / GL_STRIDE
+    gl_d.push(ppp)
+    for each k in 0..4 { gl_d.push(0.0) }
+    gl_d.push(tl_inf)
+    gl_d.push(tl_inf)
+    gl_d.push(0.0 - tl_inf)
+    gl_d.push(0.0 - tl_inf)
+    gl_d.push(0.0)
+    gl_d.push(0.0)
+    gl_d.push(0.0)
+    gl_d.push((rw_d.length() / RW_STRIDE).to_num())
+    gl_d.push(0.0)
+    gl_d.push(j.to_num())
+    give back g
+}
+
+-- Galley::round_output_to_gui.
+task round_output_to_gui(g: int, j: int) -> void {
+    pilot at = g * GL_STRIDE
+    pilot r0 = gl_d[at + L_R0].to_int()
+    for each k in 0..gl_d[at + L_NR].to_int() {
+        pilot r = (r0 + k) * RW_STRIDE
+        rw_d[r + R_SX] = round_ui(rw_d[r + R_SX])
+        rw_d[r + R_SY] = round_ui(rw_d[r + R_SY])
+    }
+    pilot rect = at + L_RECT
+    pilot exceeded = fsub(gl_d[rect + 2], gl_d[rect]) > fadd(jb_wrap[j], 1.0)
+    for each k in 0..4 { gl_d[rect + k] = round_ui(gl_d[rect + k]) }
+    if not exceeded {
+        gl_d[rect + 2] = floor_ui(fmin(gl_d[rect + 2], fadd(gl_d[rect], jb_wrap[j])))
+    }
+}
+
+task galley_from_rows(j: int, ppp: num) -> int {
+    pilot mut frmh = jb_frmh[j]
+    pilot mut cursor_y = 0.0
+    pilot nr = sr_count()
+    for each k in 0..nr {
+        pilot r = k * RW_STRIDE
+        pilot mut mrh = fmax(frmh, sr[r + R_SY])
+        frmh = 0.0
+        pilot g0 = sr[r + R_G0].to_int()
+        pilot ng = sr[r + R_NG].to_int()
+        for each q in 0..ng { mrh = fmax(mrh, sg[(g0 + q) * GY_STRIDE + G_LH]) }
+        mrh = round_to_pixels(mrh, ppp)
+        for each q in 0..ng {
+            pilot g = (g0 + q) * GY_STRIDE
+            pilot s = sg[g + G_SEC].to_int()
+            pilot y = fadd(fadd(sg[g + G_FFA], fmul(align_factor(sc_valign[s]), fsub(mrh, sg[g + G_LH]))), fmul(0.5, fsub(sg[g + G_FH], sg[g + G_FFH])))
+            sg[g + G_Y] = round_to_pixels(y, ppp)
+        }
+        sr[r + R_Y] = cursor_y
+        sr[r + R_SY] = mrh
+        cursor_y = round_to_pixels(fadd(cursor_y, mrh), ppp)
+    }
+    pilot gal = gl_new(j, ppp)
+    pilot at = gal * GL_STRIDE
+    for each k in 0..nr {
+        pilot r = k * RW_STRIDE
+        gl_union(at + L_RECT, sr[r + R_X], sr[r + R_Y], fadd(sr[r + R_X], sr[r + R_SX]), fadd(sr[r + R_Y], sr[r + R_SY]))
+        tessellate_row(j, r, ppp)
+        gl_union(at + L_MB, fadd(sr[r + R_MB], sr[r + R_X]), fadd(sr[r + R_MB + 1], sr[r + R_Y]), fadd(sr[r + R_MB + 2], sr[r + R_X]), fadd(sr[r + R_MB + 3], sr[r + R_Y]))
+        -- Into the pools: glyphs first, then the row pointing at them.
+        pilot pool_g0 = gy_d.length() / GY_STRIDE
+        pilot g0 = sr[r + R_G0].to_int()
+        pilot ng = sr[r + R_NG].to_int()
+        for each q in g0 * GY_STRIDE..(g0 + ng) * GY_STRIDE { gy_d.push(sg[q]) }
+        for each f in 0..RW_STRIDE { rw_d.push(sr[r + f]) }
+        rw_d[rw_d.length() - RW_STRIDE + R_G0] = pool_g0.to_num()
+    }
+    gl_d[at + L_NR] = nr.to_num()
+    if tl_elided { gl_d[at + L_ELIDED] = 1.0 }
+    gl_d[at + L_ISX] = is_x
+    gl_d[at + L_ISY] = is_y
+    if jb_round[j] { round_output_to_gui(gal, j) }
+    give back gal
+}
+
+-- text_layout::layout.
+task layout(j: int, ppp0: num) -> int {
+    tl_init()
+    pilot ppp = f32r(ppp0)
+    if jb_rows[j] == 0 {
+        pilot g = gl_new(j, ppp)
+        gl_d[g * GL_STRIDE + L_ELIDED] = 1.0
+        give back g
+    }
+    pa_cursor.clear()
+    pa_g0.clear()
+    pa_sec0.clear()
+    pa_empty_h.clear()
+    pg.clear()
+    sr.clear()
+    sg.clear()
+    pa_new(jb_s0[j])
+    for each k in 0..jb_ns[j] { layout_section(j, jb_s0[j] + k, ppp) }
+    calculate_intrinsic_size(j, ppp)
+    tl_elided = false
+    rows_from_paragraphs(j, ppp)
+    if tl_elided and sr_count() > 0 {
+        replace_last_glyph(j, ppp)
+        pilot r = (sr_count() - 1) * RW_STRIDE
+        if sr[r + R_NG] > 0.0 { sr[r + R_SX] = g_max_x(sg, sg_count() - 1) }
+    }
+    pilot justify = jb_justify[j] and jb_wrap[j] < tl_inf
+    if justify or jb_halign[j] != ALIGN_MIN {
+        pilot nr = sr_count()
+        for each k in 0..nr {
+            pilot r = k * RW_STRIDE
+            pilot justify_row = justify and sr[r + R_NL] == 0.0 and k + 1 != nr
+            halign_and_justify_row(r, jb_halign[j], jb_wrap[j], justify_row, jb_keepws[j], ppp)
+        }
+    }
+    give back galley_from_rows(j, ppp)
+}
+
+-- Galley::concat of galleys [c0, c0 + n) under job j.
+task galley_concat(j: int, c0: int, n: int, ppp: num) -> int {
+    pilot gal = gl_new(j, ppp)
+    pilot at = gal * GL_STRIDE
+    pilot mut nr = 0
+    for each i in 0..n {
+        pilot ca = (c0 + i) * GL_STRIDE
+        pilot y_off = fsub(gl_d[at + L_RECT + 3], gl_d[at + L_RECT + 1])
+        pilot last_galley = i + 1 == n
+        pilot cr0 = gl_d[ca + L_R0].to_int()
+        pilot cnr = gl_d[ca + L_NR].to_int()
+        for each k in 0..cnr {
+            pilot r = (cr0 + k) * RW_STRIDE
+            pilot x = round_to_pixels(rw_d[r + R_X], ppp)
+            pilot y = round_to_pixels(fadd(rw_d[r + R_Y], y_off), ppp)
+            pilot mb = r + R_MB
+            gl_union(at + L_MB, fadd(rw_d[mb], x), fadd(rw_d[mb + 1], y), fadd(rw_d[mb + 2], x), fadd(rw_d[mb + 3], y))
+            gl_union(at + L_RECT, x, y, fadd(x, rw_d[r + R_SX]), fadd(y, rw_d[r + R_SY]))
+            pilot mut nl = rw_d[r + R_NL] > 0.0
+            if not last_galley and k + 1 == cnr { nl = true }
+            for each f in 0..RW_STRIDE { rw_d.push(rw_d[r + f]) }
+            pilot nrw = rw_d.length() - RW_STRIDE
+            rw_d[nrw + R_X] = x
+            rw_d[nrw + R_Y] = y
+            if nl { rw_d[nrw + R_NL] = 1.0 } else { rw_d[nrw + R_NL] = 0.0 }
+            nr = nr + 1
+        }
+        if gl_d[ca + L_ELIDED] > 0.0 { gl_d[at + L_ELIDED] = 1.0 }
+        gl_d[at + L_ISX] = fmax(gl_d[at + L_ISX], gl_d[ca + L_ISX])
+        gl_d[at + L_ISY] = fadd(gl_d[at + L_ISY], gl_d[ca + L_ISY])
+    }
+    gl_d[at + L_NR] = nr.to_num()
+    if jb_round[j] { round_output_to_gui(gal, j) }
+    give back gal
+}
+
+task text_has_newline(t: word) -> bool {
+    for each i in 0..t.byte_length() {
+        if t.byte_at(i) == 10 { give back true }
+    }
+    give back false
+}
+
+-- GalleyCache::layout_internal without the cache: whole-integer wrap widths, and jobs with
+-- several paragraphs laid out one paragraph at a time, then concatenated.
+task layout_job(j: int, ppp: num) -> int {
+    tl_init()
+    if jb_wrap[j] < tl_inf { jb_wrap[j] = fround(jb_wrap[j]) }
+    if jb_bonl[j] and jb_rows[j] == NO_ROW_LIMIT and text_has_newline(jb_text[j]) {
+        give back layout_paragraphs(j, ppp)
+    }
+    give back layout(j, ppp)
+}
+
+-- GalleyCache::layout_each_paragraph_individually + Galley::concat.
+task layout_paragraphs(j: int, ppp: num) -> int {
+    pilot text = jb_text[j]
+    pilot len = text.byte_length()
+    pilot mut children: List<int> = []
+    pilot mut cur = 0
+    pilot mut start = 0
+    pilot mut going = true
+    while going and start < len {
+        pilot mut e1 = start
+        while e1 < len and text.byte_at(e1) != 10 { e1 = e1 + 1 }
+        if e1 == len - 1 and text.byte_at(len - 1) == 10 { e1 = e1 + 1 }
+        pilot pj = job_like(j, text.substring(start, e1 - start))
+        if start > 0 { jb_frmh[pj] = 0.0 }
+        pilot mut scanning = true
+        pilot mut k = cur
+        while scanning and k < jb_ns[j] {
+            pilot s = jb_s0[j] + k
+            if sc_b1[s] <= start {
+                cur = cur + 1
+                k = k + 1
+            } else if e1 < sc_b0[s] {
+                scanning = false
+            } else {
+                pilot mut a = sc_b0[s] - start
+                if a < 0 { a = 0 }
+                pilot mut b = sc_b1[s]
+                if e1 < b { b = e1 }
+                b = b - start
+                if b < 0 { b = 0 }
+                pilot mut lead = 0.0
+                if start <= sc_b0[s] { lead = sc_lead[s] }
+                section_like(pj, s, lead, a, b)
+                k = k + 1
+            }
+        }
+        children.push(layout(pj, ppp))
+        start = e1 + 1
+        if gl_d[children[children.length() - 1] * GL_STRIDE + L_ELIDED] > 0.0 { going = false }
+    }
+    -- Children are consecutive galley records only if nothing else was laid out between
+    -- them, which holds here: copy them anyway so concat sees a contiguous range.
+    pilot c0 = gl_d.length() / GL_STRIDE
+    for each c in children {
+        for each f in 0..GL_STRIDE { gl_d.push(gl_d[c * GL_STRIDE + f]) }
+    }
+    give back galley_concat(j, c0, children.length(), ppp)
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Reading galleys.
+
+task gl_rows(g: int) -> int {
+    give back gl_d[g * GL_STRIDE + L_NR].to_int()
+}
+
+-- The pool index of row k of galley g.
+task gl_row(g: int, k: int) -> int {
+    give back gl_d[g * GL_STRIDE + L_R0].to_int() + k
+}
+
+task rw_get(r: int, f: int) -> num {
+    give back rw_d[r * RW_STRIDE + f]
+}
+
+task gy_get(g: int, f: int) -> num {
+    give back gy_d[g * GY_STRIDE + f]
+}
+
+task gl_get(g: int, f: int) -> num {
+    give back gl_d[g * GL_STRIDE + f]
+}
