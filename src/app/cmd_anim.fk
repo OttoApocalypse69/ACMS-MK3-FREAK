@@ -1,0 +1,599 @@
+-- acms::cmd_anim: the commands for frames, cels, tags, playback, onion skin and the
+-- animation exports (acms-app anim_commands.rs).
+use self::heap::{hp_len, hp_get, hp_new, hp_push, hp_free, hp_with_capacity}
+use self::command::{PARAM_BOOL, PARAM_INT, PARAM_TEXT, PARAM_COLOR, ce_failed, cmd_new, cmd_param, cmd_optional_param, cmd_enabled_when, reg_register, params_has, params_int, params_bool, params_text, params_color, params_is_empty, params_clone}
+use self::color::{rgba}
+use self::sprite::{SE_UNKNOWN_TAG, SE_UNKNOWN_FRAME, SE_UNKNOWN_LAYER, DIR_FORWARD, sp_fail, sprite_frame_count, sprite_frame_duration, sprite_tags, sprite_layer, tag_new, tag_name, tag_from, tag_to, tag_direction, tag_color, dir_from_id}
+use self::compositor::{MAX_ONION_FRAMES}
+use self::playback::{sequence}
+use self::editor::{ed_document, ed_document_mut}
+use self::document::{doc_sprite, doc_active_frame, doc_active_layer, doc_set_active_layer, tx_add_frame, tx_remove_frame, tx_move_frame, tx_set_frame_duration, tx_move_cel, tx_link_cels, tx_unlink_cel, tx_add_tag, tx_set_tag, tx_remove_tag}
+use self::iofile::{io_status, io_message}
+use self::export::{export_gif_to_path, export_png_sequence, export_sheet, sheet_layout_from_id, sheet_image, sheet_count, sheet_free, SHEET_ROWS}
+use self::appstate::{AppState, MAX_PREVIEW_SCALE, DLG_FRAME_DURATION, DLG_TAG, DLG_EXPORT, FR_EXPORT, EXPORT_GIF, EXPORT_SHEET, EXPORT_SEQUENCE, dlg_open, fr_request, log_push, st_toggle_playback, range_clear, range_set, range_first, range_last}
+use self::cmdkit::{EN_HAS_DOCUMENT, EN_HAS_FRAMES, NO_INDEX, failed_se, no_document, tx_open, tx_close, show_frame, target_frames, tf_last, as_index, as_layer_id, as_u32_or_zero}
+
+pilot A_FRAME_NEW = 101
+pilot A_FRAME_DUPLICATE = 102
+pilot A_FRAME_DELETE = 103
+pilot A_FRAME_NEXT = 104
+pilot A_FRAME_PREVIOUS = 105
+pilot A_FRAME_FIRST = 106
+pilot A_FRAME_LAST = 107
+pilot A_FRAME_GOTO = 108
+pilot A_FRAME_MOVE = 109
+pilot A_FRAME_SET_DURATION = 110
+pilot A_TIMELINE_SELECT = 111
+pilot A_CEL_MOVE = 112
+pilot A_CEL_LINK = 113
+pilot A_CEL_UNLINK = 114
+pilot A_TAG_NEW = 115
+pilot A_TAG_EDIT = 116
+pilot A_TAG_DELETE = 117
+pilot A_PLAYBACK_TOGGLE = 118
+pilot A_PLAYBACK_SET_TAG = 119
+pilot A_ONION_TOGGLE = 120
+pilot A_ONION_SET = 121
+pilot A_PREVIEW_SET = 122
+pilot A_EXPORT_GIF = 123
+pilot A_EXPORT_SHEET = 124
+pilot A_EXPORT_SEQUENCE = 125
+
+-- Colours new tags get, in turn.
+pilot TAG_COLORS: List<int> = [3895264, 15238443, 4170573, 14242462, 9064400, 2792860]
+
+task anim_owns(action: int) -> bool {
+    give back action >= 101 and action <= 125
+}
+
+-- A whole number argument as a position, or `missing` when it is not given.
+task index_or(p: int, name: word, missing: int) -> int {
+    if not params_has(p, name) { give back missing }
+    give back as_index(params_int(p, name, 0))
+}
+
+task frame_new(st: AppState, duplicate: bool) -> int {
+    pilot dd = ed_document(st.ed)
+    if dd == 0 { give back no_document() }
+    pilot active = doc_active_frame(dd)
+    pilot mut name = "New Frame"
+    pilot mut copy_of = -1
+    if duplicate {
+        name = "Duplicate Frame"
+        copy_of = active
+    }
+    pilot d = tx_open(st)
+    pilot r = tx_close(d, name, tx_add_frame(d, active + 1, copy_of))
+    if r < 0 { give back r }
+    range_clear(st)
+    show_frame(st, active + 1)
+    give back 0
+}
+
+task frame_delete(st: AppState) -> int {
+    pilot dd = ed_document(st.ed)
+    if dd == 0 { give back no_document() }
+    pilot first = target_frames(st)
+    pilot last = tf_last
+    if last - first + 1 >= sprite_frame_count(doc_sprite(dd)) {
+        give back ce_failed("A sprite needs at least one frame: not all of them can be deleted.")
+    }
+    pilot d = tx_open(st)
+    pilot mut r = 0
+    pilot mut f = last
+    while f >= first and r >= 0 {
+        r = tx_remove_frame(d, f)
+        f = f - 1
+    }
+    r = tx_close(d, "Delete Frame", r)
+    if r < 0 { give back r }
+    range_clear(st)
+    pilot count = sprite_frame_count(doc_sprite(dd))
+    pilot mut show = first
+    if show > count - 1 { show = count - 1 }
+    show_frame(st, show)
+    give back 0
+}
+
+-- Shows the frame `step` places on, wrapping around at the ends.
+task frame_step(st: AppState, step: int) -> int {
+    pilot d = ed_document(st.ed)
+    if d == 0 { give back no_document() }
+    pilot count = sprite_frame_count(doc_sprite(d))
+    pilot mut next = (doc_active_frame(d) + step) % count
+    if next < 0 { next = next + count }
+    show_frame(st, next)
+    give back 0
+}
+
+task frame_goto(st: AppState, p: int) -> int {
+    pilot d = ed_document(st.ed)
+    if d == 0 { give back no_document() }
+    pilot frame = index_or(p, "frame", 0)
+    if frame >= sprite_frame_count(doc_sprite(d)) { give back failed_se(sp_fail(SE_UNKNOWN_FRAME, frame, 0)) }
+    show_frame(st, frame)
+    give back 0
+}
+
+task frame_move(st: AppState, p: int) -> int {
+    pilot from = index_or(p, "from", NO_INDEX)
+    pilot to = index_or(p, "to", NO_INDEX)
+    pilot d = tx_open(st)
+    if d == 0 { give back no_document() }
+    pilot r = tx_close(d, "Move Frame", tx_move_frame(d, from, to))
+    if r < 0 { give back r }
+    range_clear(st)
+    show_frame(st, to)
+    give back 0
+}
+
+task frame_set_duration(st: AppState, p: int) -> int {
+    pilot dd = ed_document(st.ed)
+    if dd == 0 { give back no_document() }
+    pilot mut first = 0
+    pilot mut last = 0
+    if params_has(p, "frame") {
+        first = as_index(params_int(p, "frame", 0))
+        last = first
+    } else {
+        first = target_frames(st)
+        last = tf_last
+    }
+    if not params_has(p, "ms") {
+        pilot s = doc_sprite(dd)
+        pilot mut ms = 100
+        if first < sprite_frame_count(s) { ms = sprite_frame_duration(s, first) }
+        dlg_open(st, DLG_FRAME_DURATION, ms, 0)
+        give back 0
+    }
+    pilot mut ms = params_int(p, "ms", 1)
+    if ms < 1 { ms = 1 }
+    if ms > 4294967295 { ms = 4294967295 }
+    pilot d = tx_open(st)
+    pilot mut r = 0
+    pilot mut f = first
+    while f <= last and r >= 0 {
+        r = tx_set_frame_duration(d, f, ms)
+        f = f + 1
+    }
+    give back tx_close(d, "Frame Duration", r)
+}
+
+-- Selects a cel in the timeline: its layer and frame become the active ones.
+task timeline_select(st: AppState, p: int) -> int {
+    pilot d = ed_document(st.ed)
+    if d == 0 { give back no_document() }
+    pilot mut layer = doc_active_layer(d)
+    if params_has(p, "layer") { layer = as_layer_id(params_int(p, "layer", 0)) }
+    pilot frame = index_or(p, "frame", doc_active_frame(d))
+    pilot s = doc_sprite(d)
+    if sprite_layer(s, layer) == 0 { give back failed_se(sp_fail(SE_UNKNOWN_LAYER, layer, 0)) }
+    if frame >= sprite_frame_count(s) { give back failed_se(sp_fail(SE_UNKNOWN_FRAME, frame, 0)) }
+    -- Extending keeps the frame the selection began on, as long as it stays on one layer.
+    pilot mut anchor = frame
+    if st.range_layer >= 0 and params_bool(p, "extend", false) and st.range_layer == layer { anchor = st.range_anchor }
+    range_set(st, layer, anchor, frame)
+    show_frame(st, frame)
+    pilot dm = ed_document_mut(st.ed)
+    if dm != 0 { doc_set_active_layer(dm, layer) }
+    give back 0
+}
+
+task cel_move(st: AppState, p: int) -> int {
+    pilot from_layer = as_layer_id(params_int(p, "layer", -1))
+    pilot from_frame = index_or(p, "frame", NO_INDEX)
+    pilot to_layer = as_layer_id(params_int(p, "to_layer", -1))
+    pilot to_frame = index_or(p, "to_frame", NO_INDEX)
+    pilot keep = params_bool(p, "copy", false)
+    pilot mut name = "Move Cel"
+    if keep { name = "Copy Cel" }
+    pilot d = tx_open(st)
+    if d == 0 { give back no_document() }
+    pilot r = tx_close(d, name, tx_move_cel(d, from_layer, from_frame, to_layer, to_frame, keep))
+    if r < 0 { give back r }
+    range_set(st, to_layer, to_frame, to_frame)
+    show_frame(st, to_frame)
+    pilot dm = ed_document_mut(st.ed)
+    if dm != 0 { doc_set_active_layer(dm, to_layer) }
+    give back 0
+}
+
+task cel_link(st: AppState) -> int {
+    if st.range_layer < 0 or range_first(st) == range_last(st) {
+        give back ce_failed("Select the cels to link first: click one in the timeline, then Shift+click another on the same layer.")
+    }
+    pilot first = range_first(st)
+    pilot others = hp_with_capacity(4)
+    for each f in (first + 1)..(range_last(st) + 1) { hp_push(others, f) }
+    pilot d = tx_open(st)
+    if d == 0 {
+        hp_free(others)
+        give back no_document()
+    }
+    pilot r = tx_close(d, "Link Cels", tx_link_cels(d, st.range_layer, first, others))
+    hp_free(others)
+    give back r
+}
+
+task cel_unlink(st: AppState) -> int {
+    pilot dd = ed_document(st.ed)
+    if dd == 0 { give back no_document() }
+    pilot mut layer = doc_active_layer(dd)
+    pilot mut first = doc_active_frame(dd)
+    pilot mut last = first
+    if st.range_layer >= 0 {
+        layer = st.range_layer
+        first = range_first(st)
+        last = range_last(st)
+    }
+    pilot d = tx_open(st)
+    pilot mut r = 0
+    pilot mut f = first
+    while f <= last and r >= 0 {
+        r = tx_unlink_cel(d, layer, f)
+        f = f + 1
+    }
+    give back tx_close(d, "Unlink Cels", r)
+}
+
+-- tag_at: the position of the tag the `tag` argument names, or a negative failure.
+task tag_at(st: AppState, p: int) -> int {
+    pilot d = ed_document(st.ed)
+    if d == 0 { give back no_document() }
+    pilot at = index_or(p, "tag", NO_INDEX)
+    if at >= hp_len(sprite_tags(doc_sprite(d))) { give back failed_se(sp_fail(SE_UNKNOWN_TAG, at, 0)) }
+    give back at
+}
+
+-- tag_from: a new tag record (the caller hands it to a transaction) with whatever the
+-- arguments say put over `name/from/to/direction/color`; or a negative failure.
+task tag_from_args(p: int, name0: word, from0: int, to0: int, dir0: int, color0: int) -> int {
+    pilot mut direction = dir0
+    if params_has(p, "direction") {
+        pilot id = params_text(p, "direction", "")
+        direction = dir_from_id(id)
+        if direction < 0 { give back ce_failed("\"{id}\" is not a direction. They are: forward, reverse, pingpong.") }
+    }
+    pilot mut name = name0
+    if params_has(p, "name") { name = params_text(p, "name", "") }
+    pilot trimmed = name.trim()
+    if trimmed.length() == 0 { give back ce_failed("A tag needs a name.") }
+    pilot from = index_or(p, "from", from0)
+    pilot to = index_or(p, "to", to0)
+    pilot color = params_color(p, "color", color0)
+    give back tag_new(trimmed, from, to, direction, color)
+}
+
+task tag_new_cmd(st: AppState, p: int) -> int {
+    pilot dd = ed_document(st.ed)
+    if dd == 0 { give back no_document() }
+    pilot first = target_frames(st)
+    pilot last = tf_last
+    pilot count = hp_len(sprite_tags(doc_sprite(dd)))
+    pilot rgb = TAG_COLORS[count % TAG_COLORS.length()]
+    pilot color = rgba(rgb / 65536, (rgb / 256) % 256, rgb % 256, 255)
+    pilot number = count + 1
+    pilot name = "Tag {number}"
+    if not params_has(p, "name") {
+        dlg_open(st, DLG_TAG, -1, first)
+        st.dlg_c = last
+        st.dlg_d = DIR_FORWARD
+        st.dlg_e = color
+        st.dlg_text = name
+        give back 0
+    }
+    pilot tag = tag_from_args(p, name, first, last, DIR_FORWARD, color)
+    if tag < 0 { give back tag }
+    pilot d = tx_open(st)
+    pilot r = tx_close(d, "New Tag", tx_add_tag(d, tag))
+    if r < 0 { give back r }
+    give back 0
+}
+
+task tag_edit_cmd(st: AppState, p: int) -> int {
+    pilot at = tag_at(st, p)
+    if at < 0 { give back at }
+    pilot old = hp_get(sprite_tags(doc_sprite(ed_document(st.ed))), at)
+    if not params_has(p, "name") {
+        dlg_open(st, DLG_TAG, at, tag_from(old))
+        st.dlg_c = tag_to(old)
+        st.dlg_d = tag_direction(old)
+        st.dlg_e = tag_color(old)
+        st.dlg_text = tag_name(old)
+        give back 0
+    }
+    pilot tag = tag_from_args(p, tag_name(old), tag_from(old), tag_to(old), tag_direction(old), tag_color(old))
+    if tag < 0 { give back tag }
+    pilot d = tx_open(st)
+    give back tx_close(d, "Edit Tag", tx_set_tag(d, at, tag))
+}
+
+task tag_delete_cmd(st: AppState, p: int) -> int {
+    pilot at = tag_at(st, p)
+    if at < 0 { give back at }
+    pilot d = tx_open(st)
+    pilot r = tx_close(d, "Delete Tag", tx_remove_tag(d, at))
+    if r < 0 { give back r }
+    -- The tags after it moved up one place.
+    if st.play_tag == at {
+        st.play_tag = -1
+    } else {
+        if st.play_tag > at { st.play_tag = st.play_tag - 1 }
+    }
+    give back 0
+}
+
+task playback_set_tag(st: AppState, p: int) -> int {
+    if params_has(p, "tag") and params_int(p, "tag", -1) >= 0 {
+        pilot at = tag_at(st, p)
+        if at < 0 { give back at }
+        st.play_tag = at
+        give back 0
+    }
+    st.play_tag = -1
+    give back 0
+}
+
+task clamp_int(v: int, lo: int, hi: int) -> int {
+    if v < lo { give back lo }
+    if v > hi { give back hi }
+    give back v
+}
+
+task onion_set(st: AppState, p: int) -> int {
+    if params_has(p, "before") { st.onion_before = clamp_int(params_int(p, "before", 0), 0, MAX_ONION_FRAMES) }
+    if params_has(p, "after") { st.onion_after = clamp_int(params_int(p, "after", 0), 0, MAX_ONION_FRAMES) }
+    if params_has(p, "opacity") { st.onion_opacity = clamp_int(params_int(p, "opacity", 0), 0, 255) }
+    st.onion_tint = params_bool(p, "tint", st.onion_tint)
+    give back 0
+}
+
+-- export_frames: the frames an export writes (a vector the caller frees), or a negative
+-- failure.
+task export_frames(st: AppState, p: int) -> int {
+    pilot mut tag = -1
+    if params_has(p, "tag") and params_int(p, "tag", -1) >= 0 {
+        tag = tag_at(st, p)
+        if tag < 0 { give back tag }
+    }
+    give back sequence(doc_sprite(ed_document(st.ed)), tag)
+}
+
+task could_not_export(path: word, code: int) -> int {
+    pilot why = io_message(code)
+    give back ce_failed("Could not export {path}: {why}")
+}
+
+-- export_path: what the three exports do before they have a path. Without any setting
+-- they open the dialog, with settings they ask for the file. True once there is a path.
+task export_path(st: AppState, p: int, kind: int, command: word, type_name: word, type_ext: word) -> bool {
+    if params_has(p, "path") { give back true }
+    if params_is_empty(p) {
+        dlg_open(st, DLG_EXPORT, kind, 1)
+        st.dlg_c = st.play_tag
+        st.dlg_d = SHEET_ROWS
+        st.dlg_q = true
+    } else {
+        fr_request(st, FR_EXPORT)
+        st.fr_command = command
+        st.fr_params = params_clone(p)
+        st.fr_type_name = type_name
+        st.fr_type_ext = type_ext
+    }
+    give back false
+}
+
+task scale_of(p: int) -> int {
+    give back as_u32_or_zero(params_int(p, "scale", 1))
+}
+
+task export_gif_cmd(st: AppState, p: int) -> int {
+    if not export_path(st, p, EXPORT_GIF, "file.export_gif", "GIF animation", "gif") { give back 0 }
+    pilot path = params_text(p, "path", "")
+    pilot frames = export_frames(st, p)
+    if frames < 0 { give back frames }
+    pilot r = export_gif_to_path(doc_sprite(ed_document(st.ed)), frames, scale_of(p), path)
+    hp_free(frames)
+    if r < 0 { give back could_not_export(path, r) }
+    log_push("Exported {path}")
+    give back 0
+}
+
+-- The last part of a path (Path::file_name).
+task base_name(path: word) -> word {
+    pilot n = path.length()
+    pilot mut start = 0
+    for each i in 0..n {
+        pilot ch = path.substring(i, i + 1)
+        if ch == "/" or ch == "\\" { start = i + 1 }
+    }
+    give back path.substring(start, n)
+}
+
+-- The folder a path is in (Path::parent), "." for none.
+task parent_of(path: word) -> word {
+    pilot n = path.length()
+    pilot mut cut = -1
+    for each i in 0..n {
+        pilot ch = path.substring(i, i + 1)
+        if ch == "/" or ch == "\\" { cut = i }
+    }
+    if cut < 0 { give back "" }
+    if cut == 0 { give back path.substring(0, 1) }
+    give back path.substring(0, cut)
+}
+
+task export_sequence_cmd(st: AppState, p: int) -> int {
+    if not export_path(st, p, EXPORT_SEQUENCE, "file.export_sequence", "PNG image", "png") { give back 0 }
+    pilot path = params_text(p, "path", "")
+    pilot frames = export_frames(st, p)
+    if frames < 0 { give back frames }
+    pilot files = export_png_sequence(doc_sprite(ed_document(st.ed)), frames, scale_of(p), path)
+    hp_free(frames)
+    if io_status < 0 { give back could_not_export(path, io_status) }
+    pilot n = files.length()
+    if n > 0 {
+        pilot first = base_name(files[0])
+        pilot last = base_name(files[n - 1])
+        pilot mut folder = parent_of(files[0])
+        if folder == "" { folder = "." }
+        log_push("Exported {n} files, {first} to {last}, to {folder}")
+    }
+    give back 0
+}
+
+task export_sheet_cmd(st: AppState, p: int) -> int {
+    if not export_path(st, p, EXPORT_SHEET, "file.export_sheet", "PNG image", "png") { give back 0 }
+    pilot path = params_text(p, "path", "")
+    pilot mut layout = SHEET_ROWS
+    if params_has(p, "layout") {
+        pilot id = params_text(p, "layout", "")
+        layout = sheet_layout_from_id(id)
+        if layout < 0 { give back ce_failed("\"{id}\" is not a sheet layout. They are: rows, columns, packed.") }
+    }
+    pilot mut per_line = params_int(p, "per_line", 0)
+    if per_line < 0 { per_line = 0 }
+    if per_line > 4294967295 { per_line = 4294967295 }
+    pilot mut padding = params_int(p, "padding", 0)
+    if padding < 0 { padding = 0 }
+    if padding > 4294967295 { padding = 4294967295 }
+    pilot trim = params_bool(p, "trim", false)
+    pilot with_json = not (params_has(p, "json") and not params_bool(p, "json", true))
+    pilot frames = export_frames(st, p)
+    if frames < 0 { give back frames }
+    pilot sh = export_sheet(doc_sprite(ed_document(st.ed)), frames, layout, per_line, padding, trim, path, with_json)
+    hp_free(frames)
+    if sh < 0 { give back could_not_export(path, sh) }
+    pilot img = sheet_image(sh)
+    pilot w = img.w
+    pilot h = img.h
+    pilot count = sheet_count(sh)
+    sheet_free(sh)
+    pilot mut extra = ""
+    if with_json { extra = ", with .json" }
+    log_push("Exported {path} ({w} × {h}, {count} frames{extra})")
+    give back 0
+}
+
+task anim_run(st: AppState, action: int, p: int) -> int {
+    if action == A_FRAME_NEW { give back frame_new(st, false) }
+    if action == A_FRAME_DUPLICATE { give back frame_new(st, true) }
+    if action == A_FRAME_DELETE { give back frame_delete(st) }
+    if action == A_FRAME_NEXT { give back frame_step(st, 1) }
+    if action == A_FRAME_PREVIOUS { give back frame_step(st, -1) }
+    if action == A_FRAME_FIRST {
+        show_frame(st, 0)
+        give back 0
+    }
+    if action == A_FRAME_LAST {
+        pilot d = ed_document(st.ed)
+        if d == 0 { give back no_document() }
+        show_frame(st, sprite_frame_count(doc_sprite(d)) - 1)
+        give back 0
+    }
+    if action == A_FRAME_GOTO { give back frame_goto(st, p) }
+    if action == A_FRAME_MOVE { give back frame_move(st, p) }
+    if action == A_FRAME_SET_DURATION { give back frame_set_duration(st, p) }
+    if action == A_TIMELINE_SELECT { give back timeline_select(st, p) }
+    if action == A_CEL_MOVE { give back cel_move(st, p) }
+    if action == A_CEL_LINK { give back cel_link(st) }
+    if action == A_CEL_UNLINK { give back cel_unlink(st) }
+    if action == A_TAG_NEW { give back tag_new_cmd(st, p) }
+    if action == A_TAG_EDIT { give back tag_edit_cmd(st, p) }
+    if action == A_TAG_DELETE { give back tag_delete_cmd(st, p) }
+    if action == A_PLAYBACK_TOGGLE {
+        st_toggle_playback(st)
+        give back 0
+    }
+    if action == A_PLAYBACK_SET_TAG { give back playback_set_tag(st, p) }
+    if action == A_ONION_TOGGLE {
+        st.onion_enabled = params_bool(p, "on", not st.onion_enabled)
+        give back 0
+    }
+    if action == A_ONION_SET { give back onion_set(st, p) }
+    if action == A_PREVIEW_SET {
+        if params_has(p, "scale") { st.preview_scale = clamp_int(params_int(p, "scale", 1), 1, MAX_PREVIEW_SCALE) }
+        st.preview_tiled = params_bool(p, "tiled", st.preview_tiled)
+        give back 0
+    }
+    if action == A_EXPORT_GIF { give back export_gif_cmd(st, p) }
+    if action == A_EXPORT_SHEET { give back export_sheet_cmd(st, p) }
+    if action == A_EXPORT_SEQUENCE { give back export_sequence_cmd(st, p) }
+    give back 0
+}
+
+-- anim_commands.rs register.
+task anim_register(r: int) -> void {
+    reg_register(r, cmd_enabled_when(cmd_new("frame.new", "New Frame", A_FRAME_NEW), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_new("frame.duplicate", "Duplicate Frame", A_FRAME_DUPLICATE), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_new("frame.delete", "Delete Frame", A_FRAME_DELETE), EN_HAS_FRAMES))
+    reg_register(r, cmd_enabled_when(cmd_new("frame.next", "Next Frame", A_FRAME_NEXT), EN_HAS_FRAMES))
+    reg_register(r, cmd_enabled_when(cmd_new("frame.previous", "Previous Frame", A_FRAME_PREVIOUS), EN_HAS_FRAMES))
+    reg_register(r, cmd_enabled_when(cmd_new("frame.first", "First Frame", A_FRAME_FIRST), EN_HAS_FRAMES))
+    reg_register(r, cmd_enabled_when(cmd_new("frame.last", "Last Frame", A_FRAME_LAST), EN_HAS_FRAMES))
+    reg_register(r, cmd_enabled_when(cmd_param(cmd_new("frame.goto", "Go to Frame", A_FRAME_GOTO), "frame", PARAM_INT), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_param(cmd_param(cmd_new("frame.move", "Move Frame", A_FRAME_MOVE), "from", PARAM_INT), "to", PARAM_INT), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_optional_param(cmd_optional_param(cmd_new("frame.set_duration", "Frame Duration…", A_FRAME_SET_DURATION), "ms", PARAM_INT), "frame", PARAM_INT), EN_HAS_DOCUMENT))
+    -- Cels.
+    pilot sel = cmd_new("timeline.select", "Select Cel", A_TIMELINE_SELECT)
+    cmd_optional_param(sel, "layer", PARAM_INT)
+    cmd_optional_param(sel, "frame", PARAM_INT)
+    cmd_optional_param(sel, "extend", PARAM_BOOL)
+    reg_register(r, cmd_enabled_when(sel, EN_HAS_DOCUMENT))
+    pilot mv = cmd_new("cel.move", "Move Cel", A_CEL_MOVE)
+    cmd_param(mv, "layer", PARAM_INT)
+    cmd_param(mv, "frame", PARAM_INT)
+    cmd_param(mv, "to_layer", PARAM_INT)
+    cmd_param(mv, "to_frame", PARAM_INT)
+    cmd_optional_param(mv, "copy", PARAM_BOOL)
+    reg_register(r, cmd_enabled_when(mv, EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_new("cel.link", "Link Selected Cels", A_CEL_LINK), EN_HAS_FRAMES))
+    reg_register(r, cmd_enabled_when(cmd_new("cel.unlink", "Unlink Cels", A_CEL_UNLINK), EN_HAS_FRAMES))
+    -- Tags.
+    pilot tn = cmd_new("tag.new", "New Tag…", A_TAG_NEW)
+    tag_params(tn)
+    reg_register(r, cmd_enabled_when(tn, EN_HAS_DOCUMENT))
+    pilot te = cmd_param(cmd_new("tag.edit", "Edit Tag", A_TAG_EDIT), "tag", PARAM_INT)
+    tag_params(te)
+    reg_register(r, cmd_enabled_when(te, EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_param(cmd_new("tag.delete", "Delete Tag", A_TAG_DELETE), "tag", PARAM_INT), EN_HAS_DOCUMENT))
+    -- Playback and onion skin.
+    reg_register(r, cmd_enabled_when(cmd_new("playback.toggle", "Play / Stop", A_PLAYBACK_TOGGLE), EN_HAS_FRAMES))
+    reg_register(r, cmd_enabled_when(cmd_optional_param(cmd_new("playback.set_tag", "Play Tag", A_PLAYBACK_SET_TAG), "tag", PARAM_INT), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_optional_param(cmd_new("onion.toggle", "Toggle Onion Skin", A_ONION_TOGGLE), "on", PARAM_BOOL))
+    pilot os = cmd_new("onion.set", "Set Onion Skin", A_ONION_SET)
+    cmd_optional_param(os, "before", PARAM_INT)
+    cmd_optional_param(os, "after", PARAM_INT)
+    cmd_optional_param(os, "opacity", PARAM_INT)
+    cmd_optional_param(os, "tint", PARAM_BOOL)
+    reg_register(r, os)
+    reg_register(r, cmd_optional_param(cmd_optional_param(cmd_new("preview.set", "Set Preview", A_PREVIEW_SET), "scale", PARAM_INT), "tiled", PARAM_BOOL))
+    -- Exports.
+    pilot eg = cmd_new("file.export_gif", "Export GIF…", A_EXPORT_GIF)
+    cmd_optional_param(eg, "path", PARAM_TEXT)
+    cmd_optional_param(eg, "scale", PARAM_INT)
+    cmd_optional_param(eg, "tag", PARAM_INT)
+    reg_register(r, cmd_enabled_when(eg, EN_HAS_DOCUMENT))
+    pilot es = cmd_new("file.export_sheet", "Export Spritesheet…", A_EXPORT_SHEET)
+    cmd_optional_param(es, "path", PARAM_TEXT)
+    cmd_optional_param(es, "layout", PARAM_TEXT)
+    cmd_optional_param(es, "per_line", PARAM_INT)
+    cmd_optional_param(es, "padding", PARAM_INT)
+    cmd_optional_param(es, "trim", PARAM_BOOL)
+    cmd_optional_param(es, "json", PARAM_BOOL)
+    cmd_optional_param(es, "tag", PARAM_INT)
+    reg_register(r, cmd_enabled_when(es, EN_HAS_DOCUMENT))
+    pilot eq = cmd_new("file.export_sequence", "Export PNG Sequence…", A_EXPORT_SEQUENCE)
+    cmd_optional_param(eq, "path", PARAM_TEXT)
+    cmd_optional_param(eq, "scale", PARAM_INT)
+    cmd_optional_param(eq, "tag", PARAM_INT)
+    reg_register(r, cmd_enabled_when(eq, EN_HAS_DOCUMENT))
+}
+
+task tag_params(c: int) -> void {
+    cmd_optional_param(c, "name", PARAM_TEXT)
+    cmd_optional_param(c, "from", PARAM_INT)
+    cmd_optional_param(c, "to", PARAM_INT)
+    cmd_optional_param(c, "direction", PARAM_TEXT)
+    cmd_optional_param(c, "color", PARAM_COLOR)
+}
