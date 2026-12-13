@@ -1,0 +1,51 @@
+-- Mouse input on the new-sprite screen, against the Rust build.
+--
+-- tools/rust-harness replays SCRIPT (SHOT_EVENTS) on SHOT_SCENE=doc and dumps the shapes of
+-- the last pass for SHOT_PASSES = 14, 22 and 32 into tests/samples/screens/interact/p<N>/.
+-- The FREAK app plays the same events on the same passes; its shapes at each checkpoint
+-- must be those of the Rust dump:
+--   p14: the pointer over the Eraser tool (hover look),
+--   p22: Eraser clicked (selected tool moves),
+--   p32: "+ Frame" clicked in the timeline (a second frame).
+use std::test::{test_assert, test_assert_int}
+use self::atlas::{TF_TWO_COVERAGE, at_new}
+use self::font::{fn_forget_allocations}
+use self::editor::{ed_add_tool}
+use self::tools::{tool_custom}
+use self::shapes::{sh_count}
+use self::app::{app_ed, app_init, app_frame, app_file_new}
+use self::shapecmp::{sc_compare, sc_bad, sc_rust_count}
+use self::inputscript::{script_load, script_queue, sc_errors}
+
+pilot SCRIPT = "12 move 40 109; 16 press 0; 18 release 0; 24 move 345 603; 26 press 0; 28 release 0"
+pilot DIR = "tests/samples/screens/interact/"
+
+pilot mut pass = 0
+
+task run_to(passes: int) -> void {
+    while pass < passes {
+        script_queue(pass)
+        app_frame(pass.to_num() / 60.0)
+        pass = pass + 1
+    }
+}
+
+task check_at(passes: int, what: word) -> void {
+    run_to(passes)
+    sc_compare(DIR + "p{passes}/")
+    test_assert_int(what + ": shape count", sh_count(), sc_rust_count)
+    test_assert(what + ": every shape matches Rust", sc_bad == 0)
+}
+
+task main() {
+    at_new(2048, 32, TF_TWO_COVERAGE)
+    fn_forget_allocations()
+    app_init()
+    ed_add_tool(app_ed, tool_custom("spray", "Spray", true))
+    app_file_new(64, 64)
+    script_load(SCRIPT)
+    test_assert_int("script reads", sc_errors, 0)
+    check_at(14, "hover Eraser")
+    check_at(22, "click Eraser")
+    check_at(32, "click + Frame")
+}

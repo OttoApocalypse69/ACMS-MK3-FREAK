@@ -1,0 +1,92 @@
+-- acms::inputscript: scripted input, in the format tools/rust-harness reads from
+-- SHOT_EVENTS, so a FREAK run and a Rust run get the same events on the same passes.
+--
+--   "<pass> <event> <args>; ..." with events
+--     move x y | press b | release b (b: 0 primary, 1 secondary, 2 middle; at the last
+--     pointer position) | gone | wheel line|point|page dx dy | key <Key name> 0|1
+--     | text <chars> | mods <bits: 1 alt, 2 ctrl, 4 shift, 8 command>
+--
+--     script_load("12 move 40 109; 14 press 0; 16 release 0")
+--     for each i in 0..24 { script_queue(i); app_frame(i.to_num() / 60.0) }
+use std::string::{string_trim}
+use self::input::{raw_pointer_moved, raw_pointer_button, raw_pointer_gone, raw_wheel, raw_key, raw_text, raw_modifiers, key_from_name, WHEEL_POINT, WHEEL_LINE, WHEEL_PAGE}
+
+pilot mut sc_items: List<word> = []
+pilot mut sc_pass: List<int> = []
+-- Where the pointer and the modifiers are as the script plays.
+pilot mut sc_x = 0.0
+pilot mut sc_y = 0.0
+pilot mut sc_mods = 0
+-- Script items that could not be read.
+pilot mut sc_errors = 0
+
+task script_load(script: word) -> void {
+    sc_items.clear()
+    sc_pass.clear()
+    sc_x = 0.0
+    sc_y = 0.0
+    sc_mods = 0
+    sc_errors = 0
+    pilot parts = script.split(";")
+    for each i in 0..parts.length() {
+        pilot item = string_trim(parts[i])
+        if item.length() > 0 {
+            pilot w = item.split(" ")
+            sc_items.push(item)
+            sc_pass.push(w[0].to_int())
+        }
+    }
+}
+
+-- Queues the raw events of pass `pass`, in script order.
+task script_queue(pass: int) -> void {
+    for each i in 0..sc_items.length() {
+        if sc_pass[i] == pass { script_item(sc_items[i].split(" ")) }
+    }
+}
+
+task script_item(w: List<word>) -> void {
+    pilot ev = w[1]
+    if ev == "move" {
+        sc_x = w[2].to_num()
+        sc_y = w[3].to_num()
+        raw_pointer_moved(sc_x, sc_y)
+        give back
+    }
+    if ev == "press" or ev == "release" {
+        raw_pointer_button(sc_x, sc_y, w[2].to_int(), ev == "press", sc_mods)
+        give back
+    }
+    if ev == "gone" {
+        raw_pointer_gone()
+        give back
+    }
+    if ev == "wheel" {
+        pilot mut unit = WHEEL_POINT
+        if w[2] == "line" { unit = WHEEL_LINE }
+        if w[2] == "page" { unit = WHEEL_PAGE }
+        raw_wheel(unit, w[3].to_num(), w[4].to_num(), sc_mods)
+        give back
+    }
+    if ev == "key" {
+        pilot k = key_from_name(w[2])
+        if k < 0 {
+            sc_errors = sc_errors + 1
+            give back
+        }
+        raw_key(k, w[3] == "1", sc_mods)
+        give back
+    }
+    if ev == "text" {
+        pilot mut t = w[2]
+        for each i in 3..w.length() { t = t + " " + w[i] }
+        raw_text(t)
+        give back
+    }
+    if ev == "mods" {
+        sc_mods = w[2].to_int()
+        raw_modifiers(sc_mods)
+        give back
+    }
+    sc_errors = sc_errors + 1
+}
