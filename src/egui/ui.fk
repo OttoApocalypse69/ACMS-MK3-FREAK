@@ -16,6 +16,7 @@ use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fround, gamma_multiply}
 use self::emath::{ERect, ALIGN_MIN, ALIGN_CENTER, ALIGN_MAX, rect, rect_from_min_size, rect_nothing, rect_copy, width, height, midpoint, rect_from_center_size, expand, expand2, shrink, translate, intersects, contains, union, intersect, extend_with_x, extend_with_y, is_negative, round_ui, rect_round_ui, align_size_within_rect, emax, emin, inf, is_nan, at_least, at_most}
 use self::style::{Style, WV, style_clone, style_egui_default, TS_BODY, TS_BUTTON, WRAP_EXTEND, WRAP_WRAP, WRAP_TRUNCATE, ts_size, ts_family, text_color, PLACEHOLDER, TRANSPARENT}
 use self::context::{id_new, id_with, id_with_word, layer, layer_background, en_add, en_set, wr_insert, screen_rect, in_ppp, in_has_pointer, in_px, in_py, in_down, ix_top_layer, ix_has_hover_click, ix_hover_click, ix_has_active, ix_active, ix_has_clicked, ix_clicked, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG}
+use self::mesh::{sm_vertex, sm_index, sm_vertex_count, sm_index_count}
 use self::shapes::{sh_d, sh_begin, sh_num, sh_int, sh_end, sh_rect, sh_seg, sh_circle, SH_TEXT, SH_PATH, SH_MESH, SK_INSIDE, SK_MIDDLE, SK_OUTSIDE}
 use self::text::{gl_rows, gl_row, rw_get, gl_get, R_X, R_Y, R_MB, R_GVR0, R_GVR1, R_MV0, R_MNV, R_MI0, R_MNI, L_RECT, L_ISX, L_ISY}
 
@@ -241,6 +242,34 @@ task painter_circle(p: Painter, x: num, y: num, r: num, fill: int, w: num, c: in
     if painter_skip(p) { give back en_add(p.layer, -1) }
     pilot start = sh_d.length()
     sh_circle(p.clip.x0, p.clip.y0, p.clip.x1, p.clip.y1, x, y, r, pc(p, fill), w, pc(p, c))
+    give back en_add(p.layer, start)
+}
+
+-- Painter::image: Shape::image(texture, rect, uv, tint), a mesh of one rect
+-- (Mesh::add_rect_with_uv: left-top, right-top, left-bottom, right-bottom).
+task painter_image(p: Painter, tex: int, r: ERect, u0: num, v0: num, u1: num, v1: num, tint: int) -> int {
+    if painter_skip(p) { give back en_add(p.layer, -1) }
+    pilot c = pc(p, tint)
+    pilot vb = sm_vertex_count()
+    pilot ib = sm_index_count()
+    sm_index(0)
+    sm_index(1)
+    sm_index(2)
+    sm_index(2)
+    sm_index(1)
+    sm_index(3)
+    sm_vertex(r.x0, r.y0, u0, v0, c)
+    sm_vertex(r.x1, r.y0, u1, v0, c)
+    sm_vertex(r.x0, r.y1, u0, v1, c)
+    sm_vertex(r.x1, r.y1, u1, v1, c)
+    pilot start = sh_d.length()
+    sh_begin(SH_MESH, p.clip.x0, p.clip.y0, p.clip.x1, p.clip.y1)
+    sh_int(tex)
+    sh_int(vb)
+    sh_int(4)
+    sh_int(ib)
+    sh_int(6)
+    sh_end()
     give back en_add(p.layer, start)
 }
 
