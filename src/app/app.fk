@@ -4,8 +4,8 @@
 --     app_file_new(64, 64)          -- file.new with a size
 --     app_frame(time)               -- one egui pass: menu bar, status bar, the dock
 --
--- The state is module globals (AppState): the core editor (app_ed), the colour panel's
--- state and the theme. Not ported yet: the command registry and keymap, dialogs, the
+-- The state is the AppState (app_flags, with its editor app_ed), the command registry
+-- (app_reg), the panels' own state and the theme. Not ported yet: the keymap, dialogs, the
 -- command palette, scripting, recovery, playback, drag and drop.
 use self::editor::{ed_new, ed_document, ed_document_count, ed_active_document, ed_add_document, ed_set_active_document}
 use self::document::{doc_new, doc_sprite, doc_active_frame}
@@ -20,7 +20,10 @@ use self::ui::{Ui, ui_new_root, ui_horizontal_begin, ui_scope_end, ui_with_layou
 use self::widgets::{rich, wt_weak, label, ui_label, ui_separator}
 use self::containers::{panel_top, panel_bottom, panel_begin, panel_end, central_begin, central_end, frame_new, frame_fill, menubar_begin, menubar_end, menu_button}
 use self::dock::{SPLIT_LEFT, SPLIT_RIGHT, SPLIT_BELOW, ds_a, ds_b, dock_new, dock_split, dock_tabs1, dock_tabs2, dock_tabs4, dock_tab_info, dock_tab_body_override, acms_dock_style, dock_begin, dock_next, dock_tab, dock_tab_ui, dock_leaf_end, dock_end}
-use self::appstate::{AppFlags, app_state_new}
+use self::appstate::{AppState, app_state_new, st_open_document, st_document_title, st_title_of}
+use self::commands::{commands_new, cmd_run}
+use self::command::{params_new, params_with_int, params_free}
+use self::editor::{ed_document_id_at}
 use self::timeline::{TimelineUi, timeline_ui_new, timeline}
 use self::canvas::{CanvasView, canvas_view_new, canvas}
 use self::layers::{LayersUi, layers_ui_new, layers}
@@ -46,6 +49,7 @@ pilot MENUS: List<word> = ["File", "Edit", "Select", "Sprite", "Palette", "Layer
 
 -- AppState.
 pilot mut app_ed = 0
+pilot mut app_reg = 0
 pilot mut app_theme = THEME_DARK
 pilot mut app_colour = colour_ui_new()
 pilot mut app_flags = app_state_new()
@@ -75,10 +79,11 @@ task default_layout() -> void {
 }
 
 task app_init() -> void {
-    app_ed = ed_new()
     app_theme = THEME_DARK
     app_colour = colour_ui_new()
     app_flags = app_state_new()
+    app_ed = app_flags.ed
+    app_reg = commands_new()
     app_timeline = timeline_ui_new()
     app_canvas = canvas_view_new()
     app_layers = layers_ui_new()
@@ -87,26 +92,25 @@ task app_init() -> void {
 
 -- AppState::open_document.
 task app_open_document(d: int) -> void {
-    pilot id = ed_add_document(app_ed, d)
-    ed_set_active_document(app_ed, id)
-    app_flags.fit_pending = true
+    st_open_document(app_flags, d, "", false)
 }
 
--- file.new with a width and a height.
+-- file.new with a width and a height, run as a command.
 task app_file_new(w: int, h: int) -> void {
-    app_open_document(doc_new(sprite_new(w, h)))
+    pilot p = params_with_int(params_with_int(params_new(), "width", w), "height", h)
+    cmd_run(app_reg, app_flags, "file.new", p)
+    params_free(p)
 }
 
 -- AppState::document_title.
 task document_title() -> word {
-    if ed_document(app_ed) == 0 { give back "Canvas" }
-    give back "Untitled"
+    give back st_document_title(app_flags)
 }
 
 -- The sprite tabs' titles (AppState::title_of), in tab order.
 task document_titles() -> List<word> {
     pilot mut out: List<word> = []
-    for each i in 0..ed_document_count(app_ed) { out.push("Untitled") }
+    for each i in 0..ed_document_count(app_ed) { out.push(st_title_of(app_flags, ed_document_id_at(app_ed, i))) }
     give back out
 }
 
