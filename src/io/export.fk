@@ -1,0 +1,712 @@
+-- acms::export: exporting animations: GIF, spritesheets with metadata, PNG sequences and
+-- timelapses of the undo history. Port of acms-io/src/export.rs.
+--
+-- Frame lists are heap vectors of frame indices (a frame may appear more than once), like
+-- playback's sequence gives back.
+use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_free, hp_with_capacity, hp_sort}
+use self::geom::{Rect, I32_MAX, rect, rect_eq, rect_area, rect_is_empty}
+use self::color::{color_r, color_g, color_b, color_a}
+use self::image::{Image, img_new, img_free, img_bounds, img_crop, img_blit, img_content_bounds, img_scaled_up}
+use self::layer::{LAYER_IMAGE, LAYER_TILEMAP, layer_kind, layer_name, layer_opacity, layer_blend, blend_id, walk_len, walk_layer}
+use self::sprite::{sprite_width, sprite_height, sprite_bounds, sprite_frame_count, sprite_frame_duration, sprite_tags, sprite_slices, sprite_walk, dir_id, tag_name, tag_from, tag_to, tag_direction, tag_color}
+use self::tiles::{slice_name, slice_rect, slice_color, slice_has_center, slice_center, slice_has_pivot, slice_pivot_x, slice_pivot_y}
+use self::compositor::{compose}
+use self::document::{doc_sprite, doc_history_cursor, doc_in_group, doc_active_frame, doc_replay_begin, doc_replay_show, doc_replay_end}
+use self::png::{MAX_EXPORT_SCALE, MAX_IMAGE_PIXELS, png_encode, check_export_size, image_size_allowed}
+use self::json::{jw_reset, jw_key, jw_int, jw_bool, jw_text, jw_begin_object, jw_end_object, jw_begin_array, jw_end_array}
+use self::iofile::{IOE_UNSUPPORTED, io_status, io_unsupported, io_write_atomically, io_file_name, io_with_file_name}
+use self::palfile::{pf_stem}
+use self::gif::{gif_begin, gif_add_frame, gif_end}
+
+-- The largest side of a GIF (its sizes are 16-bit).
+pilot GIF_MAX_SIDE = 65535
+-- Largest side of a spritesheet.
+pilot MAX_SHEET_SIZE = 16384
+-- The version the metadata names, the version of ACMS mk3 this is a port of.
+pilot EXPORT_APP = "ACMS mk3"
+pilot EXPORT_VERSION = "0.4.2"
+
+-- Sets io_status and gives back -IOE_UNSUPPORTED, or 0 when the frames can be exported.
+task check_frames(s: int, frames: int) -> int {
+    if hp_len(frames) == 0 { give back io_unsupported("there are no frames to export") }
+    pilot count = sprite_frame_count(s)
+    for each i in 0..hp_len(frames) {
+        pilot f = hp_get(frames, i)
+        if f >= count or f < 0 { give back io_unsupported("there is no frame " + word_from_int(f + 1)) }
+    }
+    give back 0
+}
+
+task check_scale(scale: int) -> int {
+    if scale >= 1 and scale <= MAX_EXPORT_SCALE { give back 0 }
+    give back io_unsupported("the scale must be between 1 and " + word_from_int(MAX_EXPORT_SCALE))
+}
+
+-- 0, or -IOE_UNSUPPORTED when a side of `pixels` × `scale` is more than a GIF holds.
+task check_gif_side(pixels: int, scale: int) -> int {
+    if pixels * scale > GIF_MAX_SIDE { give back io_unsupported("the picture is too large for a GIF") }
+    give back 0
+}
+
+-- A frame time in hundredths of a second, as a GIF holds it: rounded, at least 1.
+task gif_delay(ms: int) -> int {
+    pilot mut hundredths = (ms + 5) / 10
+    if hundredths < 1 { hundredths = 1 }
+    if hundredths > GIF_MAX_SIDE { hundredths = GIF_MAX_SIDE }
+    give back hundredths
+}
+
+-- Writes `frames` as a looping GIF. A GIF knows only "there" and "not there": translucent
+-- pixels come out opaque. Frame times are rounded to hundredths of a second, and a frame
+-- with more than 256 colours is reduced to 256. On failure io_status is set and the bytes
+-- are empty.
+task export_gif(s: int, frames: int, scale: int) -> ByteBuffer {
+    io_status = 0
+    pilot mut out = ByteBuffer::new()
+    if check_frames(s, frames) < 0 { give back out }
+    if check_scale(scale) < 0 { give back out }
+    if check_export_size(sprite_width(s) * scale, sprite_height(s) * scale) < 0 { give back out }
+    if check_gif_side(sprite_width(s), scale) < 0 { give back out }
+    if check_gif_side(sprite_height(s), scale) < 0 { give back out }
+    gif_begin(out, sprite_width(s) * scale, sprite_height(s) * scale)
+    for each i in 0..hp_len(frames) {
+        pilot f = hp_get(frames, i)
+        pilot flat = compose(s, f)
+        pilot big = img_scaled_up(flat, scale)
+        img_free(flat)
+        gif_add_frame(out, big, gif_delay(sprite_frame_duration(s, f)))
+        img_free(big)
+    }
+    gif_end(out)
+    give back out
+}
+
+-- export_gif into a file. 0 or -IOE_*.
+task export_gif_to_path(s: int, frames: int, scale: int, path: word) -> int {
+    pilot bytes = export_gif(s, frames, scale)
+    if io_status < 0 {
+        bytes.release()
+        give back io_status
+    }
+    pilot r = io_write_atomically(path, bytes)
+    bytes.release()
+    give back r
+}
+
+-- How the undo history is replayed into a GIF, the defaults of TimelapseOptions.
+pilot TIMELAPSE_SCALE = 1
+pilot TIMELAPSE_STEP_MS = 100
+pilot TIMELAPSE_HOLD_MS = 2000
+pilot TIMELAPSE_MAX_FRAMES = 400
+
+-- Which of the states 0..=last a timelapse of at most `most` frames shows: all of them if
+-- they fit, otherwise evenly spaced ones, always with the first and the last. A heap
+-- vector the caller frees.
+task timelapse_steps(last: int, most: int) -> int {
+    pilot mut m = most
+    if m < 2 { m = 2 }
+    if last < m {
+        pilot all = hp_with_capacity(last + 1)
+        for each i in 0..(last + 1) { hp_push(all, i) }
+        give back all
+    }
+    pilot out = hp_with_capacity(m)
+    for each i in 0..m { hp_push(out, i * last / (m - 1)) }
+    give back out
+}
+
+-- How many pictures the last export_timelapse wrote.
+pilot mut timelapse_written = 0
+
+-- Writes how the sprite was made as a looping GIF: one picture for the sprite as it was when
+-- the history begins, and one after every undo step up to now. Shows the frame the document
+-- is showing; each step for `step_ms`, the finished picture for `hold_ms`.
+--
+-- The document is walked back and forth through its history and left exactly as it was. The
+-- limits of export_gif apply; if the canvas changed size on the way, the GIF is as large as
+-- the largest and smaller states sit in its top left corner. On failure io_status is set.
+task export_timelapse(d: int, scale: int, step_ms: int, hold_ms: int, max_frames: int) -> ByteBuffer {
+    io_status = 0
+    timelapse_written = 0
+    pilot mut out = ByteBuffer::new()
+    if check_scale(scale) < 0 { give back out }
+    pilot now = doc_history_cursor(d)
+    if now == 0 {
+        io_unsupported("there is nothing to replay: the sprite has not been changed since it was opened")
+        give back out
+    }
+    if doc_in_group(d) {
+        io_unsupported("the history cannot be replayed right now")
+        give back out
+    }
+    pilot steps = timelapse_steps(now, max_frames)
+    pilot shown = doc_active_frame(d)
+
+    pilot mut width = 0
+    pilot mut height = 0
+    pilot saved = doc_replay_begin(d)
+    for each i in 0..hp_len(steps) {
+        doc_replay_show(d, saved, hp_get(steps, i))
+        pilot s = doc_sprite(d)
+        if sprite_width(s) > width { width = sprite_width(s) }
+        if sprite_height(s) > height { height = sprite_height(s) }
+    }
+    pilot mut failed = check_export_size(width * scale, height * scale) < 0
+    if not failed { failed = check_gif_side(width, scale) < 0 }
+    if not failed { failed = check_gif_side(height, scale) < 0 }
+    if not failed {
+        gif_begin(out, width * scale, height * scale)
+        for each i in 0..hp_len(steps) {
+            doc_replay_show(d, saved, hp_get(steps, i))
+            pilot s = doc_sprite(d)
+            pilot mut frame = shown
+            if frame > sprite_frame_count(s) - 1 { frame = sprite_frame_count(s) - 1 }
+            pilot canvas = img_new(width, height)
+            pilot flat = compose(s, frame)
+            img_blit(canvas, flat, 0, 0)
+            img_free(flat)
+            pilot big = img_scaled_up(canvas, scale)
+            img_free(canvas)
+            timelapse_written = timelapse_written + 1
+            pilot mut ms = step_ms
+            if timelapse_written == hp_len(steps) { ms = hold_ms }
+            gif_add_frame(out, big, gif_delay(ms))
+            img_free(big)
+        }
+        gif_end(out)
+    }
+    doc_replay_end(d, saved)
+    hp_free(steps)
+    give back out
+}
+
+-- export_timelapse into a file: the number of pictures written, or -IOE_*.
+task export_timelapse_to_path(d: int, scale: int, step_ms: int, hold_ms: int, max_frames: int, path: word) -> int {
+    pilot bytes = export_timelapse(d, scale, step_ms, hold_ms, max_frames)
+    if io_status < 0 {
+        bytes.release()
+        give back io_status
+    }
+    pilot r = io_write_atomically(path, bytes)
+    bytes.release()
+    if r < 0 { give back r }
+    give back timelapse_written
+}
+
+-- The stem of a file name the way Rust's Path::file_stem has it, or `missing` when there is
+-- no file name.
+task export_stem(path: word, missing: word) -> word {
+    pilot stem = pf_stem(path)
+    if stem == "" { give back missing }
+    give back stem
+}
+
+-- The files of a PNG sequence for a path such as walk.png: walk_1.png, walk_2.png, ...
+-- numbered by position in the sequence, with as many digits as the last one needs.
+task sequence_paths(path: word, count: int) -> List<word> {
+    pilot stem = export_stem(path, "frame")
+    pilot digits = word_from_int(count).byte_length()
+    pilot mut out: List<word> = []
+    for each number in 1..(count + 1) {
+        pilot mut text = word_from_int(number)
+        while text.byte_length() < digits { text = "0" + text }
+        out.push(io_with_file_name(path, stem + "_" + text + ".png"))
+    }
+    give back out
+}
+
+-- Writes `frames` as one PNG each, next to `path` and named after it (see sequence_paths).
+-- Gives back the files written; on failure io_status is set and the list is empty.
+task export_png_sequence(s: int, frames: int, scale: int, path: word) -> List<word> {
+    io_status = 0
+    pilot mut none: List<word> = []
+    if check_frames(s, frames) < 0 { give back none }
+    if check_scale(scale) < 0 { give back none }
+    if check_export_size(sprite_width(s) * scale, sprite_height(s) * scale) < 0 { give back none }
+    pilot paths = sequence_paths(path, hp_len(frames))
+    for each i in 0..hp_len(frames) {
+        pilot flat = compose(s, hp_get(frames, i))
+        pilot big = img_scaled_up(flat, scale)
+        img_free(flat)
+        pilot bytes = png_encode(big)
+        img_free(big)
+        if io_status < 0 {
+            bytes.release()
+            give back none
+        }
+        pilot r = io_write_atomically(paths[i], bytes)
+        bytes.release()
+        if r < 0 { give back none }
+    }
+    give back paths
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Spritesheets.
+
+-- How the frames are arranged: left to right starting a new row after `per_line` frames,
+-- top to bottom starting a new column, or fitted together into a roughly square sheet.
+pilot SHEET_ROWS = 0
+pilot SHEET_COLUMNS = 1
+pilot SHEET_PACKED = 2
+pilot SHEET_LAYOUT_COUNT = 3
+
+-- Stable lower-case name, used in command arguments.
+task sheet_layout_id(layout: int) -> word {
+    if layout == SHEET_COLUMNS { give back "columns" }
+    if layout == SHEET_PACKED { give back "packed" }
+    give back "rows"
+}
+
+-- Name shown in the UI.
+task sheet_layout_name(layout: int) -> word {
+    if layout == SHEET_COLUMNS { give back "Columns" }
+    if layout == SHEET_PACKED { give back "Packed" }
+    give back "Rows"
+}
+
+-- The layout with this id, or -1.
+task sheet_layout_from_id(id: word) -> int {
+    for each layout in 0..SHEET_LAYOUT_COUNT {
+        if sheet_layout_id(layout) == id { give back layout }
+    }
+    give back -1
+}
+
+-- A sheet is a heap vector: [width, height, pixels, count] and then, per frame on it, the
+-- frame of the sprite, where it is on the sheet (x, y, w, h) and the part of the frame that
+-- is there (x, y, w, h): all of it, or with trimming only what is drawn.
+pilot SH_W = 0
+pilot SH_H = 1
+pilot SH_PX = 2
+pilot SH_COUNT = 3
+pilot SH_HEAD = 4
+pilot SH_STRIDE = 9
+
+task sheet_image(sh: int) -> Image {
+    give back Image { w: hp_get(sh, SH_W), h: hp_get(sh, SH_H), px: hp_get(sh, SH_PX) }
+}
+
+task sheet_count(sh: int) -> int {
+    give back hp_get(sh, SH_COUNT)
+}
+
+task sheet_frame(sh: int, i: int) -> int {
+    give back hp_get(sh, SH_HEAD + i * SH_STRIDE)
+}
+
+task sheet_rect(sh: int, i: int) -> Rect {
+    pilot o = SH_HEAD + i * SH_STRIDE
+    give back rect(hp_get(sh, o + 1), hp_get(sh, o + 2), hp_get(sh, o + 3), hp_get(sh, o + 4))
+}
+
+task sheet_source(sh: int, i: int) -> Rect {
+    pilot o = SH_HEAD + i * SH_STRIDE
+    give back rect(hp_get(sh, o + 5), hp_get(sh, o + 6), hp_get(sh, o + 7), hp_get(sh, o + 8))
+}
+
+task sheet_free(sh: int) -> void {
+    if sh <= 0 { give back }
+    hp_free(hp_get(sh, SH_PX))
+    hp_free(sh)
+}
+
+task too_large_sheet() -> int {
+    give back io_unsupported("the sheet would have more than " + word_from_int(MAX_IMAGE_PIXELS / 1000000) + " million pixels, the most ACMS writes; trim the frames, or export fewer at a time")
+}
+
+-- i32 saturating addition, as the Rust layout adds.
+task sat_add(a: int, b: int) -> int {
+    pilot v = a + b
+    if v > I32_MAX { give back I32_MAX }
+    give back v
+}
+
+-- Lays `frames` out on one picture. Gives back the sheet (sheet_free) or -IOE_UNSUPPORTED.
+task build_sheet(s: int, frames: int, layout: int, per_line: int, padding: int, trim: bool) -> int {
+    io_status = 0
+    pilot checked = check_frames(s, frames)
+    if checked < 0 { give back checked }
+    if padding > MAX_SHEET_SIZE or padding < 0 {
+        give back io_unsupported("the padding can be at most " + word_from_int(MAX_SHEET_SIZE) + " pixels")
+    }
+    pilot pad = padding
+    pilot n = hp_len(frames)
+    -- Untrimmed, every picture is the whole canvas: whether they fit is known at once.
+    if not trim {
+        if n * sprite_width(s) * sprite_height(s) > MAX_IMAGE_PIXELS { give back too_large_sheet() }
+    }
+    -- The picture of each frame and the part of the canvas it shows: [x, y, w, h, pixels].
+    -- Together they may not be more than a picture may be.
+    pilot cut = hp_with_capacity(n * 5)
+    pilot mut pixels = 0
+    pilot mut refused = false
+    pilot mut i = 0
+    while i < n and not refused {
+        pilot flat = compose(s, hp_get(frames, i))
+        pilot mut source = img_bounds(flat)
+        if trim {
+            source = img_content_bounds(flat)
+            -- An empty frame still needs a place on the sheet: one clear pixel.
+            if rect_is_empty(source) { source = rect(0, 0, 1, 1) }
+        }
+        pixels = pixels + rect_area(source)
+        if pixels > MAX_IMAGE_PIXELS {
+            refused = true
+        } else {
+            pilot part = img_crop(flat, source)
+            hp_push(cut, source.x)
+            hp_push(cut, source.y)
+            hp_push(cut, source.w)
+            hp_push(cut, source.h)
+            hp_push(cut, part.px)
+        }
+        img_free(flat)
+        i = i + 1
+    }
+    if refused {
+        sheet_cut_free(cut)
+        give back too_large_sheet()
+    }
+
+    -- Top-left corner of each picture.
+    pilot xs = hp_new(n, 0)
+    pilot ys = hp_new(n, 0)
+    pilot mut width = 0
+    pilot mut height = 0
+    if layout == SHEET_PACKED {
+        -- Shelves: tallest pictures first, each shelf as wide as a square sheet would be.
+        pilot mut area = 0
+        pilot mut widest = 1
+        if n > 0 { widest = hp_get(cut, 2) }
+        for each k in 0..n {
+            pilot w = hp_get(cut, k * 5 + 2)
+            pilot h = hp_get(cut, k * 5 + 3)
+            area = area + (w + pad) * (h + pad)
+            if w > widest { widest = w }
+        }
+        pilot mut target = sheet_ceil_sqrt(area)
+        if target < widest + 2 * pad { target = widest + 2 * pad }
+        -- Tallest first; equal heights in frame order.
+        pilot order = hp_with_capacity(n)
+        for each k in 0..n { hp_push(order, (MAX_SHEET_SIZE * 4 - hp_get(cut, k * 5 + 3)) * (n + 1) + k) }
+        hp_sort(order)
+        pilot mut x = pad
+        pilot mut y = pad
+        pilot mut shelf = 0
+        for each o in 0..n {
+            pilot k = hp_get(order, o) % (n + 1)
+            pilot w = hp_get(cut, k * 5 + 2)
+            pilot h = hp_get(cut, k * 5 + 3)
+            if x > pad and x + w + pad > target {
+                y = sat_add(y, shelf + pad)
+                x = pad
+                shelf = 0
+            }
+            hp_set(xs, k, x)
+            hp_set(ys, k, y)
+            x = sat_add(x, w + pad)
+            if h > shelf { shelf = h }
+            if x > width { width = x }
+            pilot bottom = sat_add(y, shelf + pad)
+            if bottom > height { height = bottom }
+        }
+        hp_free(order)
+    } else {
+        pilot across = layout == SHEET_ROWS
+        pilot mut line = per_line
+        if line == 0 { line = n }
+        -- Along a line pictures follow each other; lines are as thick as their largest.
+        pilot mut along = pad
+        pilot mut line_start = pad
+        pilot mut thickness = 0
+        for each k in 0..n {
+            if k > 0 and k % line == 0 {
+                line_start = sat_add(line_start, thickness + pad)
+                along = pad
+                thickness = 0
+            }
+            pilot w = hp_get(cut, k * 5 + 2)
+            pilot h = hp_get(cut, k * 5 + 3)
+            pilot mut length = h
+            pilot mut thick = w
+            if across {
+                length = w
+                thick = h
+                hp_set(xs, k, along)
+                hp_set(ys, k, line_start)
+            } else {
+                hp_set(xs, k, line_start)
+                hp_set(ys, k, along)
+            }
+            along = sat_add(along, length + pad)
+            if thick > thickness { thickness = thick }
+            pilot far_across = sat_add(line_start, thickness + pad)
+            if across {
+                if along > width { width = along }
+                if far_across > height { height = far_across }
+            } else {
+                if far_across > width { width = far_across }
+                if along > height { height = along }
+            }
+        }
+    }
+
+    if width < 1 { width = 1 }
+    if height < 1 { height = 1 }
+    pilot mut refusal = 0
+    if not image_size_allowed(width, height) {
+        refusal = too_large_sheet()
+    } else if width > MAX_SHEET_SIZE or height > MAX_SHEET_SIZE {
+        refusal = io_unsupported("the sheet would be " + word_from_int(width) + " × " + word_from_int(height) + " pixels; the limit is " + word_from_int(MAX_SHEET_SIZE) + " on a side. Use more rows or columns.")
+    }
+    if refusal < 0 {
+        hp_free(xs)
+        hp_free(ys)
+        sheet_cut_free(cut)
+        give back refusal
+    }
+    pilot img = img_new(width, height)
+    pilot sh = hp_with_capacity(SH_HEAD + n * SH_STRIDE)
+    hp_push(sh, width)
+    hp_push(sh, height)
+    hp_push(sh, img.px)
+    hp_push(sh, n)
+    for each k in 0..n {
+        pilot sw = hp_get(cut, k * 5 + 2)
+        pilot shh = hp_get(cut, k * 5 + 3)
+        pilot picture = Image { w: sw, h: shh, px: hp_get(cut, k * 5 + 4) }
+        img_blit(img, picture, hp_get(xs, k), hp_get(ys, k))
+        hp_push(sh, hp_get(frames, k))
+        hp_push(sh, hp_get(xs, k))
+        hp_push(sh, hp_get(ys, k))
+        hp_push(sh, sw)
+        hp_push(sh, shh)
+        hp_push(sh, hp_get(cut, k * 5))
+        hp_push(sh, hp_get(cut, k * 5 + 1))
+        hp_push(sh, sw)
+        hp_push(sh, shh)
+    }
+    hp_free(xs)
+    hp_free(ys)
+    sheet_cut_free(cut)
+    give back sh
+}
+
+task sheet_cut_free(cut: int) -> void {
+    pilot n = hp_len(cut) / 5
+    for each k in 0..n { hp_free(hp_get(cut, k * 5 + 4)) }
+    hp_free(cut)
+}
+
+-- The smallest whole number at least the square root of `v`, as (v as f64).sqrt().ceil().
+task sheet_ceil_sqrt(v: int) -> int {
+    if v <= 0 { give back 0 }
+    pilot mut r = math::floor(math::sqrt(v.to_num())).to_int()
+    while r * r > v { r = r - 1 }
+    while (r + 1) * (r + 1) <= v { r = r + 1 }
+    if r * r < v { r = r + 1 }
+    give back r
+}
+
+-- A colour the way Aseprite writes it: #rrggbbaa.
+task aseprite_hex(v: int) -> word {
+    pilot digits = "0123456789abcdef"
+    give back digits.substring((v >> 4) & 15, 1) + digits.substring(v & 15, 1)
+}
+
+task aseprite_color(c: int) -> word {
+    pilot head = "#" + aseprite_hex(color_r(c)) + aseprite_hex(color_g(c)) + aseprite_hex(color_b(c))
+    if color_a(c) == 255 { give back head + "ff" }
+    give back head + aseprite_hex(color_a(c))
+}
+
+task sheet_area(out: ByteBuffer, key: word, r: Rect) -> void {
+    jw_key(out, key)
+    jw_begin_object(out)
+    jw_key(out, "x")
+    jw_int(out, r.x)
+    jw_key(out, "y")
+    jw_int(out, r.y)
+    jw_key(out, "w")
+    jw_int(out, r.w)
+    jw_key(out, "h")
+    jw_int(out, r.h)
+    jw_end_object(out)
+}
+
+task sheet_size(out: ByteBuffer, key: word, w: int, h: int) -> void {
+    jw_key(out, key)
+    jw_begin_object(out)
+    jw_key(out, "w")
+    jw_int(out, w)
+    jw_key(out, "h")
+    jw_int(out, h)
+    jw_end_object(out)
+}
+
+-- The metadata of a sheet, in the layout Aseprite writes (its "hash" form), so importers
+-- made for Aseprite sheets read it: one entry per frame, named "<name> <number>.acms", and
+-- the tags and layers under meta. `image_name` is the file name of the sheet's picture. Tags
+-- are only listed when the sheet holds every frame of the sprite once, in order: otherwise
+-- their frame numbers would not mean the entries of this file.
+task sheet_json(s: int, sh: int, name: word, image_name: word) -> word {
+    pilot canvas = sprite_bounds(s)
+    pilot n = sheet_count(sh)
+    pilot out = ByteBuffer::new()
+    jw_reset()
+    jw_begin_object(out)
+    jw_key(out, "frames")
+    jw_begin_object(out)
+    for each i in 0..n {
+        pilot source = sheet_source(sh, i)
+        jw_key(out, name + " " + word_from_int(i) + ".acms")
+        jw_begin_object(out)
+        sheet_area(out, "frame", sheet_rect(sh, i))
+        jw_key(out, "rotated")
+        jw_bool(out, false)
+        jw_key(out, "trimmed")
+        jw_bool(out, not rect_eq(source, canvas))
+        sheet_area(out, "spriteSourceSize", source)
+        sheet_size(out, "sourceSize", canvas.w, canvas.h)
+        jw_key(out, "duration")
+        jw_int(out, sprite_frame_duration(s, sheet_frame(sh, i)))
+        jw_end_object(out)
+    }
+    jw_end_object(out)
+
+    jw_key(out, "meta")
+    jw_begin_object(out)
+    jw_key(out, "app")
+    jw_text(out, EXPORT_APP)
+    jw_key(out, "version")
+    jw_text(out, EXPORT_VERSION)
+    jw_key(out, "image")
+    jw_text(out, image_name)
+    jw_key(out, "format")
+    jw_text(out, "RGBA8888")
+    sheet_size(out, "size", hp_get(sh, SH_W), hp_get(sh, SH_H))
+    jw_key(out, "scale")
+    jw_text(out, "1")
+
+    pilot mut whole = n == sprite_frame_count(s)
+    for each i in 0..n {
+        if sheet_frame(sh, i) != i { whole = false }
+    }
+    jw_key(out, "frameTags")
+    jw_begin_array(out)
+    if whole {
+        pilot tags = sprite_tags(s)
+        for each i in 0..hp_len(tags) {
+            pilot t = hp_get(tags, i)
+            jw_begin_object(out)
+            jw_key(out, "name")
+            jw_text(out, tag_name(t))
+            jw_key(out, "from")
+            jw_int(out, tag_from(t))
+            jw_key(out, "to")
+            jw_int(out, tag_to(t))
+            jw_key(out, "direction")
+            jw_text(out, dir_id(tag_direction(t)))
+            jw_key(out, "color")
+            jw_text(out, aseprite_color(tag_color(t)))
+            jw_end_object(out)
+        }
+    }
+    jw_end_array(out)
+
+    -- Image layers, and tilemap layers, which are image layers with tiles.
+    jw_key(out, "layers")
+    jw_begin_array(out)
+    pilot walk = sprite_walk(s)
+    for each i in 0..walk_len(walk) {
+        pilot l = walk_layer(walk, i)
+        pilot kind = layer_kind(l)
+        if kind == LAYER_IMAGE or kind == LAYER_TILEMAP {
+            jw_begin_object(out)
+            jw_key(out, "name")
+            jw_text(out, layer_name(l))
+            jw_key(out, "opacity")
+            jw_int(out, layer_opacity(l))
+            jw_key(out, "blendMode")
+            jw_text(out, blend_id(layer_blend(l)))
+            jw_end_object(out)
+        }
+    }
+    hp_free(walk)
+    jw_end_array(out)
+
+    -- Aseprite lets a slice change from frame to frame; here it is the same in all, so there
+    -- is one key, for frame 0.
+    jw_key(out, "slices")
+    jw_begin_array(out)
+    pilot slices = sprite_slices(s)
+    for each i in 0..hp_len(slices) {
+        pilot sl = hp_get(slices, i)
+        jw_begin_object(out)
+        jw_key(out, "name")
+        jw_text(out, slice_name(sl))
+        jw_key(out, "color")
+        jw_text(out, aseprite_color(slice_color(sl)))
+        jw_key(out, "keys")
+        jw_begin_array(out)
+        jw_begin_object(out)
+        jw_key(out, "frame")
+        jw_int(out, 0)
+        sheet_area(out, "bounds", slice_rect(sl))
+        if slice_has_center(sl) { sheet_area(out, "center", slice_center(sl)) }
+        if slice_has_pivot(sl) {
+            jw_key(out, "pivot")
+            jw_begin_object(out)
+            jw_key(out, "x")
+            jw_int(out, slice_pivot_x(sl))
+            jw_key(out, "y")
+            jw_int(out, slice_pivot_y(sl))
+            jw_end_object(out)
+        }
+        jw_end_object(out)
+        jw_end_array(out)
+        jw_end_object(out)
+    }
+    jw_end_array(out)
+    jw_end_object(out)
+    jw_end_object(out)
+    pilot text = out.to_word()
+    out.release()
+    give back text
+}
+
+-- Writes a spritesheet to `path` and, with `with_json`, its metadata next to it under the
+-- same name with the extension .json. Gives back the sheet that was written (sheet_free)
+-- or -IOE_*.
+task export_sheet(s: int, frames: int, layout: int, per_line: int, padding: int, trim: bool, path: word, with_json: bool) -> int {
+    pilot sh = build_sheet(s, frames, layout, per_line, padding, trim)
+    if sh < 0 { give back sh }
+    pilot bytes = png_encode(sheet_image(sh))
+    if io_status < 0 {
+        bytes.release()
+        sheet_free(sh)
+        give back io_status
+    }
+    pilot r = io_write_atomically(path, bytes)
+    bytes.release()
+    if r < 0 {
+        sheet_free(sh)
+        give back r
+    }
+    if with_json {
+        pilot name = export_stem(path, "sprite")
+        pilot mut image_name = io_file_name(path)
+        if image_name == "" { image_name = "sheet.png" }
+        pilot text = sheet_json(s, sh, name, image_name)
+        pilot mut json = ByteBuffer::new()
+        json.write_word(text)
+        pilot w = io_write_atomically(io_with_file_name(path, pf_stem(path) + ".json"), json)
+        json.release()
+        if w < 0 {
+            sheet_free(sh)
+            give back w
+        }
+    }
+    give back sh
+}
