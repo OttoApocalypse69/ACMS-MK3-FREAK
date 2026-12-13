@@ -157,9 +157,14 @@ task status_bar(u: Ui) -> void {
     ui_scope_end(u, h)
 }
 
--- AcmsApp::frame.
+-- AcmsApp::frame, in the 1280 x 800 window the screen tests use.
 task app_frame(time: num) -> void {
-    ctx_begin_pass(1280.0, 800.0, time)
+    app_frame_at(1280.0, 800.0, time)
+}
+
+-- AcmsApp::frame for a window of w x h points.
+task app_frame_at(w: num, h: num, time: num) -> void {
+    ctx_begin_pass(w, h, time)
     tl_reset()
     sm_reset()
     pilot root = ui_new_root(id_word("root"), theme_style(app_theme))
