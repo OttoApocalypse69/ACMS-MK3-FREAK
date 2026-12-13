@@ -1,0 +1,281 @@
+-- Port of the tests in acms-io/src/tiled.rs: tilesets as pictures, tilemaps as Tiled maps
+-- and CSV.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::heap::{hp_get, hp_len}
+use self::geom::{rect}
+use self::image::{Image, img_equal, img_crop, img_free}
+use self::tiles::{tileset_len, tileset_tile, tileset_name, tileset_atlas_columns}
+use self::sprite::{sprite_tilesets, sprite_grid, sprite_free}
+use self::json::{JS_NUMBER, JS_INT, js_parse, js_free, js_get, js_at, js_len, js_kind, js_int, js_bool, js_text, jw_reset, jw_node}
+use self::iofile::{IOE_UNSUPPORTED, io_status, io_read_file}
+use self::png::{png_decode}
+use self::tiled::{file_part, tileset_image, export_tileset, tilemap_csv, tiled_map, export_tiled, export_csv}
+use self::testkit::{testkit_temp_path, testkit_cleanup, drawn_sprite, tiled_sprite}
+
+-- The map test names each tileset's picture after the tileset.
+task names_by_tileset(s: int) -> List<word> {
+    pilot sets = sprite_tilesets(s)
+    pilot mut names: List<word> = []
+    for each k in 0..hp_len(sets) { names.push(tileset_name(hp_get(sets, k)) + ".png") }
+    give back names
+}
+
+task parse_text(text: word) -> int {
+    pilot b = ByteBuffer::new()
+    b.write_word(text)
+    pilot n = js_parse(b, 0, b.length())
+    b.release()
+    give back n
+}
+
+task read_text(path: word) -> word {
+    pilot b = io_read_file(path)
+    pilot text = b.to_word()
+    b.release()
+    give back text
+}
+
+-- A JSON value written back as text, the way a number appears in the file.
+task node_text(n: int) -> word {
+    pilot b = ByteBuffer::new()
+    jw_reset()
+    jw_node(b, n)
+    pilot text = b.to_word()
+    b.release()
+    give back text
+}
+
+-- The ints of a JSON array, as "a,b,c".
+task ints_of(n: int) -> word {
+    pilot mut text = ""
+    for each i in 0..js_len(n) {
+        if i > 0 { text = text + "," }
+        text = text + word_from_int(js_int(js_at(n, i)))
+    }
+    give back text
+}
+
+task a_tileset_is_exported_as_a_picture_of_its_tiles() -> void {
+    pilot s = tiled_sprite()
+    pilot ground = hp_get(sprite_tilesets(s), 0)
+    test_assert_int("tiles", tileset_len(ground), 3)
+    pilot img = tileset_image(ground)
+    test_assert_int("columns", tileset_atlas_columns(ground), 2)
+    test_assert_int("width", img.w, 8)
+    test_assert_int("height", img.h, 8)
+    for each number in 1..4 {
+        pilot at = rect((number - 1) % 2 * 4, (number - 1) / 2 * 4, 4, 4)
+        pilot part = img_crop(img, at)
+        test_assert("tile {number}", img_equal(part, tileset_tile(ground, number)))
+        img_free(part)
+    }
+    pilot target = testkit_temp_path("tileset.png")
+    test_assert_int("export", export_tileset(ground, target), 0)
+    pilot bytes = io_read_file(target)
+    pilot written = png_decode(bytes)
+    bytes.release()
+    test_assert("written picture", img_equal(written, img))
+    img_free(written)
+    img_free(img)
+    testkit_cleanup(target)
+    sprite_free(s)
+}
+
+task a_tilemap_is_written_as_csv() -> void {
+    pilot s = tiled_sprite()
+    pilot ground = sprite_grid(s, 2, 0)
+    test_assert_word("ground", tilemap_csv(ground, 4, 3), "0,1,1,0\n-1,-1,2,-1\n-1,-1,-1,-1\n")
+    test_assert_word("no grid", tilemap_csv(0, 2, 1), "-1,-1\n")
+    sprite_free(s)
+}
+
+task the_tiled_map_has_what_tiled_needs() -> void {
+    pilot s = tiled_sprite()
+    pilot text = tiled_map(s, 0, names_by_tileset(s))
+    test_assert_int("status", io_status, 0)
+    pilot map = parse_text(text)
+    test_assert("parsed", map != 0)
+    -- The fields Tiled's JSON map format requires.
+    test_assert_word("type", js_text(js_get(map, "type")), "map")
+    test_assert_word("orientation", js_text(js_get(map, "orientation")), "orthogonal")
+    test_assert_word("renderorder", js_text(js_get(map, "renderorder")), "right-down")
+    test_assert("infinite", not js_bool(js_get(map, "infinite")))
+    test_assert_word("version", js_text(js_get(map, "version")), "1.10")
+    test_assert_word("tiledversion", js_text(js_get(map, "tiledversion")), "1.10.2")
+    test_assert_int("width", js_int(js_get(map, "width")), 4)
+    test_assert_int("height", js_int(js_get(map, "height")), 3)
+    test_assert_int("tilewidth", js_int(js_get(map, "tilewidth")), 4)
+    test_assert_int("tileheight", js_int(js_get(map, "tileheight")), 4)
+    test_assert_int("nextlayerid", js_int(js_get(map, "nextlayerid")), 3)
+    test_assert_int("nextobjectid", js_int(js_get(map, "nextobjectid")), 1)
+
+    -- Two tilemap layers, bottom first; the plain image layer is not part of the map.
+    pilot layers = js_get(map, "layers")
+    test_assert_int("layers", js_len(layers), 2)
+    pilot ground = js_at(layers, 0)
+    test_assert_word("ground type", js_text(js_get(ground, "type")), "tilelayer")
+    test_assert_word("ground name", js_text(js_get(ground, "name")), "Ground")
+    test_assert_int("ground width", js_int(js_get(ground, "width")), 4)
+    test_assert_int("ground height", js_int(js_get(ground, "height")), 3)
+    test_assert_int("ground x", js_int(js_get(ground, "x")), 0)
+    test_assert_int("ground y", js_int(js_get(ground, "y")), 0)
+    test_assert_int("ground opacity kind", js_kind(js_get(ground, "opacity")), JS_NUMBER)
+    test_assert_word("ground opacity", node_text(js_get(ground, "opacity")), "1.0")
+    test_assert("ground visible", js_bool(js_get(ground, "visible")))
+    -- Global tile numbers: 0 is empty, the first tileset starts at 1.
+    test_assert_word("ground data", ints_of(js_get(ground, "data")), "1,2,2,1,0,0,3,0,0,0,0,0")
+    -- The second layer uses the second tileset, whose tiles follow the first's three.
+    pilot props = js_at(layers, 1)
+    test_assert_word("props name", js_text(js_get(props, "name")), "Props")
+    test_assert_word("props data", ints_of(js_get(props, "data")), "0,0,0,0,0,4,0,0,0,0,0,0")
+    -- 128 / 255, as serde_json writes it.
+    test_assert_word("props opacity", node_text(js_get(props, "opacity")), "0.5019607843137255")
+
+    pilot tilesets = js_get(map, "tilesets")
+    test_assert_int("tilesets", js_len(tilesets), 2)
+    pilot first = js_at(tilesets, 0)
+    test_assert_int("keys", js_len(first), 11)
+    test_assert_int("firstgid", js_int(js_get(first, "firstgid")), 1)
+    test_assert_word("name", js_text(js_get(first, "name")), "Ground")
+    test_assert_word("image", js_text(js_get(first, "image")), "Ground.png")
+    test_assert_int("imagewidth", js_int(js_get(first, "imagewidth")), 8)
+    test_assert_int("imageheight", js_int(js_get(first, "imageheight")), 8)
+    test_assert_int("tile width", js_int(js_get(first, "tilewidth")), 4)
+    test_assert_int("tile height", js_int(js_get(first, "tileheight")), 4)
+    test_assert_int("tilecount", js_int(js_get(first, "tilecount")), 3)
+    test_assert_int("columns", js_int(js_get(first, "columns")), 2)
+    test_assert_int("margin", js_int(js_get(first, "margin")), 0)
+    test_assert_int("spacing", js_int(js_get(first, "spacing")), 0)
+    test_assert_int("second firstgid", js_int(js_get(js_at(tilesets, 1), "firstgid")), 4)
+    test_assert_int("second tilecount", js_int(js_get(js_at(tilesets, 1), "tilecount")), 1)
+    -- Every number in the data points at a tile that exists.
+    for each l in 0..js_len(layers) {
+        pilot data = js_get(js_at(layers, l), "data")
+        for each i in 0..js_len(data) {
+            test_assert("gid in range", js_int(js_at(data, i)) <= 4)
+        }
+    }
+    js_free(map)
+    sprite_free(s)
+}
+
+task a_map_and_its_tilesets_are_written_side_by_side() -> void {
+    pilot s = tiled_sprite()
+    pilot target = testkit_temp_path("level.tmj")
+    pilot files = export_tiled(s, 0, target)
+    test_assert_int("status", io_status, 0)
+    test_assert_int("files", files.length(), 3)
+    pilot map = parse_text(read_text(files[0]))
+    -- Each tileset's picture is where the map says, and is that tileset.
+    for each index in 0..2 {
+        pilot file = files[index + 1]
+        pilot named = js_text(js_get(js_at(js_get(map, "tilesets"), index), "image"))
+        test_assert("named {named}", file.ends_with("/" + named))
+        pilot bytes = io_read_file(file)
+        pilot img = png_decode(bytes)
+        bytes.release()
+        pilot want = tileset_image(hp_get(sprite_tilesets(s), index))
+        test_assert("picture {named}", img_equal(img, want))
+        img_free(img)
+        img_free(want)
+        testkit_cleanup(file)
+    }
+    js_free(map)
+    testkit_cleanup(target)
+
+    pilot csv = testkit_temp_path("level.csv")
+    pilot sheets = export_csv(s, 0, csv)
+    test_assert_int("csv status", io_status, 0)
+    test_assert_int("csv files", sheets.length(), 2)
+    test_assert("not the given path", not fs::exists(csv))
+    test_assert("ground first", read_text(sheets[0]).starts_with("0,1,1,0\n"))
+    for each i in 0..sheets.length() { testkit_cleanup(sheets[i]) }
+    sprite_free(s)
+}
+
+task maps_that_cannot_be_written_are_refused() -> void {
+    pilot plain = drawn_sprite()
+    pilot target = testkit_temp_path("none.tmj")
+    pilot files = export_tiled(plain, 0, target)
+    test_assert_int("tiled refused", io_status, 0 - IOE_UNSUPPORTED)
+    test_assert_int("nothing written", files.length(), 0)
+    pilot sheets = export_csv(plain, 0, target)
+    test_assert_int("csv refused", io_status, 0 - IOE_UNSUPPORTED)
+    test_assert_int("no sheets", sheets.length(), 0)
+    test_assert("no file", not fs::exists(target))
+    sprite_free(plain)
+    pilot s = tiled_sprite()
+    pilot text = tiled_map(s, 5, names_by_tileset(s))
+    test_assert_int("no frame 6", io_status, 0 - IOE_UNSUPPORTED)
+    test_assert_word("no text", text, "")
+    sprite_free(s)
+    test_assert_word("file part", file_part("My tiles/1"), "My_tiles_1")
+    test_assert_word("empty", file_part(""), "unnamed")
+    test_assert_word("one character, one mark", file_part("é∑x"), "__x")
+}
+
+-- Whether two files hold the same bytes.
+task same_bytes(a: word, b: word) -> bool {
+    pilot x = io_read_file(a)
+    pilot y = io_read_file(b)
+    pilot mut same = x.length() == y.length()
+    if same {
+        for each i in 0..x.length() {
+            if x.byte_at(i) != y.byte_at(i) { same = false }
+        }
+    }
+    x.release()
+    y.release()
+    give back same
+}
+
+task same_picture(a: word, b: word) -> bool {
+    pilot x = io_read_file(a)
+    pilot y = io_read_file(b)
+    pilot p = png_decode(x)
+    pilot q = png_decode(y)
+    pilot same = img_equal(p, q)
+    img_free(p)
+    img_free(q)
+    x.release()
+    y.release()
+    give back same
+}
+
+-- The files the Rust ACMS writes for the same sprite, byte for byte.
+task the_files_are_the_ones_acms_writes() -> void {
+    pilot s = tiled_sprite()
+    -- In a folder of their own, so the names inside the map are the sample's.
+    pilot dir = testkit_temp_path("tiled-samples")
+    fs::make_dir(dir)
+    pilot files = export_tiled(s, 0, dir + "/level.tmj")
+    pilot csv = dir + "/level.csv"
+    pilot sheets = export_csv(s, 0, csv)
+    for each i in 0..sheets.length() { files.push(sheets[i]) }
+    pilot samples = ["level.tmj", "level_Ground_1.png", "level_Props_2.png", "level_Ground_2.csv", "level_Props_3.csv"]
+    test_assert_int("files", files.length(), samples.length())
+    for each i in 0..files.length() {
+        pilot name = samples[i]
+        test_assert("named {name}", files[i] == dir + "/" + name)
+        pilot sample = "tests/samples/tiled/" + name
+        if name.ends_with(".png") {
+            -- The pictures only need to be the same pictures: PNG encoders compress differently.
+            test_assert("same picture as {name}", same_picture(files[i], sample))
+        } else {
+            test_assert("same as {name}", same_bytes(files[i], sample))
+        }
+        testkit_cleanup(files[i])
+    }
+    fs::result_release(fs::rmdir_checked(dir))
+    test_assert("folder removed", not fs::exists(dir))
+    sprite_free(s)
+}
+
+task main() {
+    a_tileset_is_exported_as_a_picture_of_its_tiles()
+    a_tilemap_is_written_as_csv()
+    the_tiled_map_has_what_tiled_needs()
+    a_map_and_its_tilesets_are_written_side_by_side()
+    maps_that_cannot_be_written_are_refused()
+    the_files_are_the_ones_acms_writes()
+}

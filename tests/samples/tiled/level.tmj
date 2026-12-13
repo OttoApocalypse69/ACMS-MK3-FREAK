@@ -1,0 +1,95 @@
+{
+  "compressionlevel": -1,
+  "height": 3,
+  "infinite": false,
+  "layers": [
+    {
+      "data": [
+        1,
+        2,
+        2,
+        1,
+        0,
+        0,
+        3,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "height": 3,
+      "id": 1,
+      "name": "Ground",
+      "opacity": 1.0,
+      "type": "tilelayer",
+      "visible": true,
+      "width": 4,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "data": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        4,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "height": 3,
+      "id": 2,
+      "name": "Props",
+      "opacity": 0.5019607843137255,
+      "type": "tilelayer",
+      "visible": true,
+      "width": 4,
+      "x": 0,
+      "y": 0
+    }
+  ],
+  "nextlayerid": 3,
+  "nextobjectid": 1,
+  "orientation": "orthogonal",
+  "renderorder": "right-down",
+  "tiledversion": "1.10.2",
+  "tileheight": 4,
+  "tilesets": [
+    {
+      "columns": 2,
+      "firstgid": 1,
+      "image": "level_Ground_1.png",
+      "imageheight": 8,
+      "imagewidth": 8,
+      "margin": 0,
+      "name": "Ground",
+      "spacing": 0,
+      "tilecount": 3,
+      "tileheight": 4,
+      "tilewidth": 4
+    },
+    {
+      "columns": 1,
+      "firstgid": 4,
+      "image": "level_Props_2.png",
+      "imageheight": 4,
+      "imagewidth": 4,
+      "margin": 0,
+      "name": "Props",
+      "spacing": 0,
+      "tilecount": 1,
+      "tileheight": 4,
+      "tilewidth": 4
+    }
+  ],
+  "tilewidth": 4,
+  "type": "map",
+  "version": "1.10",
+  "width": 4
+}
