@@ -2,12 +2,13 @@
 use std::test::{test_assert, test_assert_int, test_assert_word}
 use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_free, hp_clone, hp_with_capacity}
 use self::geom::{Rect, rect, rect_text, rect_is_empty, rect_empty}
-use self::palette::{pal_clone, pal_equal, pal_from_colors, pal_push_ramp}
+use self::palette::{pal_default, pal_clone, pal_equal, pal_from_colors, pal_push_ramp}
 use self::compositor::{compose}
+use self::selection::{mask_none, mask_empty, mask_full, mask_from_rect, mask_bounds}
 use self::image::{Image, img_new, img_filled, img_free, img_get, img_set, img_equal}
-use self::layer::{Slot, slot, slot_eq, BLEND_NORMAL, BLEND_MULTIPLY, BLEND_SCREEN, BLEND_ADD, SYM_RADIAL, layer_id, layer_name, layer_opacity, layer_blend, layer_locked, layer_alpha_lock, layer_collapsed, layer_child_count, layer_child, layer_ref_rect, layer_has_pixels, layer_is_reference, layer_is_group, layer_visible, walk_len, walk_layer, props_set_image, props_opacity, props_blend, props_locked, props_alpha_lock, props_set_visible, props_set_name, props_clear_image, props_set_ref}
-use self::sprite::{SE_UNKNOWN_LAYER, SE_SIZE_MISMATCH, SE_INVALID_SLOT, SE_NOT_A_GROUP, SE_LAST_LAYER, SE_INTO_ITSELF, SE_LAYER_LOCKED, SE_NOT_AN_IMAGE_LAYER, SE_NOTHING_BELOW, SE_EMPTY_IMAGE, sp_err_a, sprite_layers, sprite_pixel, sprite_palette, sprite_symmetry, sprite_symmetry_count, sprite_fitted, sprite_check_drawable, sprite_new, sprite_clone, sprite_free, sprite_equal, sprite_layer, sprite_slot_of, sprite_walk, sprite_cel, sprite_cel_count, sprite_read_region, cel_rect}
-use self::document::{OP_OVERHEAD, doc_new, doc_sprite, doc_begin, doc_end, doc_end_merging, doc_undo, doc_redo, doc_can_undo, doc_can_redo, doc_history_len, doc_history_name, doc_history_cursor, doc_jump_to, doc_revision, doc_history_bytes, doc_set_history_limit, doc_take_damage, doc_add_damage, doc_active_layer, doc_active_frame, doc_set_active_layer, doc_set_active_frame, doc_begin_group, doc_end_group, doc_abort_group, doc_in_group, doc_replay_begin, doc_replay_show, doc_replay_end, doc_layer_props, doc_set_group_collapsed, doc_set_symmetry, tx_set_pixels, tx_add_layer, tx_add_frame, tx_update_layer, tx_remove_layer, tx_duplicate_layer, tx_move_layer, tx_merge_down, tx_flatten, tx_set_palette, tx_add_reference_layer, tx_resize_canvas, tx_scale_sprite}
+use self::layer::{layer_image, layer_empty_group, Slot, slot, slot_eq, BLEND_NORMAL, BLEND_MULTIPLY, BLEND_SCREEN, BLEND_ADD, SYM_RADIAL, layer_id, layer_name, layer_opacity, layer_blend, layer_locked, layer_alpha_lock, layer_collapsed, layer_child_count, layer_child, layer_ref_rect, layer_has_pixels, layer_is_reference, layer_is_group, layer_visible, walk_len, walk_layer, props_set_image, props_opacity, props_blend, props_locked, props_alpha_lock, props_set_visible, props_set_name, props_clear_image, props_set_ref}
+use self::sprite::{SE_UNKNOWN_FRAME, SE_LAST_FRAME, SE_INVALID_TAG, SE_UNKNOWN_TAG, SE_INVALID_SIZE, SE_TOO_DEEP, SE_TOO_MANY, TOO_MANY_LAYERS, TOO_MANY_FRAMES, TOO_MANY_TILESETS, MAX_LAYERS, MAX_FRAMES, MAX_TILESETS, MAX_GROUP_DEPTH, MAX_FRAME_MS, DEFAULT_FRAME_MS, DIR_FORWARD, DIR_PINGPONG, CL_PX, sp_err_b, tag_new, tag_from, tag_to, tag_clone, tag_equal, tag_set_direction, cel_x, sprite_tags, sprite_frame_count, sprite_frame_duration, sprite_linked_frames, sprite_link_groups, sprite_bounds, sprite_has_selection, sprite_is_selected, sprite_selection, sprite_from_parts, SE_UNKNOWN_LAYER, SE_SIZE_MISMATCH, SE_INVALID_SLOT, SE_NOT_A_GROUP, SE_LAST_LAYER, SE_INTO_ITSELF, SE_LAYER_LOCKED, SE_NOT_AN_IMAGE_LAYER, SE_NOTHING_BELOW, SE_EMPTY_IMAGE, sp_err_a, sprite_layers, sprite_pixel, sprite_palette, sprite_symmetry, sprite_symmetry_count, sprite_fitted, sprite_check_drawable, sprite_new, sprite_clone, sprite_free, sprite_equal, sprite_layer, sprite_slot_of, sprite_walk, sprite_cel, sprite_cel_count, sprite_read_region, cel_rect}
+use self::document::{OP_OVERHEAD, LAYER_BYTES, tx_set_frame_duration, tx_add_tag, tx_set_tag, tx_remove_tag, tx_remove_frame, tx_move_frame, tx_move_cel, tx_link_cels, tx_unlink_cel, tx_set_selection, tx_add_tileset, doc_new, doc_sprite, doc_begin, doc_end, doc_end_merging, doc_undo, doc_redo, doc_can_undo, doc_can_redo, doc_history_len, doc_history_name, doc_history_cursor, doc_jump_to, doc_revision, doc_history_bytes, doc_set_history_limit, doc_take_damage, doc_add_damage, doc_active_layer, doc_active_frame, doc_set_active_layer, doc_set_active_frame, doc_begin_group, doc_end_group, doc_abort_group, doc_in_group, doc_replay_begin, doc_replay_show, doc_replay_end, doc_layer_props, doc_set_group_collapsed, doc_set_symmetry, tx_set_pixels, tx_add_layer, tx_add_frame, tx_update_layer, tx_remove_layer, tx_duplicate_layer, tx_move_layer, tx_merge_down, tx_flatten, tx_set_palette, tx_add_reference_layer, tx_resize_canvas, tx_scale_sprite}
 
 pilot RED = 0xFF0000FF
 pilot BLUE = 0x0000FFFF
@@ -77,13 +78,13 @@ task set_opacity(d: int, opacity: int) -> void {
     doc_end_merging(d, "Layer Opacity", 7, tx_update_layer(d, L1, props))
 }
 
--- check_undo_redo, in two halves around the edit: cu_begin opens the transaction and
+-- check_undo_redo and undoes_exactly, in two halves around the edit: cu_begin opens the transaction and
 -- remembers the sprite; cu_end closes it as "Edit" and checks that it was exactly one
 -- step that undo takes back and redo brings back exactly. Gives back the edit's result.
 task cu_begin(d: int) -> int {
     pilot saved = hp_new(2, 0)
     hp_set(saved, 0, sprite_clone(doc_sprite(d)))
-    hp_set(saved, 1, doc_history_len(d))
+    hp_set(saved, 1, doc_history_cursor(d))
     doc_begin(d)
     give back saved
 }
@@ -94,7 +95,7 @@ task cu_end(d: int, saved: int, label: word, r: int) -> int {
     pilot before = hp_get(saved, 0)
     pilot after = sprite_clone(doc_sprite(d))
     test_assert("{label}: the edit changed something", not sprite_equal(before, after))
-    test_assert_int("{label}: one undo step", hp_get(saved, 1) + 1, doc_history_len(d))
+    test_assert_int("{label}: one undo step", hp_get(saved, 1) + 1, doc_history_cursor(d))
     test_assert("{label}: undo", doc_undo(d))
     test_assert("{label}: undo restores", sprite_equal(doc_sprite(d), before))
     test_assert("{label}: redo", doc_redo(d))
@@ -930,6 +931,580 @@ task pictures_are_fitted_inside_the_canvas() -> void {
     check_rect("thin", rect(0, 3, 8, 1), sprite_fitted(s, 1000, 1))
 }
 
+-- A document with three frames, each holding a 1x1 red pixel at x = its frame number, the
+-- second frame shown for 40 ms, and a tag over frames 1 to 2.
+task animated() -> int {
+    pilot d = document()
+    pilot red = img_filled(1, 1, RED)
+    doc_begin(d)
+    pilot mut r = tx_add_frame(d, 1, -1)
+    if r >= 0 { r = tx_add_frame(d, 2, -1) }
+    for each frame in 0..3 {
+        if r >= 0 { r = tx_set_pixels(d, L1, frame, rect(frame, 0, 1, 1), red) }
+    }
+    if r >= 0 { r = tx_set_frame_duration(d, 1, 40) }
+    if r >= 0 { r = tx_add_tag(d, tag("Walk", 1, 2)) }
+    test_assert("animated", doc_end(d, "Setup", r) >= 0)
+    img_free(red)
+    give back d
+}
+
+task tag(name: word, from: int, to: int) -> int {
+    give back tag_new(name, from, to, DIR_FORWARD, BLUE)
+}
+
+-- Where the red pixel of each frame is: the x of its cel, or "-" for none.
+task frame_marks(d: int) -> word {
+    pilot s = doc_sprite(d)
+    pilot mut text = ""
+    for each frame in 0..sprite_frame_count(s) {
+        if frame > 0 { text = text + "," }
+        pilot c = sprite_cel(s, L1, frame)
+        if c == 0 { text = text + "-" } else { text = text + word_from_int(cel_x(c)) }
+    }
+    give back text
+}
+
+task tag_spans(d: int) -> word {
+    pilot tags = sprite_tags(doc_sprite(d))
+    pilot mut text = ""
+    for each i in 0..hp_len(tags) {
+        if i > 0 { text = text + " " }
+        pilot t = hp_get(tags, i)
+        text = text + word_from_int(tag_from(t)) + "-" + word_from_int(tag_to(t))
+    }
+    give back text
+}
+
+task frames_text(v: int) -> word {
+    pilot mut text = ""
+    for each i in 0..hp_len(v) {
+        if i > 0 { text = text + "," }
+        text = text + word_from_int(hp_get(v, i))
+    }
+    hp_free(v)
+    give back text
+}
+
+task linked(d: int, layer: int, frame: int) -> word {
+    give back frames_text(sprite_linked_frames(doc_sprite(d), layer, frame))
+}
+
+task duration(d: int, frame: int) -> int {
+    give back sprite_frame_duration(doc_sprite(d), frame)
+}
+
+task one(d: int, name: word, r: int) -> int {
+    give back doc_end(d, name, r)
+}
+
+task paint_frame(d: int, layer: int, frame: int, r: Rect, color: int) -> void {
+    pilot pixels = img_filled(r.w, r.h, color)
+    doc_begin(d)
+    test_assert("paint frame {frame}", doc_end(d, "Paint", tx_set_pixels(d, layer, frame, r, pixels)) >= 0)
+    img_free(pixels)
+}
+
+task frames_are_added_empty_or_as_a_copy() -> void {
+    pilot d = animated()
+    pilot mut cu = cu_begin(d)
+    cu_end(d, cu, "add empty", tx_add_frame(d, 1, -1))
+    test_assert_word("marks", "0,-,1,2", frame_marks(d))
+    test_assert_int("default duration", DEFAULT_FRAME_MS, duration(d, 1))
+    -- Put before the tag, the frame pushes it along.
+    test_assert_word("tag pushed", "2-3", tag_spans(d))
+    -- A copy takes the cels and the duration; inside a tag it makes the tag longer.
+    cu = cu_begin(d)
+    cu_end(d, cu, "add copy", tx_add_frame(d, 3, 2))
+    test_assert_word("copied marks", "0,-,1,1,2", frame_marks(d))
+    test_assert_int("copied duration", 40, duration(d, 3))
+    test_assert_word("tag longer", "2-4", tag_spans(d))
+    -- The copy is a cel of its own.
+    paint(d, "Paint", rect(7, 7, 1, 1), BLUE)
+    test_assert_int("frame 0 blue", BLUE, pixel(d, L1, 0, 7, 7))
+    paint_frame(d, L1, 3, rect(9, 9, 1, 1), BLUE)
+    test_assert_int("source untouched", 0, pixel(d, L1, 2, 9, 9))
+    -- At the very end, after the tag: the tag stays as it is.
+    cu = cu_begin(d)
+    cu_end(d, cu, "add last", tx_add_frame(d, 5, -1))
+    test_assert_word("tag stays", "2-4", tag_spans(d))
+    doc_begin(d)
+    test_assert_int("frame 9", -SE_UNKNOWN_FRAME, one(d, "Add", tx_add_frame(d, 9, -1)))
+    test_assert_int("frame 9 err", 9, sp_err_a)
+    doc_begin(d)
+    test_assert_int("copy of 9", -SE_UNKNOWN_FRAME, one(d, "Add", tx_add_frame(d, 0, 9)))
+    test_assert_int("copy of 9 err", 9, sp_err_a)
+}
+
+task frames_are_removed_with_their_cels_and_tags_follow() -> void {
+    pilot d = animated()
+    pilot mut cu = cu_begin(d)
+    cu_end(d, cu, "remove 0", tx_remove_frame(d, 0))
+    test_assert_word("marks", "1,2", frame_marks(d))
+    test_assert_word("tag", "0-1", tag_spans(d))
+    test_assert_int("duration", 40, duration(d, 0))
+    cu = cu_begin(d)
+    cu_end(d, cu, "remove 1", tx_remove_frame(d, 1))
+    test_assert_word("tag shorter", "0-0", tag_spans(d))
+    doc_begin(d)
+    test_assert_int("last frame", -SE_LAST_FRAME, one(d, "Remove", tx_remove_frame(d, 0)))
+    doc_begin(d)
+    test_assert_int("frame 4", -SE_UNKNOWN_FRAME, one(d, "Remove", tx_remove_frame(d, 4)))
+    test_assert_int("frame 4 err", 4, sp_err_a)
+    -- A tag that was only the removed frame goes with it.
+    pilot e = animated()
+    doc_begin(e)
+    one(e, "Tag", tx_add_tag(e, tag("Blink", 0, 0)))
+    cu = cu_begin(e)
+    cu_end(e, cu, "remove blink", tx_remove_frame(e, 0))
+    test_assert_word("blink gone", "0-1", tag_spans(e))
+}
+
+task the_active_frame_stays_on_a_frame_that_exists() -> void {
+    pilot d = animated()
+    test_assert("frame 2", doc_set_active_frame(d, 2))
+    test_assert("no frame 3", not doc_set_active_frame(d, 3))
+    test_assert_int("active 2", 2, doc_active_frame(d))
+    -- Showing another frame redraws everything, and is not an undo step.
+    doc_take_damage(d)
+    pilot steps = doc_history_len(d)
+    doc_set_active_frame(d, 1)
+    check_rect("all damaged", rect(0, 0, 16, 16), doc_take_damage(d))
+    test_assert_int("no step", steps, doc_history_len(d))
+    doc_set_active_frame(d, 2)
+    doc_begin(d)
+    one(d, "Remove", tx_remove_frame(d, 2))
+    test_assert_int("active 1", 1, doc_active_frame(d))
+    doc_undo(d)
+    test_assert_int("still 1", 1, doc_active_frame(d))
+}
+
+task frames_move_with_their_cels() -> void {
+    pilot d = animated()
+    pilot mut cu = cu_begin(d)
+    cu_end(d, cu, "move 0 2", tx_move_frame(d, 0, 2))
+    test_assert_word("marks", "1,2,0", frame_marks(d))
+    test_assert_int("duration", 40, duration(d, 0))
+    cu = cu_begin(d)
+    cu_end(d, cu, "move 2 1", tx_move_frame(d, 2, 1))
+    test_assert_word("marks again", "1,0,2", frame_marks(d))
+    -- Tags name places on the time axis, not frames.
+    test_assert_word("tag", "1-2", tag_spans(d))
+    pilot steps = doc_history_len(d)
+    doc_begin(d)
+    one(d, "Move", tx_move_frame(d, 1, 1))
+    test_assert_int("no step", steps, doc_history_len(d))
+    doc_begin(d)
+    test_assert_int("frame 3", -SE_UNKNOWN_FRAME, one(d, "Move", tx_move_frame(d, 0, 3)))
+    test_assert_int("frame 3 err", 3, sp_err_a)
+}
+
+task durations_are_clamped() -> void {
+    pilot d = animated()
+    pilot cu = cu_begin(d)
+    cu_end(d, cu, "duration", tx_set_frame_duration(d, 0, 250))
+    test_assert_int("250", 250, duration(d, 0))
+    doc_begin(d)
+    one(d, "Duration", tx_set_frame_duration(d, 0, 0))
+    test_assert_int("1", 1, duration(d, 0))
+    doc_begin(d)
+    one(d, "Duration", tx_set_frame_duration(d, 0, 4294967295))
+    test_assert_int("max", MAX_FRAME_MS, duration(d, 0))
+}
+
+task cels_are_moved_and_copied_between_frames_and_layers() -> void {
+    pilot d = animated()
+    pilot upper = add_layer(d, top(1), "Upper", false)
+    pilot mut cu = cu_begin(d)
+    cu_end(d, cu, "move cel", tx_move_cel(d, L1, 0, upper, 2, false))
+    test_assert("source empty", sprite_cel(doc_sprite(d), L1, 0) == 0)
+    test_assert_int("target red", RED, pixel(d, upper, 2, 0, 0))
+    -- A copy leaves the source, and replaces what the target held.
+    cu = cu_begin(d)
+    cu_end(d, cu, "copy cel", tx_move_cel(d, L1, 1, L1, 2, true))
+    test_assert_word("marks", "-,1,1", frame_marks(d))
+    pilot steps = doc_history_len(d)
+    doc_begin(d)
+    one(d, "Move", tx_move_cel(d, L1, 1, L1, 1, false))
+    test_assert_int("no step", steps, doc_history_len(d))
+    doc_begin(d)
+    test_assert_int("frame 7", -SE_UNKNOWN_FRAME, one(d, "Move", tx_move_cel(d, L1, 1, L1, 7, false)))
+    test_assert_int("frame 7 err", 7, sp_err_a)
+    lock(d, upper)
+    doc_begin(d)
+    test_assert_int("locked", -SE_LAYER_LOCKED, one(d, "Move", tx_move_cel(d, L1, 1, upper, 0, true)))
+    test_assert_int("locked id", upper, sp_err_a)
+}
+
+task linked_cels_change_together_and_undo_together() -> void {
+    pilot d = animated()
+    pilot frames = hp_with_capacity(1)
+    hp_push(frames, 2)
+    pilot mut cu = cu_begin(d)
+    cu_end(d, cu, "link", tx_link_cels(d, L1, 0, frames))
+    test_assert_word("marks", "0,1,0", frame_marks(d))
+    test_assert_word("linked 0", "0,2", linked(d, L1, 0))
+    test_assert_word("linked 2", "0,2", linked(d, L1, 2))
+    test_assert_word("linked 1", "", linked(d, L1, 1))
+    test_assert_word("groups", "1,2,0,2", frames_text(sprite_link_groups(doc_sprite(d))))
+    -- Drawing on either shows on both, and is still one undo step.
+    pilot before = sprite_clone(doc_sprite(d))
+    paint_frame(d, L1, 2, rect(5, 5, 2, 2), BLUE)
+    test_assert_int("both blue", BLUE, pixel(d, L1, 0, 6, 6))
+    test_assert_int("frame 1 clear", 0, pixel(d, L1, 1, 6, 6))
+    test_assert("one cel", sprite_cel(doc_sprite(d), L1, 0) == sprite_cel(doc_sprite(d), L1, 2))
+    doc_undo(d)
+    same("undone", d, before)
+    doc_redo(d)
+    -- Erasing everything empties both; undo brings both back.
+    pilot drawn = sprite_clone(doc_sprite(d))
+    pilot blank = img_new(16, 16)
+    doc_begin(d)
+    one(d, "Erase", tx_set_pixels(d, L1, 0, rect(0, 0, 16, 16), blank))
+    test_assert("both empty", sprite_cel(doc_sprite(d), L1, 0) == 0 and sprite_cel(doc_sprite(d), L1, 2) == 0)
+    doc_undo(d)
+    same("drawn", d, drawn)
+    -- Links follow their frames around.
+    cu = cu_begin(d)
+    cu_end(d, cu, "add frame", tx_add_frame(d, 0, -1))
+    test_assert_word("linked moved", "1,3", linked(d, L1, 1))
+    cu = cu_begin(d)
+    cu_end(d, cu, "move frame", tx_move_frame(d, 3, 0))
+    test_assert_word("linked moved back", "0,2", linked(d, L1, 0))
+    -- With one of the two gone, the other is an ordinary cel again.
+    cu = cu_begin(d)
+    cu_end(d, cu, "remove frame", tx_remove_frame(d, 0))
+    test_assert_word("no groups", "", frames_text(sprite_link_groups(doc_sprite(d))))
+}
+
+task cels_are_linked_in_groups_and_unlinked_one_by_one() -> void {
+    pilot d = animated()
+    pilot frames = hp_with_capacity(2)
+    hp_push(frames, 0)
+    hp_push(frames, 2)
+    doc_begin(d)
+    one(d, "Link", tx_link_cels(d, L1, 1, frames))
+    test_assert_word("marks", "1,1,1", frame_marks(d))
+    test_assert_word("all linked", "0,1,2", linked(d, L1, 0))
+    pilot mut cu = cu_begin(d)
+    cu_end(d, cu, "unlink 0", tx_unlink_cel(d, L1, 0))
+    test_assert_word("rest linked", "1,2", linked(d, L1, 1))
+    -- It kept its pixels, and is on its own now.
+    paint_frame(d, L1, 0, rect(9, 9, 1, 1), BLUE)
+    test_assert_word("marks kept", "1,1,1", frame_marks(d))
+    test_assert_int("own", 0, pixel(d, L1, 1, 9, 9))
+    cu = cu_begin(d)
+    cu_end(d, cu, "unlink 2", tx_unlink_cel(d, L1, 2))
+    test_assert_word("no groups", "", frames_text(sprite_link_groups(doc_sprite(d))))
+    -- Unlinking what is not linked is nothing.
+    pilot steps = doc_history_len(d)
+    doc_begin(d)
+    one(d, "Unlink", tx_unlink_cel(d, L1, 2))
+    test_assert_int("no step", steps, doc_history_len(d))
+    -- An empty cel can be linked, and joins in when the other is drawn on.
+    pilot e = animated()
+    doc_begin(e)
+    one(e, "Add", tx_add_frame(e, 3, -1))
+    pilot first = hp_with_capacity(1)
+    hp_push(first, 0)
+    doc_begin(e)
+    one(e, "Link", tx_link_cels(e, L1, 3, first))
+    test_assert_word("empty linked", "-,1,2,-", frame_marks(e))
+    paint_frame(e, L1, 3, rect(4, 0, 1, 1), RED)
+    test_assert_word("joined", "4,1,2,4", frame_marks(e))
+}
+
+task moving_a_cel_onto_one_it_is_linked_with_keeps_both() -> void {
+    pilot d = animated()
+    pilot frames = hp_with_capacity(1)
+    hp_push(frames, 2)
+    doc_begin(d)
+    one(d, "Link", tx_link_cels(d, L1, 0, frames))
+    doc_begin(d)
+    one(d, "Move", tx_move_cel(d, L1, 0, L1, 2, false))
+    test_assert_word("both kept", "0,1,0", frame_marks(d))
+}
+
+task tags_are_added_changed_and_removed() -> void {
+    pilot d = animated()
+    pilot mut cu = cu_begin(d)
+    pilot index = cu_end(d, cu, "add tag", tx_add_tag(d, tag("Idle", 0, 0)))
+    test_assert_int("index", 1, index)
+    pilot edited = tag("Run", 0, 2)
+    tag_set_direction(edited, DIR_PINGPONG)
+    cu = cu_begin(d)
+    cu_end(d, cu, "set tag", tx_set_tag(d, 1, tag_clone(edited)))
+    test_assert("edited", tag_equal(hp_get(sprite_tags(doc_sprite(d)), 1), edited))
+    cu = cu_begin(d)
+    cu_end(d, cu, "remove tag", tx_remove_tag(d, 0))
+    test_assert_int("one tag", 1, hp_len(sprite_tags(doc_sprite(d))))
+    test_assert("only edited", tag_equal(hp_get(sprite_tags(doc_sprite(d)), 0), edited))
+    doc_begin(d)
+    test_assert_int("backwards", -SE_INVALID_TAG, one(d, "Tag", tx_add_tag(d, tag("Backwards", 2, 1))))
+    doc_begin(d)
+    test_assert_int("too far", -SE_INVALID_TAG, one(d, "Tag", tx_add_tag(d, tag("Too far", 1, 3))))
+    doc_begin(d)
+    test_assert_int("set backwards", -SE_INVALID_TAG, one(d, "Tag", tx_set_tag(d, 0, tag("Backwards", 2, 1))))
+    doc_begin(d)
+    test_assert_int("set too far", -SE_INVALID_TAG, one(d, "Tag", tx_set_tag(d, 0, tag("Too far", 1, 3))))
+    doc_begin(d)
+    test_assert_int("remove 5", -SE_UNKNOWN_TAG, one(d, "Tag", tx_remove_tag(d, 5)))
+    test_assert_int("remove 5 err", 5, sp_err_a)
+    doc_begin(d)
+    test_assert_int("set 5", -SE_UNKNOWN_TAG, one(d, "Tag", tx_set_tag(d, 5, tag("x", 0, 0))))
+}
+
+task layer_operations_reach_every_frame() -> void {
+    pilot d = animated()
+    pilot upper = add_layer(d, top(1), "Upper", false)
+    paint_frame(d, upper, 1, rect(8, 8, 1, 1), BLUE)
+    pilot pictures = hp_with_capacity(3)
+    for each frame in 0..3 {
+        pilot img = compose(doc_sprite(d), frame)
+        hp_push(pictures, img.px)
+    }
+    pilot mut cu = cu_begin(d)
+    cu_end(d, cu, "merge", tx_merge_down(d, upper))
+    test_assert_int("merged", BLUE, pixel(d, L1, 1, 8, 8))
+    doc_undo(d)
+    cu = cu_begin(d)
+    pilot flat = cu_end(d, cu, "flatten", tx_flatten(d))
+    for each frame in 0..3 {
+        looks_same_frame("frame {frame}", d, frame, Image { w: 16, h: 16, px: hp_get(pictures, frame) })
+    }
+    test_assert_int("flat red", RED, pixel(d, flat, 2, 2, 0))
+    doc_undo(d)
+    -- Deleting a layer and bringing it back restores its cels in every frame.
+    cu = cu_begin(d)
+    cu_end(d, cu, "remove", tx_remove_layer(d, L1))
+    cu = cu_begin(d)
+    pilot twin = cu_end(d, cu, "duplicate", tx_duplicate_layer(d, upper))
+    test_assert_int("copy blue", BLUE, pixel(d, twin, 1, 8, 8))
+}
+
+task looks_same_frame(label: word, d: int, frame: int, look: Image) -> void {
+    pilot now = compose(doc_sprite(d), frame)
+    test_assert(label, img_equal(now, look))
+    img_free(now)
+}
+
+-- Canvas tests: 8x8 with a red 2x2 block at (5, 5) and that block selected.
+task canvas_document() -> int {
+    pilot d = doc_new(sprite_new(8, 8))
+    pilot block = img_filled(2, 2, RED)
+    doc_begin(d)
+    pilot mut r = tx_set_pixels(d, L1, 0, rect(5, 5, 2, 2), block)
+    if r >= 0 { r = tx_set_selection(d, mask_from_rect(8, 8, rect(5, 5, 2, 2))) }
+    test_assert("canvas setup", doc_end(d, "Paint", r) >= 0)
+    img_free(block)
+    give back d
+}
+
+task cel_rect_of(d: int, frame: int) -> Rect {
+    give back cel_rect(sprite_cel(doc_sprite(d), L1, frame))
+}
+
+task selection_changes_are_undo_steps_and_must_fit_the_canvas() -> void {
+    pilot d = canvas_document()
+    pilot mut cu = cu_begin(d)
+    cu_end(d, cu, "deselect", tx_set_selection(d, mask_none()))
+    test_assert("none", not sprite_has_selection(doc_sprite(d)))
+    test_assert("all selected", sprite_is_selected(doc_sprite(d), 0, 0))
+    -- An empty mask is the same as no selection, and so not a change here.
+    pilot steps = doc_history_len(d)
+    doc_begin(d)
+    one(d, "Empty", tx_set_selection(d, mask_empty(8, 8)))
+    test_assert_int("no step", steps, doc_history_len(d))
+    doc_begin(d)
+    test_assert_int("wrong size", -SE_SIZE_MISMATCH, one(d, "Wrong", tx_set_selection(d, mask_full(4, 4))))
+    cu = cu_begin(d)
+    cu_end(d, cu, "select", tx_set_selection(d, mask_from_rect(8, 8, rect(0, 0, 2, 2))))
+    test_assert("selected", sprite_is_selected(doc_sprite(d), 1, 1) and not sprite_is_selected(doc_sprite(d), 5, 5))
+}
+
+task resizing_the_canvas_shifts_and_clips_and_drops_the_selection() -> void {
+    pilot d = canvas_document()
+    -- Grow to the left and top by 4: everything moves 4 right and down.
+    pilot mut cu = cu_begin(d)
+    cu_end(d, cu, "grow", tx_resize_canvas(d, 12, 12, 4, 4))
+    check_rect("bounds", rect(0, 0, 12, 12), sprite_bounds(doc_sprite(d)))
+    check_rect("cel", rect(9, 9, 2, 2), cel_rect_of(d, 0))
+    test_assert("no selection", not sprite_has_selection(doc_sprite(d)))
+    check_rect("damage", rect(0, 0, 12, 12), doc_take_damage(d))
+    -- Shrink so that only one column of the block is left.
+    cu = cu_begin(d)
+    cu_end(d, cu, "shrink", tx_resize_canvas(d, 10, 12, 0, 0))
+    check_rect("one column", rect(9, 9, 1, 2), cel_rect_of(d, 0))
+    -- Undoing all the way brings back the cut-off pixels and the selection.
+    pilot mut undoing = true
+    while undoing { undoing = doc_undo(d) }
+    doc_jump_to(d, 1)
+    check_rect("block back", rect(5, 5, 2, 2), cel_rect_of(d, 0))
+    test_assert("selection back", sprite_has_selection(doc_sprite(d)))
+    doc_begin(d)
+    test_assert_int("bad size", -SE_INVALID_SIZE, one(d, "Bad", tx_resize_canvas(d, 0, 5, 0, 0)))
+    test_assert_int("bad w", 0, sp_err_a)
+    test_assert_int("bad h", 5, sp_err_b)
+    -- The same size and no shift is not a change.
+    doc_begin(d)
+    one(d, "Deselect", tx_set_selection(d, mask_none()))
+    pilot steps = doc_history_len(d)
+    doc_begin(d)
+    one(d, "Same", tx_resize_canvas(d, 8, 8, 0, 0))
+    test_assert_int("no step", steps, doc_history_len(d))
+}
+
+task cropping_to_the_selection_is_a_resize_to_its_bounds() -> void {
+    pilot d = canvas_document()
+    pilot b = mask_bounds(sprite_selection(doc_sprite(d)))
+    pilot cu = cu_begin(d)
+    cu_end(d, cu, "crop", tx_resize_canvas(d, b.w, b.h, -b.x, -b.y))
+    check_rect("bounds", rect(0, 0, 2, 2), sprite_bounds(doc_sprite(d)))
+    check_rect("cel", rect(0, 0, 2, 2), cel_rect_of(d, 0))
+}
+
+task scaling_the_sprite_scales_positions_too() -> void {
+    pilot d = canvas_document()
+    pilot mut cu = cu_begin(d)
+    cu_end(d, cu, "scale up", tx_scale_sprite(d, 16, 16))
+    check_rect("bounds", rect(0, 0, 16, 16), sprite_bounds(doc_sprite(d)))
+    check_rect("cel", rect(10, 10, 4, 4), cel_rect_of(d, 0))
+    cu = cu_begin(d)
+    cu_end(d, cu, "scale down", tx_scale_sprite(d, 8, 4))
+    check_rect("cel down", rect(5, 3, 2, 1), cel_rect_of(d, 0))
+    doc_begin(d)
+    test_assert_int("bad", -SE_INVALID_SIZE, one(d, "Bad", tx_scale_sprite(d, 5000, 5)))
+    test_assert_int("bad w", 5000, sp_err_a)
+}
+
+task groups_cannot_be_put_inside_one_another_too_deep() -> void {
+    pilot d = doc_new(sprite_new(4, 4))
+    pilot mut parent = 0
+    pilot groups = hp_with_capacity(MAX_GROUP_DEPTH + 1)
+    for each i in 0..(MAX_GROUP_DEPTH + 1) {
+        pilot group = add_layer(d, slot(parent, 0), "G", true)
+        test_assert("group {i}", group > 0)
+        hp_push(groups, group)
+        parent = group
+    }
+    -- The deepest group is at the deepest level: nothing more fits inside it.
+    test_assert_int("too deep", -SE_TOO_DEEP, add_layer(d, slot(parent, 0), "X", false))
+    -- A group with groups inside it cannot be moved where they would end up too deep.
+    test_assert("moved", try_move(d, hp_get(groups, 0), slot(hp_get(groups, 1), 0)) < 0)
+    test_assert("nest", try_move(d, hp_get(groups, 1), slot(hp_get(groups, MAX_GROUP_DEPTH), 0)) < 0)
+    test_assert("to top", try_move(d, hp_get(groups, MAX_GROUP_DEPTH), top(0)) >= 0)
+}
+
+task copying_groups_into_themselves_cannot_double_the_layers_without_end() -> void {
+    pilot d = doc_new(sprite_new(4, 4))
+    pilot group = add_layer(d, top(1), "G", true)
+    -- Copy the group and put the copy inside it, again and again: twice the layers each
+    -- time, until the limit says no.
+    pilot mut refused = 0
+    for each i in 0..20 {
+        if refused == 0 {
+            doc_begin(d)
+            pilot mut r = tx_duplicate_layer(d, group)
+            if r >= 0 { r = tx_move_layer(d, r, slot(group, 0)) }
+            r = doc_end(d, "Double", r)
+            if r < 0 { refused = r }
+        }
+    }
+    test_assert_int("too many", -SE_TOO_MANY, refused)
+    test_assert_int("layers", TOO_MANY_LAYERS, sp_err_a)
+    test_assert_int("limit", MAX_LAYERS, sp_err_b)
+    pilot walk = sprite_walk(doc_sprite(d))
+    test_assert("within", walk_len(walk) <= MAX_LAYERS)
+    hp_free(walk)
+}
+
+task frames_tags_slices_and_tilesets_stop_at_their_limits() -> void {
+    pilot d = doc_new(sprite_new(4, 4))
+    doc_begin(d)
+    pilot mut r = 0
+    for each i in 0..MAX_FRAMES {
+        if r >= 0 { r = tx_add_frame(d, 0, -1) }
+    }
+    test_assert_int("frames", -SE_TOO_MANY, doc_end(d, "Frames", r))
+    test_assert_int("frames what", TOO_MANY_FRAMES, sp_err_a)
+    doc_begin(d)
+    r = 0
+    for each i in 0..(MAX_TILESETS + 1) {
+        if r >= 0 { r = tx_add_tileset(d, "T", 4, 4) }
+    }
+    test_assert_int("tilesets", -SE_TOO_MANY, doc_end(d, "Sets", r))
+    test_assert_int("tilesets what", TOO_MANY_TILESETS, sp_err_a)
+}
+
+task the_layers_a_change_inserts_are_all_counted() -> void {
+    pilot d = doc_new(sprite_new(4, 4))
+    pilot group = add_layer(d, top(1), "G", true)
+    doc_begin(d)
+    pilot mut r = 0
+    for each index in 0..50 {
+        if r >= 0 { r = tx_add_layer(d, slot(group, index), "a long name for a layer", false) }
+    }
+    test_assert("filled", doc_end(d, "Fill", r) >= 0)
+    pilot before = doc_history_bytes(d)
+    doc_begin(d)
+    one(d, "Copy", tx_duplicate_layer(d, group))
+    -- 51 layers came in with the copy, each with its name.
+    test_assert("counted", doc_history_bytes(d) - before > 51 * LAYER_BYTES)
+}
+
+-- A sprite whose 51 frames all show one shared picture: the first drawn, the rest copies.
+task copied_frames() -> int {
+    pilot d = doc_new(sprite_new(64, 64))
+    pilot block = img_filled(32, 32, WHITE)
+    doc_begin(d)
+    pilot mut r = tx_set_pixels(d, L1, 0, rect(8, 8, 32, 32), block)
+    for each at in 1..51 {
+        if r >= 0 { r = tx_add_frame(d, at, 0) }
+    }
+    test_assert("drawn", doc_end(d, "Draw", r) >= 0)
+    img_free(block)
+    give back d
+}
+
+task shared_everywhere(d: int) -> bool {
+    pilot s = doc_sprite(d)
+    pilot first = hp_get(sprite_cel(s, L1, 0), CL_PX)
+    for each frame in 1..51 {
+        if hp_get(sprite_cel(s, L1, frame), CL_PX) != first { give back false }
+    }
+    give back true
+}
+
+task resizing_and_scaling_keep_shared_pictures_shared() -> void {
+    pilot d = copied_frames()
+    test_assert("shared", shared_everywhere(d))
+    pilot before = doc_history_bytes(d)
+    doc_begin(d)
+    one(d, "Canvas", tx_resize_canvas(d, 48, 48, -4, -4))
+    test_assert("still shared", shared_everywhere(d))
+    -- The change holds the picture once before and once after, not 51 times.
+    pilot picture = 32 * 32 * 4
+    test_assert("held once", doc_history_bytes(d) - before < 4 * picture)
+    doc_begin(d)
+    one(d, "Scale", tx_scale_sprite(d, 96, 96))
+    test_assert("shared after scaling", shared_everywhere(d))
+    -- The block, at (4, 4) after the resize, is twice as large and twice as far in.
+    check_rect("scaled", rect(8, 8, 64, 64), cel_rect_of(d, 50))
+}
+
+task a_layer_can_still_be_moved_when_the_sprite_has_all_it_can() -> void {
+    pilot layers = hp_with_capacity(MAX_LAYERS)
+    for each id in 1..MAX_LAYERS { hp_push(layers, layer_image(id, "L")) }
+    hp_push(layers, layer_empty_group(MAX_LAYERS, "G"))
+    pilot s = sprite_from_parts(4, 4, pal_default(), layers, hp_new(1, 100), 0)
+    test_assert("full sprite", s > 0)
+    pilot d = doc_new(s)
+    test_assert("move", try_move(d, 1, slot(MAX_LAYERS, 0)) >= 0)
+    -- Adding is what the limit stops.
+    test_assert_int("add", -SE_TOO_MANY, add_layer(d, top(0), "X", false))
+    test_assert_int("add what", TOO_MANY_LAYERS, sp_err_a)
+}
+
 task main() {
     replaying_shows_every_state_and_puts_everything_back()
     a_group_folds_its_steps_into_one()
@@ -972,4 +1547,25 @@ task main() {
     reference_properties_change_like_any_layer_property()
     a_reference_follows_the_canvas_and_survives_flattening()
     pictures_are_fitted_inside_the_canvas()
+    frames_are_added_empty_or_as_a_copy()
+    frames_are_removed_with_their_cels_and_tags_follow()
+    the_active_frame_stays_on_a_frame_that_exists()
+    frames_move_with_their_cels()
+    durations_are_clamped()
+    cels_are_moved_and_copied_between_frames_and_layers()
+    linked_cels_change_together_and_undo_together()
+    cels_are_linked_in_groups_and_unlinked_one_by_one()
+    moving_a_cel_onto_one_it_is_linked_with_keeps_both()
+    tags_are_added_changed_and_removed()
+    layer_operations_reach_every_frame()
+    selection_changes_are_undo_steps_and_must_fit_the_canvas()
+    resizing_the_canvas_shifts_and_clips_and_drops_the_selection()
+    cropping_to_the_selection_is_a_resize_to_its_bounds()
+    scaling_the_sprite_scales_positions_too()
+    groups_cannot_be_put_inside_one_another_too_deep()
+    copying_groups_into_themselves_cannot_double_the_layers_without_end()
+    frames_tags_slices_and_tilesets_stop_at_their_limits()
+    the_layers_a_change_inserts_are_all_counted()
+    resizing_and_scaling_keep_shared_pictures_shared()
+    a_layer_can_still_be_moved_when_the_sprite_has_all_it_can()
 }
