@@ -1,15 +1,23 @@
--- acms::appstate: the parts of acms-app's AppState (state.rs) that the panels read and the
--- commands change, besides the core editor.
+-- acms::appstate: acms-app's AppState (state.rs): the core editor plus the app's own UI
+-- state, which the panels read and the commands change.
 --
 --     pilot st = app_state_new()
+--     st_open_document(st, doc_new(sprite_new(16, 16)), "")
 --     st.onion_enabled = true
 --
--- One record, passed to the panels by reference. playing: whether an animation plays on the
--- canvas (Playing's frames and clock are not ported yet); play_tag: the tag Play loops, -1
--- for every frame; the onion skin (acms-core OnionSkin); cel_range: the cels selected in the
--- timeline, layer -1 for none.
-use self::fmath::{f32r, fmul}
-use self::heap::{hp_new}
+-- One record, passed by reference. The parts Rust keeps in lists and maps live in module
+-- globals next to it (the log, the parked documents), so there is one AppState at a time:
+-- app_state_new starts them afresh.
+--
+-- playing: whether an animation plays on the canvas (play_pb is its acms::playback record,
+-- play_return_to the frame shown again when it stops); play_tag: the tag Play loops, -1 for
+-- every frame; the onion skin (acms-core OnionSkin); cel_range: the cels selected in the
+-- timeline, range_layer -1 for none.
+use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fround}
+use self::heap::{hp_new, hp_len, hp_clear}
+use self::editor::{ed_new, ed_document, ed_document_mut, ed_active_document, ed_add_document, ed_set_active_document, ed_close_document, ed_document_by_id, ed_document_count, ed_document_id_at, ed_is_interacting}
+use self::document::{doc_free, doc_revision, doc_set_history_limit, doc_active_frame, doc_set_active_frame, doc_sprite}
+use self::playback::{playback_at, playback_free, playback_frame, playback_advance, playback_until_next}
 
 -- Screen pixels per sprite pixel (state.rs ZOOM_LEVELS): whole numbers when zoomed in, so
 -- every sprite pixel is the same size on screen; simple fractions when zoomed out.
@@ -17,9 +25,70 @@ pilot ZOOM_LEVELS: List<num> = [0.125, 1.0 / 6.0, 0.25, 1.0 / 3.0, 0.5, 1.0, 2.0
 pilot ZOOM_100 = 5
 -- Space kept free around the sprite when it is zoomed to fit, in screen pixels.
 pilot FIT_MARGIN = 24.0
+-- Largest scale of the Preview panel.
+pilot MAX_PREVIEW_SCALE = 16
 
-shape AppFlags {
+-- Dialog: the modal dialog that is open (dlg_kind), with its form in dlg_a..dlg_f,
+-- dlg_title/dlg_text and dlg_params.
+pilot DLG_NONE = 0
+pilot DLG_NEW_SPRITE = 1
+pilot DLG_EXPORT_PNG = 2
+pilot DLG_CONFIRM_DISCARD = 3
+pilot DLG_MESSAGE = 4
+pilot DLG_SIZE = 5
+pilot DLG_RAMP = 6
+pilot DLG_TAG = 7
+pilot DLG_FRAME_DURATION = 8
+pilot DLG_SLICE = 9
+pilot DLG_SCRIPT = 10
+pilot DLG_PREFERENCES = 11
+pilot DLG_KEYMAP = 12
+pilot DLG_RECOVER = 13
+pilot DLG_TIMELAPSE = 14
+pilot DLG_EXPORT = 15
+
+-- SizePurpose.
+pilot SIZE_CANVAS = 0
+pilot SIZE_SPRITE = 1
+pilot SIZE_SCALE_SELECTION = 2
+pilot SIZE_NEW_TILEMAP = 3
+
+-- ExportKind.
+pilot EXPORT_GIF = 0
+pilot EXPORT_SHEET = 1
+pilot EXPORT_SEQUENCE = 2
+
+-- FileRequest: a command needs a file path from the user (fr_kind); FR_EXPORT runs
+-- fr_command with fr_params and the path.
+pilot FR_NONE = 0
+pilot FR_OPEN = 1
+pilot FR_SAVE_AS = 2
+pilot FR_EXPORT_PNG = 3
+pilot FR_IMPORT_PALETTE = 4
+pilot FR_EXPORT_PALETTE = 5
+pilot FR_REFERENCE_IMAGE = 6
+pilot FR_IMPORT_ASEPRITE = 7
+pilot FR_IMPORT_CMG = 8
+pilot FR_IMPORT_NETPBM = 9
+pilot FR_EXPORT_NETPBM = 10
+pilot FR_EXPORT = 11
+
+-- Anchor.ALL ids, in order.
+pilot ANCHORS: List<word> = ["top-left", "top", "top-right", "left", "center", "right", "bottom-left", "bottom", "bottom-right"]
+
+shape AppState {
+    ed: int
+    -- The active sprite's file (has_path), and the revision that matches what is on disk.
+    file_path: word
+    has_path: bool
+    saved_revision: int
+    -- The document the fields above (and the view) belong to; 0 for none.
+    shown: int
     playing: bool
+    play_pb: int
+    play_return_to: int
+    play_has_clock: bool
+    play_clock: num
     play_tag: int
     onion_enabled: bool
     onion_before: int
@@ -42,31 +111,214 @@ shape AppFlags {
     viewport_w: num
     viewport_h: num
     fit_pending: bool
+    preview_scale: int
+    preview_tiled: bool
+    radial_count: int
+    system_clipboard: bool
+    layout_generation: int
+    theme: int
+    history_mb: int
+    dlg_kind: int
+    dlg_a: int
+    dlg_b: int
+    dlg_c: int
+    dlg_d: int
+    dlg_e: int
+    dlg_f: int
+    dlg_g: int
+    dlg_h: int
+    dlg_i: int
+    dlg_j: int
+    dlg_p: bool
+    dlg_q: bool
+    dlg_title: word
+    dlg_text: word
+    -- ConfirmDiscard's pending command, and the params handle (0 for none) it runs with.
+    dlg_then: word
+    dlg_params: int
+    fr_kind: int
+    fr_scale: int
+    fr_command: word
+    fr_params: int
+    fr_type_name: word
+    fr_type_ext: word
+    -- layer.rename without a name: the layer whose name the Layers panel lets the user type.
+    rename_layer_request: int
+    quit_requested: bool
+    -- The command palette is open (PaletteState::open).
+    palette_open: bool
 }
 
-task app_state_new() -> AppFlags {
-    give back AppFlags { playing: false, play_tag: -1, onion_enabled: false, onion_before: 1, onion_after: 1, onion_opacity: 96, onion_tint: true, range_layer: -1, range_anchor: 0, range_extent: 0, swatch_selection: hp_new(0, 0), zoom_index: ZOOM_100, pan_x: 0.0, pan_y: 0.0, show_grid: true, viewport_w: 0.0, viewport_h: 0.0, fit_pending: false }
+-- The Log panel's lines.
+pilot mut st_log: List<word> = []
+
+-- The open documents that are not the active one (DocState): path, saved revision, view.
+pilot mut pk_id: List<int> = []
+pilot mut pk_path: List<word> = []
+pilot mut pk_has_path: List<bool> = []
+pilot mut pk_rev: List<int> = []
+pilot mut pk_zoom: List<int> = []
+pilot mut pk_pan_x: List<num> = []
+pilot mut pk_pan_y: List<num> = []
+pilot mut pk_grid: List<bool> = []
+pilot mut pk_vw: List<num> = []
+pilot mut pk_vh: List<num> = []
+pilot mut pk_fit: List<bool> = []
+
+task app_state_new() -> AppState {
+    st_log.clear()
+    pk_clear()
+    give back AppState { ed: ed_new(), file_path: "", has_path: false, saved_revision: 0, shown: 0, playing: false, play_pb: 0, play_return_to: 0, play_has_clock: false, play_clock: 0.0, play_tag: -1, onion_enabled: false, onion_before: 1, onion_after: 1, onion_opacity: 96, onion_tint: true, range_layer: -1, range_anchor: 0, range_extent: 0, swatch_selection: hp_new(0, 0), zoom_index: ZOOM_100, pan_x: 0.0, pan_y: 0.0, show_grid: true, viewport_w: 0.0, viewport_h: 0.0, fit_pending: false, preview_scale: 2, preview_tiled: false, radial_count: 6, system_clipboard: false, layout_generation: 0, theme: 0, history_mb: 256, dlg_kind: DLG_NONE, dlg_a: 0, dlg_b: 0, dlg_c: 0, dlg_d: 0, dlg_e: 0, dlg_f: 0, dlg_g: 0, dlg_h: 0, dlg_i: 0, dlg_j: 0, dlg_p: false, dlg_q: false, dlg_title: "", dlg_text: "", dlg_then: "", dlg_params: 0, fr_kind: FR_NONE, fr_scale: 0, fr_command: "", fr_params: 0, fr_type_name: "", fr_type_ext: "", rename_layer_request: -1, quit_requested: false, palette_open: false }
 }
 
--- CelRange::contains.
-task range_contains(st: AppFlags, layer: int, frame: int) -> bool {
-    if st.range_layer < 0 or st.range_layer != layer { give back false }
-    pilot mut lo = st.range_anchor
-    pilot mut hi = st.range_extent
-    if hi < lo {
-        lo = st.range_extent
-        hi = st.range_anchor
+task pk_clear() -> void {
+    pk_id.clear()
+    pk_path.clear()
+    pk_has_path.clear()
+    pk_rev.clear()
+    pk_zoom.clear()
+    pk_pan_x.clear()
+    pk_pan_y.clear()
+    pk_grid.clear()
+    pk_vw.clear()
+    pk_vh.clear()
+    pk_fit.clear()
+}
+
+task pk_find(id: int) -> int {
+    for each i in 0..pk_id.length() {
+        if pk_id[i] == id { give back i }
     }
-    give back frame >= lo and frame <= hi
+    give back -1
 }
+
+-- ---------------------------------------------------------------------------------------
+-- The log.
+
+task log_push(line: word) -> void {
+    st_log.push(line)
+}
+
+task log_len() -> int {
+    give back st_log.length()
+}
+
+task log_at(i: int) -> word {
+    give back st_log[i]
+}
+
+task log_clear() -> void {
+    st_log.clear()
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Dialogs and file requests.
+
+task dlg_clear(st: AppState) -> void {
+    st.dlg_kind = DLG_NONE
+    st.dlg_a = 0
+    st.dlg_b = 0
+    st.dlg_c = 0
+    st.dlg_d = 0
+    st.dlg_e = 0
+    st.dlg_f = 0
+    st.dlg_g = 0
+    st.dlg_h = 0
+    st.dlg_i = 0
+    st.dlg_j = 0
+    st.dlg_p = false
+    st.dlg_q = false
+    st.dlg_title = ""
+    st.dlg_text = ""
+    st.dlg_then = ""
+    st.dlg_params = 0
+}
+
+-- Dialog::Message.
+task dlg_message(st: AppState, title: word, text: word) -> void {
+    dlg_clear(st)
+    st.dlg_kind = DLG_MESSAGE
+    st.dlg_title = title
+    st.dlg_text = text
+}
+
+-- A dialog of `kind` with the first two numbers of its form.
+task dlg_open(st: AppState, kind: int, a: int, b: int) -> void {
+    dlg_clear(st)
+    st.dlg_kind = kind
+    st.dlg_a = a
+    st.dlg_b = b
+}
+
+task fr_request(st: AppState, kind: int) -> void {
+    st.fr_kind = kind
+    st.fr_scale = 0
+    st.fr_command = ""
+    st.fr_params = 0
+    st.fr_type_name = ""
+    st.fr_type_ext = ""
+}
+
+-- ---------------------------------------------------------------------------------------
+-- CelRange.
+
+task range_first(st: AppState) -> int {
+    if st.range_anchor < st.range_extent { give back st.range_anchor }
+    give back st.range_extent
+}
+
+task range_last(st: AppState) -> int {
+    if st.range_anchor > st.range_extent { give back st.range_anchor }
+    give back st.range_extent
+}
+
+-- CelRange::contains, for the selected cels' layer; false with none selected.
+task range_contains(st: AppState, layer: int, frame: int) -> bool {
+    if st.range_layer < 0 or st.range_layer != layer { give back false }
+    give back frame >= range_first(st) and frame <= range_last(st)
+}
+
+-- CelRange::contains(frame), whatever the layer.
+task range_has_frame(st: AppState, frame: int) -> bool {
+    if st.range_layer < 0 { give back false }
+    give back frame >= range_first(st) and frame <= range_last(st)
+}
+
+task range_clear(st: AppState) -> void {
+    st.range_layer = -1
+    st.range_anchor = 0
+    st.range_extent = 0
+}
+
+task range_set(st: AppState, layer: int, anchor: int, extent: int) -> void {
+    st.range_layer = layer
+    st.range_anchor = anchor
+    st.range_extent = extent
+}
+
+-- ---------------------------------------------------------------------------------------
+-- ViewState.
 
 -- ViewState::zoom.
-task view_zoom(st: AppFlags) -> num {
+task view_zoom(st: AppState) -> num {
     give back f32r(ZOOM_LEVELS[st.zoom_index])
 }
 
+-- ViewState::zoom_by: `steps` levels in (positive) or out, keeping the sprite point under
+-- the anchor (relative to the viewport's centre) where it is.
+task view_zoom_by(st: AppState, steps: int, ax: num, ay: num) -> void {
+    pilot old = view_zoom(st)
+    pilot mut i = st.zoom_index + steps
+    if i < 0 { i = 0 }
+    if i > ZOOM_LEVELS.length() - 1 { i = ZOOM_LEVELS.length() - 1 }
+    st.zoom_index = i
+    pilot ratio = fdiv(view_zoom(st), old)
+    st.pan_x = fround(fsub(ax, fmul(fsub(ax, st.pan_x), ratio)))
+    st.pan_y = fround(fsub(ay, fmul(fsub(ay, st.pan_y), ratio)))
+}
+
 -- ViewState::fit: centres the sprite at the largest zoom level at which all of it shows.
-task view_fit(st: AppFlags, sprite_w: int, sprite_h: int) -> void {
+task view_fit(st: AppState, sprite_w: int, sprite_h: int) -> void {
     pilot mut room_w = st.viewport_w - 2.0 * FIT_MARGIN
     pilot mut room_h = st.viewport_h - 2.0 * FIT_MARGIN
     if room_w < 1.0 { room_w = 1.0 }
@@ -79,4 +331,302 @@ task view_fit(st: AppFlags, sprite_w: int, sprite_h: int) -> void {
     st.zoom_index = best
     st.pan_x = 0.0
     st.pan_y = 0.0
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Open documents.
+
+-- AppState::sync_active_document: makes the path, saved revision and view those of the
+-- editor's active document, putting the previous document's away.
+task st_sync_active_document(st: AppState) -> void {
+    pilot active = ed_active_document(st.ed)
+    if active == st.shown { give back }
+    -- The selected swatches were positions in the other sprite's palette; the same goes for
+    -- everything about its frames.
+    hp_clear(st.swatch_selection)
+    st_drop_playing(st)
+    st.play_tag = -1
+    range_clear(st)
+    if st.shown != 0 and ed_document_by_id(st.ed, st.shown) != 0 {
+        pilot mut at = pk_find(st.shown)
+        if at < 0 {
+            pk_id.push(st.shown)
+            pk_path.push("")
+            pk_has_path.push(false)
+            pk_rev.push(0)
+            pk_zoom.push(ZOOM_100)
+            pk_pan_x.push(0.0)
+            pk_pan_y.push(0.0)
+            pk_grid.push(true)
+            pk_vw.push(0.0)
+            pk_vh.push(0.0)
+            pk_fit.push(false)
+            at = pk_id.length() - 1
+        }
+        pk_path[at] = st.file_path
+        pk_has_path[at] = st.has_path
+        pk_rev[at] = st.saved_revision
+        pk_zoom[at] = st.zoom_index
+        pk_pan_x[at] = st.pan_x
+        pk_pan_y[at] = st.pan_y
+        pk_grid[at] = st.show_grid
+        pk_vw[at] = st.viewport_w
+        pk_vh[at] = st.viewport_h
+        pk_fit[at] = st.fit_pending
+    }
+    pilot back = pk_find(active)
+    if back >= 0 and active != 0 {
+        st.file_path = pk_path[back]
+        st.has_path = pk_has_path[back]
+        st.saved_revision = pk_rev[back]
+        st.zoom_index = pk_zoom[back]
+        st.pan_x = pk_pan_x[back]
+        st.pan_y = pk_pan_y[back]
+        st.show_grid = pk_grid[back]
+        st.viewport_w = pk_vw[back]
+        st.viewport_h = pk_vh[back]
+        st.fit_pending = pk_fit[back]
+        pk_id[back] = 0
+    } else {
+        -- DocState::default.
+        st.file_path = ""
+        st.has_path = false
+        st.saved_revision = 0
+        st.zoom_index = ZOOM_100
+        st.pan_x = 0.0
+        st.pan_y = 0.0
+        st.show_grid = true
+        st.viewport_w = 0.0
+        st.viewport_h = 0.0
+        st.fit_pending = false
+    }
+    st.shown = active
+    -- Forget the documents that are no longer open (and the entry just taken back).
+    pilot mut i = 0
+    while i < pk_id.length() {
+        if pk_id[i] == 0 or ed_document_by_id(st.ed, pk_id[i]) == 0 {
+            pk_remove(i)
+        } else {
+            i = i + 1
+        }
+    }
+}
+
+task pk_remove(i: int) -> void {
+    pilot last = pk_id.length() - 1
+    pk_id[i] = pk_id[last]
+    pk_path[i] = pk_path[last]
+    pk_has_path[i] = pk_has_path[last]
+    pk_rev[i] = pk_rev[last]
+    pk_zoom[i] = pk_zoom[last]
+    pk_pan_x[i] = pk_pan_x[last]
+    pk_pan_y[i] = pk_pan_y[last]
+    pk_grid[i] = pk_grid[last]
+    pk_vw[i] = pk_vw[last]
+    pk_vh[i] = pk_vh[last]
+    pk_fit[i] = pk_fit[last]
+    pk_id.pop()
+    pk_path.pop()
+    pk_has_path.pop()
+    pk_rev.pop()
+    pk_zoom.pop()
+    pk_pan_x.pop()
+    pk_pan_y.pop()
+    pk_grid.pop()
+    pk_vw.pop()
+    pk_vh.pop()
+    pk_fit.pop()
+}
+
+-- AppState::open_document: opens `d` (taken over) in a new tab and switches to it. `path`
+-- is the file it came from ("" for none).
+task st_open_document(st: AppState, d: int, path: word, has_path: bool) -> void {
+    doc_set_history_limit(d, st.history_mb * 1024 * 1024)
+    pilot saved = doc_revision(d)
+    ed_add_document(st.ed, d)
+    st_sync_active_document(st)
+    st.saved_revision = saved
+    st.file_path = path
+    st.has_path = has_path
+    st.fit_pending = true
+}
+
+-- AppState::activate_document. False if it is not open.
+task st_activate_document(st: AppState, id: int) -> bool {
+    pilot found = ed_set_active_document(st.ed, id)
+    st_sync_active_document(st)
+    give back found
+}
+
+-- AppState::close_active_document: closes the active sprite without asking.
+task st_close_active_document(st: AppState) -> void {
+    pilot id = ed_active_document(st.ed)
+    if id == 0 { give back }
+    doc_free(ed_close_document(st.ed, id))
+    st_sync_active_document(st)
+}
+
+-- The saved revision of an open document (doc_state's second half).
+task st_saved_revision_of(st: AppState, id: int) -> int {
+    if st.shown == id { give back st.saved_revision }
+    pilot at = pk_find(id)
+    if at < 0 { give back 0 }
+    give back pk_rev[at]
+}
+
+-- AppState::path_of: the file an open sprite came from; "" with st_has_path_of false.
+task st_has_path_of(st: AppState, id: int) -> bool {
+    if st.shown == id { give back st.has_path }
+    pilot at = pk_find(id)
+    give back at >= 0 and pk_has_path[at]
+}
+
+task st_path_of(st: AppState, id: int) -> word {
+    if st.shown == id { give back st.file_path }
+    pilot at = pk_find(id)
+    if at < 0 { give back "" }
+    give back pk_path[at]
+}
+
+-- AppState::document_at: the open document that came from `path`, or 0.
+task st_document_at(st: AppState, path: word) -> int {
+    for each i in 0..ed_document_count(st.ed) {
+        pilot id = ed_document_id_at(st.ed, i)
+        if st_has_path_of(st, id) and st_path_of(st, id) == path { give back id }
+    }
+    give back 0
+}
+
+-- AppState::is_unsaved.
+task st_is_unsaved(st: AppState, id: int) -> bool {
+    pilot d = ed_document_by_id(st.ed, id)
+    if d == 0 { give back false }
+    give back doc_revision(d) != st_saved_revision_of(st, id)
+}
+
+task st_has_unsaved_changes(st: AppState) -> bool {
+    pilot id = ed_active_document(st.ed)
+    give back id != 0 and st_is_unsaved(st, id)
+}
+
+task st_any_unsaved_changes(st: AppState) -> bool {
+    for each i in 0..ed_document_count(st.ed) {
+        if st_is_unsaved(st, ed_document_id_at(st.ed, i)) { give back true }
+    }
+    give back false
+}
+
+-- The last part of a path, after the last / or \.
+task file_name(path: word) -> word {
+    pilot n = path.length()
+    pilot mut start = 0
+    for each i in 0..n {
+        pilot ch = path.substring(i, i + 1)
+        if ch == "/" or ch == "\\" { start = i + 1 }
+    }
+    give back path.substring(start, n)
+}
+
+-- AppState::title_of: the file name, with a mark when it has unsaved changes.
+task st_title_of(st: AppState, id: int) -> word {
+    pilot mut name = "Untitled"
+    if st_has_path_of(st, id) {
+        pilot base = file_name(st_path_of(st, id))
+        if base.length() > 0 { name = base }
+    }
+    if st_is_unsaved(st, id) { give back "{name} •" }
+    give back name
+}
+
+-- AppState::document_title.
+task st_document_title(st: AppState) -> word {
+    pilot id = ed_active_document(st.ed)
+    if id == 0 { give back "Canvas" }
+    give back st_title_of(st, id)
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Playback.
+
+task st_drop_playing(st: AppState) -> void {
+    if st.play_pb != 0 { playback_free(st.play_pb) }
+    st.play_pb = 0
+    st.playing = false
+    st.play_has_clock = false
+    st.play_clock = 0.0
+}
+
+-- AppState::toggle_playback: starts playing from the frame shown, or stops and goes back.
+task st_toggle_playback(st: AppState) -> void {
+    if st.playing {
+        pilot back = st.play_return_to
+        st_drop_playing(st)
+        pilot d = ed_document_mut(st.ed)
+        if d != 0 { doc_set_active_frame(d, back) }
+        give back
+    }
+    pilot d = ed_document(st.ed)
+    if d == 0 { give back }
+    pilot frame = doc_active_frame(d)
+    st.play_pb = playback_at(frame)
+    st.play_return_to = frame
+    st.play_has_clock = false
+    st.playing = true
+}
+
+-- AppState::stop_playback: stops without going anywhere.
+task st_stop_playback(st: AppState) -> void {
+    st_drop_playing(st)
+}
+
+-- AppState::tick_playback: moves a playing animation on to `now` (seconds) and shows its
+-- frame. How many milliseconds the frame stays, or -1 if nothing plays.
+task st_tick_playback(st: AppState, now: num) -> int {
+    if not st.playing { give back -1 }
+    pilot d = ed_document(st.ed)
+    if d == 0 {
+        st_drop_playing(st)
+        give back -1
+    }
+    pilot mut last = now
+    if st.play_has_clock { last = st.play_clock }
+    pilot mut elapsed = math::floor((now - last) * 1000.0)
+    if elapsed < 0.0 { elapsed = 0.0 }
+    if elapsed > 1000000000.0 { elapsed = 1000000000.0 }
+    st.play_clock = last + elapsed / 1000.0
+    st.play_has_clock = true
+    pilot s = doc_sprite(d)
+    pilot mut changed = false
+    if not ed_is_interacting(st.ed) { changed = playback_advance(st.play_pb, s, st.play_tag, elapsed.to_int()) }
+    pilot wait = playback_until_next(st.play_pb, s)
+    if changed {
+        pilot dm = ed_document_mut(st.ed)
+        if dm != 0 { doc_set_active_frame(dm, playback_frame(st.play_pb)) }
+    }
+    give back wait
+}
+
+-- Anchor::offset: how far the picture moves when the canvas grows by (grow_w, grow_h);
+-- the x part, then (ao_dy) the y part.
+pilot mut ao_dy = 0
+
+task anchor_offset(anchor: int, grow_w: int, grow_h: int) -> int {
+    pilot column = anchor % 3
+    pilot row = anchor / 3
+    ao_dy = div_toward_zero(grow_h * row, 2)
+    give back div_toward_zero(grow_w * column, 2)
+}
+
+-- Rust's i32 division: rounds toward zero.
+task div_toward_zero(a: int, b: int) -> int {
+    if a >= 0 { give back a / b }
+    give back 0 - ((0 - a) / b)
+}
+
+-- Anchor::from_id, or -1.
+task anchor_from_id(id: word) -> int {
+    for each i in 0..ANCHORS.length() {
+        if ANCHORS[i] == id { give back i }
+    }
+    give back -1
 }

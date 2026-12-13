@@ -27,7 +27,7 @@ use self::widgets::{wt, button_new, button_small, button_ui}
 use self::containers::{frame_new, frame_inner_margin, frame_begin, frame_end}
 use self::textures::{tx_load, tx_set}
 use self::ecolor::{color32_from_rgba_unmultiplied}
-use self::appstate::{AppFlags, view_zoom, view_fit}
+use self::appstate::{AppState, view_zoom, view_fit}
 use self::panels::{selectable_label}
 
 -- Side of one checkerboard square, in screen pixels.
@@ -125,7 +125,7 @@ task sprite_texture(cv: CanvasView, ed: int) -> int {
 }
 
 -- CanvasView::show with a sprite open (the empty state is panels.fk canvas_empty).
-task canvas(u: Ui, ed: int, st: AppFlags, theme: int, cv: CanvasView, titles: List<word>) -> void {
+task canvas(u: Ui, ed: int, st: AppState, theme: int, cv: CanvasView, titles: List<word>) -> void {
     pilot t = tokens(theme)
     pilot ppp = in_ppp
     sprite_tabs(u, ed, titles)

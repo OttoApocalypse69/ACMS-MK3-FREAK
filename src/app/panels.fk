@@ -25,7 +25,7 @@ use self::layer::{SYM_RADIAL, MAX_RADIAL, sym_name}
 use self::combo_box::{combo_box}
 use self::drag_value::{dv_int, dv_show}
 use self::document::{doc_sprite}
-use self::appstate::{AppFlags}
+use self::appstate::{AppState}
 
 -- panels.rs no_sprite.
 task no_sprite(u: Ui) -> void {
@@ -302,7 +302,7 @@ task palette_button(u: Ui, text: word, enabled: bool) -> Response {
 
 -- panels.rs palette: the buttons, the swatches and the ramps. Picking, dragging and the
 -- buttons' commands come with input.
-task palette_panel(u: Ui, ed: int, st: AppFlags) -> void {
+task palette_panel(u: Ui, ed: int, st: AppState) -> void {
     pilot d = ed_document(ed)
     if d == 0 {
         no_sprite(u)

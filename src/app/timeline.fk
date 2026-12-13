@@ -20,7 +20,7 @@ use self::ui::{Ui, ui_horizontal_wrapped_begin, ui_scope_end, ui_style_mut, ui_a
 use self::widgets::{rich, wt, wt_weak, label, button_new, button_small, button_enabled, checkbox, ui_separator, layout_no_wrap, painter_text}
 use self::drag_value::{dv_int, dv_suffix, dv_show}
 use self::combo_box::{combo_box}
-use self::appstate::{AppFlags, range_contains}
+use self::appstate::{AppState, range_contains}
 
 -- Width of the column with the layer names.
 pilot NAMES = 110.0
@@ -54,7 +54,7 @@ task command_button(u: Ui, ed: int, id: word, text: word) -> void {
 }
 
 -- The row of buttons and settings above the grid.
-task controls(u: Ui, ed: int, st: AppFlags, me: TimelineUi) -> void {
+task controls(u: Ui, ed: int, st: AppState, me: TimelineUi) -> void {
     pilot d = ed_document(ed)
     pilot s = doc_sprite(d)
     pilot frame = doc_active_frame(d)
@@ -111,7 +111,7 @@ task is_linked(s: int, layer: int, frame: int) -> bool {
     give back linked
 }
 
-task grid(u: Ui, ed: int, st: AppFlags) -> void {
+task grid(u: Ui, ed: int, st: AppState) -> void {
     pilot d = ed_document(ed)
     pilot s = doc_sprite(d)
     pilot active_layer = doc_active_layer(d)
@@ -195,7 +195,7 @@ task grid(u: Ui, ed: int, st: AppFlags) -> void {
 }
 
 -- timeline.rs show.
-task timeline(u: Ui, ed: int, st: AppFlags, me: TimelineUi) -> void {
+task timeline(u: Ui, ed: int, st: AppState, me: TimelineUi) -> void {
     if ed_document(ed) == 0 {
         me.duration_frame = -1
         label(u, wt_weak(rich("No sprite open")))
