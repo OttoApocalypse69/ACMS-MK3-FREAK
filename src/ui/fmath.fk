@@ -9,8 +9,12 @@ use std::math
 -- 2^29 + 1: splits an f64 so that the high part keeps the 24 bits of an f32.
 pilot F32_SPLIT = 536870913.0
 
--- The f32 nearest to x (round to nearest, as an `as f32` cast does).
+-- The largest finite f32. Beyond it the split would turn infinities into NaN.
+pilot F32_MAX = 340282346638528859811704183484516925440.0
+
+-- The f32 nearest to x (round to nearest, as an `as f32` cast does). Infinities stay.
 task f32r(x: num) -> num {
+    if x > F32_MAX or x < 0.0 - F32_MAX { give back x }
     pilot c = x * F32_SPLIT
     give back c - (c - x)
 }
