@@ -225,7 +225,7 @@ task app_frame_at(w: num, h: num, time: num) -> void {
             if has_doc { canvas(dock_tab_ui(), app_reg, app_ed, app_flags, app_theme, app_canvas, document_titles()) } else { canvas_empty(dock_tab_ui(), app_theme) }
         }
         if tab == P_PALETTE { palette_panel(dock_tab_ui(), app_ed, app_flags) }
-        if tab == P_LAYERS { layers(dock_tab_ui(), app_ed, app_layers) }
+        if tab == P_LAYERS { layers(dock_tab_ui(), app_reg, app_flags, app_layers) }
         if tab == P_HISTORY { no_sprite(dock_tab_ui()) }
         if tab == P_TOOLS { tools(dock_tab_ui(), app_reg, app_flags, app_ed) }
         if tab == P_TOOL_OPTIONS { tool_options(dock_tab_ui(), app_ed) }

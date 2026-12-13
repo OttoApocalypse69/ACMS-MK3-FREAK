@@ -1,10 +1,11 @@
 -- acms::layers: the Layers panel (acms-app layers_panel.rs): the layer tree from top to
 -- bottom, with the selected layer's blend mode and opacity above it.
 --
---     layers(u, ed, me)
+--     layers(u, reg, st, me)
 --
--- Painted like the Rust panel. Clicking, renaming and dragging rows run layer.* commands,
--- which come with the command registry and input: until then the panel only shows.
+-- Painted like the Rust panel. The toolbar, the opacity slider and the row icons run their
+-- layer.* commands, and a click on a name selects the layer. Not ported yet: the blend mode
+-- list (ComboBox popups), renaming (double click) and dragging rows.
 use self::heap::{hp_len, hp_free}
 use self::fmath::{fadd, fsub, fmul, gamma_multiply}
 use self::emath::{ERect, ALIGN_MIN, ALIGN_CENTER, rect, rect_from_min_size, rect_from_center_size, center_x, center_y}
@@ -19,6 +20,12 @@ use self::ui::{Ui, ui_horizontal_wrapped_begin, ui_horizontal_begin, ui_scope, u
 use self::widgets::{rich, wt, wt_weak, label, button_new, button_enabled, ui_separator, painter_text}
 use self::slider::{sl_int, sl_show}
 use self::combo_box::{combo_box}
+use self::appstate::{AppState}
+use self::command::{reg_get, cmd_name, params_new, params_free, params_with_int, params_with_bool}
+use self::commands::{cmd_run, cmd_run0, cmd_is_enabled}
+use self::popup::{on_hover_text}
+use self::keymap::{with_shortcut}
+use self::timeline::{trim_ellipsis}
 
 pilot ROW_HEIGHT = 26.0
 -- How far the contents of a group are shifted to the right.
@@ -44,25 +51,35 @@ task can_delete(s: int, active: int) -> bool {
     give back hp_len(sprite_siblings(s, slot.parent)) > 1
 }
 
-task toolbar(u: Ui, s: int, active: int) -> void {
+task toolbar(u: Ui, reg: int, st: AppState) -> void {
     pilot h = ui_horizontal_wrapped_begin(u)
     pilot hs = ui_style_mut(h)
     hs.item_x = 4.0
     hs.item_y = 4.0
-    button_enabled(h, button_new(wt("New")), true)
-    button_enabled(h, button_new(wt("Group")), true)
-    button_enabled(h, button_new(wt("Copy")), true)
-    button_enabled(h, button_new(wt("Delete")), can_delete(s, active))
+    command_button(h, reg, st, "layer.new", "New")
+    command_button(h, reg, st, "layer.new_group", "Group")
+    command_button(h, reg, st, "layer.duplicate", "Copy")
+    command_button(h, reg, st, "layer.delete", "Delete")
     ui_scope_end(u, h)
+}
+
+-- A button for a registered command: enabled when the command is, runs it on a click.
+task command_button(u: Ui, reg: int, st: AppState, id: word, text: word) -> void {
+    pilot c = reg_get(reg, id)
+    if c == 0 { give back }
+    pilot b = button_enabled(u, button_new(wt(text)), cmd_is_enabled(reg, st, id))
+    on_hover_text(u, b, with_shortcut(trim_ellipsis(cmd_name(c)), id))
+    if b.clicked { cmd_run0(reg, st, id) }
 }
 
 -- Blend mode and opacity of the selected layer. blends is false for a layer that has an
 -- opacity but no blend mode.
-task properties(u: Ui, me: LayersUi, opacity: int, blend: int, blends: bool) -> void {
+task properties(u: Ui, reg: int, st: AppState, me: LayersUi, opacity: int, blend: int, blends: bool) -> void {
     pilot h = ui_horizontal_begin(u)
     pilot b = ui_scope(h)
     if not blends { ui_disable(b) }
-    combo_box(b, id_word("layer_blend"), wt(blend_name(blend)), 92.0)
+    pilot combo = combo_box(b, id_word("layer_blend"), wt(blend_name(blend)), 92.0)
+    on_hover_text(b, combo, "Blend mode")
     ui_scope_end(h, b)
     pilot percent = math::floor(opacity.to_num() / 255.0 * 100.0 + 0.5).to_int()
     pilot hs = ui_style_mut(h)
@@ -71,7 +88,17 @@ task properties(u: Ui, me: LayersUi, opacity: int, blend: int, blends: bool) -> 
     hs.slider_width = w
     pilot sl = sl_int(percent, 0, 100)
     sl.suffix = "%"
-    sl_show(h, sl)
+    pilot slider = sl_show(h, sl)
+    on_hover_text(h, slider, "Layer opacity")
+    if slider.drag_started { me.opacity_drag = me.opacity_drag + 1 }
+    if slider.changed {
+        -- A typed value or a key press is a step of its own.
+        if not slider.dragged { me.opacity_drag = me.opacity_drag + 1 }
+        pilot value = math::floor(sl.value / 100.0 * 255.0 + 0.5).to_int()
+        pilot params = params_with_int(params_with_int(params_new(), "opacity", value), "merge", me.opacity_drag)
+        cmd_run(reg, st, "layer.set_opacity", params)
+        params_free(params)
+    }
     ui_scope_end(u, h)
 }
 
@@ -146,7 +173,23 @@ task paint_reference(u: Ui, cx: num, cy: num, color: int) -> void {
     painter_path(u.painter, pts, false, TRANSPARENT, 1.0, color, SK_MIDDLE)
 }
 
-task rows(u: Ui, s: int, active: int) -> void {
+-- The commands the rows asked for; they run once every row is laid out, so the rows all
+-- describe the same tree.
+pilot mut pend_cmd: List<word> = []
+pilot mut pend_layer: List<int> = []
+-- layer.set_collapsed's value (0/1; -1 for the other commands).
+pilot mut pend_flag: List<int> = []
+
+task pend(cmd: word, layer: int, flag: int) -> void {
+    pend_cmd.push(cmd)
+    pend_layer.push(layer)
+    pend_flag.push(flag)
+}
+
+task rows(u: Ui, reg: int, st: AppState, s: int, active: int) -> void {
+    pend_cmd.clear()
+    pend_layer.clear()
+    pend_flag.clear()
     pilot style = u.style
     pilot text = text_color(style)
     pilot weak = weak_text_color(style)
@@ -167,6 +210,12 @@ task rows(u: Ui, s: int, active: int) -> void {
         }
     }
     hp_free(walk)
+    for each k in 0..pend_cmd.length() {
+        pilot mut params = params_with_int(params_new(), "layer", pend_layer[k])
+        if pend_flag[k] >= 0 { params = params_with_bool(params, "collapsed", pend_flag[k] == 1) }
+        cmd_run(reg, st, pend_cmd[k], params)
+        params_free(params)
+    }
 }
 
 task row(u: Ui, l: int, depth: int, shown: bool, active: int, text: int, weak: int) -> void {
@@ -188,28 +237,46 @@ task row(u: Ui, l: int, depth: int, shown: bool, active: int, text: int, weak: i
     pilot mut color = weak
     if shown { color = text }
     if layer_is_group(l) {
-        ui_interact(u, fold, id_with(rid, id_word("fold")), SENSE_CLICK)
+        pilot f = ui_interact(u, fold, id_with(rid, id_word("fold")), SENSE_CLICK)
         paint_fold(u, center_x(fold), center_y(fold), layer_collapsed(l), color)
+        if f.clicked {
+            pilot mut flag = 1
+            if layer_collapsed(l) { flag = 0 }
+            pend("layer.set_collapsed", id, flag)
+        }
     }
-    ui_interact(u, eye, id_with(rid, id_word("eye")), SENSE_CLICK)
+    pilot e = ui_interact(u, eye, id_with(rid, id_word("eye")), SENSE_CLICK)
+    pilot mut eye_tip = "Show"
+    if layer_visible(l) { eye_tip = "Hide" }
+    on_hover_text(u, e, eye_tip)
     paint_eye(u, center_x(eye), center_y(eye), layer_visible(l), color, weak)
+    if e.clicked { pend("layer.set_visible", id, -1) }
     if layer_has_pixels(l) {
-        ui_interact(u, lock, id_with(rid, id_word("lock")), SENSE_CLICK)
+        pilot k = ui_interact(u, lock, id_with(rid, id_word("lock")), SENSE_CLICK)
+        pilot mut lock_tip = "Lock"
+        if layer_locked(l) { lock_tip = "Unlock" }
+        on_hover_text(u, k, lock_tip)
         paint_lock(u, center_x(lock), center_y(lock), layer_locked(l), color, weak)
-        ui_interact(u, alpha, id_with(rid, id_word("alpha")), SENSE_CLICK)
+        if k.clicked { pend("layer.set_locked", id, -1) }
+        pilot a = ui_interact(u, alpha, id_with(rid, id_word("alpha")), SENSE_CLICK)
+        on_hover_text(u, a, "Alpha lock: drawing recolours the pixels that are there and leaves transparency alone")
         paint_alpha_lock(u, center_x(alpha), center_y(alpha), layer_alpha_lock(l), color, weak)
+        if a.clicked { pend("layer.set_alpha_lock", id, -1) }
     } else {
         if layer_is_reference(l) {
-            ui_interact(u, lock, id_with(rid, id_word("reference")), SENSE_HOVER)
+            pilot ref = ui_interact(u, lock, id_with(rid, id_word("reference")), SENSE_HOVER)
+            on_hover_text(u, ref, "Reference layer: shown, never drawn on or exported")
             paint_reference(u, center_x(lock), center_y(lock), color)
         }
     }
-    ui_interact(u, name, id_with(rid, id_word("name")), SENSE_CLICK | SENSE_DRAG)
+    pilot n = ui_interact(u, name, id_with(rid, id_word("name")), SENSE_CLICK | SENSE_DRAG)
     painter_text(u.painter, u.style, fadd(name.x0, 2.0), center_y(name), ALIGN_MIN, ALIGN_CENTER, layer_name(l), TS_BODY, color)
+    if n.clicked or n.drag_started { pend("layer.select", id, -1) }
 }
 
 -- layers_panel.rs show.
-task layers(u: Ui, ed: int, me: LayersUi) -> void {
+task layers(u: Ui, reg: int, st: AppState, me: LayersUi) -> void {
+    pilot ed = st.ed
     pilot d = ed_document(ed)
     if d == 0 {
         label(u, wt_weak(rich("No sprite open")))
@@ -220,7 +287,7 @@ task layers(u: Ui, ed: int, me: LayersUi) -> void {
     pilot al = sprite_layer(s, active)
     pilot is_image = al != 0 and layer_has_pixels(al)
     pilot is_reference = al != 0 and layer_is_reference(al)
-    toolbar(u, s, active)
+    toolbar(u, reg, st)
     -- Shown greyed out for a group rather than hidden, so the rows below never jump.
     pilot mut opacity = 255
     pilot mut blend = BLEND_NORMAL
@@ -228,8 +295,8 @@ task layers(u: Ui, ed: int, me: LayersUi) -> void {
     if is_image { blend = layer_blend(al) }
     pilot p = ui_scope(u)
     if not (is_image or is_reference) { ui_disable(p) }
-    properties(p, me, opacity, blend, is_image)
+    properties(p, reg, st, me, opacity, blend, is_image)
     ui_scope_end(u, p)
     ui_separator(u)
-    rows(u, s, active)
+    rows(u, reg, st, s, active)
 }
