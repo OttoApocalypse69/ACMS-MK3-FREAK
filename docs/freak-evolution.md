@@ -57,21 +57,40 @@ New-sprite screen, 1280×800, LLVM:
 | Tessellator | ~2 ms | Fine; can shrink with damage tracking |
 | Software rasterizer | 530–660 ms | Same at O3. The pure FREAK raster is the parity test oracle, not the display path |
 
-Decision (TeRiRi, 2026-12-13): display goes through a small OpenGL layer over
-FFI so ACMS can hit 120 fps at any size; app, UI and tessellator stay FREAK.
-**TeRiRi wants that GL layer to become FREAK too.** What that needs upstream:
+Decision (TeRiRi, 2026-12-13): display goes through OpenGL so ACMS can hit
+120 fps at any size; app, UI and tessellator stay FREAK. TeRiRi wants the GL
+layer to be FREAK too, and **on Linux it already is**: `src/gpu/gl.fk` and
+`src/gpu/glx.fk` call libGL and libX11 through `extern [C, load=...]` with no C
+shim (GL 1.1 fixed-function: client arrays + `glDrawElements`, one draw per
+clip rect). `src/gpu/gpaint.fk` writes interleaved vertices into `ffi::alloc`
+memory. `tests/gpu_test.fk` draws the new-sprite screen this way and matches
+the Rust frame: 1023995 of 1024000 pixels within 2 levels.
 
-- `extern` calls into `libGL`/`opengl32` straight from FREAK (works today for
-  plain C functions) plus GL function pointers from `glXGetProcAddress` /
-  `wglGetProcAddress`, which needs calling a C function pointer from FREAK.
-- Passing a `ByteBuffer`'s bytes (vertex and index arrays) as a raw pointer to
-  an extern call without copying.
-- A window/context backend in the runtime or cockpit (Sortie's `ui_x11.c` is
-  the model) that hands out a GL context.
+Frame bench (`tools/framebench/run.sh`, O3, Freak main ece1be4, Mesa llvmpipe
+in Xvfb, median of 60 frames, ms):
+
+| Size | UI | Tessellate | Vertex fill | GL calls | GL finish | Total |
+|---|---|---|---|---|---|---|
+| 1280×800 | 2.97 | 1.39 | 0.28 | 1.62 | 6.74 | 13.5 |
+| 1920×1080 | 3.15 | 1.60 | 0.34 | 2.40 | 12.75 | 20.7 |
+| 2560×1440 | 3.24 | 1.72 | 0.36 | 2.66 | 22.33 | 30.4 |
+| 3840×2160 | 3.29 | 1.82 | 0.38 | 2.33 | 40.60 | 48.5 |
+
+The FREAK side stays around 5 ms at every size (budget 8.33 ms). "GL finish"
+is llvmpipe rasterizing on the CPU; a real GPU does that part in well under
+a millisecond, so real 120 fps numbers need a machine with a GPU.
+
+| Kind | What we hit | Workaround here | Upstream change |
+|---|---|---|---|
+| gap | No FFI callbacks, so no Win32 window procedure: the Windows GL path can't be pure FREAK | Linux first (X11 needs no callback); Windows waits | Callbacks in `extern`, or a runtime window that hands out an HWND + event queue |
+| gap | No calling a C function pointer, so GL above 1.1 (`glXGetProcAddress`, VBOs, shaders) is out of reach | GL 1.1 client arrays only (`src/gpu/gl.fk`) | `extern` call through a pointer value |
+| gap | `ByteBuffer` bytes can't be passed to C without a copy | Vertices written straight into `ffi::alloc` memory with `ffi::write_f32/u32` (`gp_fill`) | `ByteBuffer.raw_pointer()` valid until the next resize |
+| trap | `freak build x.fk` refuses a file the project doesn't declare ("selected source is not declared") | Bench script adds a `[tests]` entry to a scratch copy (`tools/framebench/run.sh`) | Allow building any file under the project root |
+| trap | Runtime list calls dominate the UI frame under callgrind: `array_push` 12.6%, `get_at` 12.0%, `retain` 9.2%, `release` 7.2% | None yet; callers not attributed yet | #491 skips retain/release only for `ident[plain scalar]`, but `get_at` itself is still a runtime call. Inline plain-element `get_at`/`set_at` in the emitters; `push` fast path is #503 (open) |
 
 Earlier traps already fixed upstream because of this kind of work: V3.5 list
-access did retain + get + release per `xs[i]` (Freak-lang #491), and
-`List.push` had no fast path (#503).
+access did retain + get + release per `xs[i]` (Freak-lang #491, merged).
+`List.push` fast path is Freak-lang #503 (open as of 2026-12-13).
 
 ## How to add to this file
 
