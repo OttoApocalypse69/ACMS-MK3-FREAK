@@ -12,7 +12,7 @@ use self::editor::{ed_primary, ed_secondary, ed_set_primary, ed_set_secondary, e
 use self::emath::{ERect, height, intersect, ALIGN_MIN, ALIGN_CENTER}
 use self::fmath::{fadd, fmul, fsub, fclamp}
 use self::style::{Style, TS_MONOSPACE, WRAP_TRUNCATE, tokens, strong_text_color}
-use self::context::{SENSE_CLICK, SENSE_DRAG, id_word, SENSE_FOCUSABLE}
+use self::context::{SENSE_CLICK, SENSE_DRAG, id_word, SENSE_FOCUSABLE, lost_focus}
 use self::shapes::{SK_INSIDE, SK_MIDDLE}
 use self::ui::{Ui, Response, ui_horizontal_begin, ui_scope_begin, ui_scope_end, ui_style_mut, ui_available_width, ui_available_rect_before_wrap, ui_allocate_exact_size, ae_rect, painter_with_clip, painter_rect_filled, painter_rect_stroke, ub_new, ub_max_rect, ui_with_layout_begin, layout_top_down, layout_top_down_justified, ui_add_space, ui_horizontal_wrapped_begin, painter_path}
 use self::widgets::{WText, rich, wt_weak, label, ui_label, checkbox, ui_button, ui_heading, button_new, button_selected, button_frame, button_ui, button_small, button_enabled, wt, Button}
@@ -26,7 +26,8 @@ use self::combo_box::{combo_box}
 use self::drag_value::{dv_int, dv_show}
 use self::document::{doc_sprite}
 use self::appstate::{AppState}
-use self::commands::{cmd_run0}
+use self::commands::{cmd_run, cmd_run0}
+use self::command::{params_new, params_free, params_with_color}
 use self::popup::{on_hover_text}
 use self::keymap::{with_shortcut}
 
@@ -205,9 +206,13 @@ task color_of(ed: int, slot: int) -> int {
     give back ed_secondary(ed)
 }
 
--- color.set_primary / color.set_secondary.
-task app_set_colour(ed: int, slot: int, c: int) -> void {
-    if slot == SLOT_PRIMARY { ed_set_primary(ed, c) } else { ed_set_secondary(ed, c) }
+-- panels.rs set: color.set_primary / color.set_secondary.
+task colour_set(reg: int, st: AppState, slot: int, c: int) -> void {
+    pilot mut id = "color.set_primary"
+    if slot == SLOT_SECONDARY { id = "color.set_secondary" }
+    pilot params = params_with_color(params_new(), "color", c)
+    cmd_run(reg, st, id, params)
+    params_free(params)
 }
 
 -- panels.rs swatch (opaque colours only so far: the checkers of translucent ones TODO).
@@ -228,22 +233,33 @@ task swatch(u: Ui, color: int, w: num, h: num, ring: bool) -> Response {
     give back resp
 }
 
-task colour(u: Ui, ed: int, panel: ColourUi) -> void {
+task colour(u: Ui, reg: int, st: AppState, panel: ColourUi) -> void {
+    pilot ed = st.ed
     pilot h = ui_horizontal_begin(u)
     for each slot in 0..2 {
         pilot resp = swatch(h, color_of(ed, slot), 36.0, 28.0, panel.slot == slot)
+        if slot == SLOT_PRIMARY { on_hover_text(h, resp, "Primary colour") } else { on_hover_text(h, resp, "Secondary colour") }
         if resp.clicked and panel.slot != slot {
             panel.slot = slot
             panel.hex_edited = false
         }
     }
-    if ui_button(h, "Swap").clicked { ed_swap_colors(ed) }
+    pilot swap = ui_button(h, "Swap")
+    on_hover_text(h, swap, with_shortcut("Swap primary and secondary", "color.swap"))
+    if swap.clicked { cmd_run0(reg, st, "color.swap") }
     -- The hex field shows the selected colour unless the user is typing in it.
     if not panel.hex_edited { panel.hex = color_to_hex(color_of(ed, panel.slot)) }
     pilot field = te_desired_width(te_font(te_singleline(panel.hex), TS_MONOSPACE), 84.0)
     pilot resp = te_show(h, field)
+    on_hover_text(h, resp, "Hex colour: RRGGBB or RRGGBBAA")
     panel.hex = field.text
     if resp.changed { panel.hex_edited = true }
+    if lost_focus(resp.id) and panel.hex_edited {
+        panel.hex_edited = false
+        -- Text that is not a colour is simply replaced by the current one next frame.
+        pilot c = color_from_hex(panel.hex)
+        if c != -1 { colour_set(reg, st, panel.slot, c) }
+    }
     ui_scope_end(u, h)
     -- Follow the colour when something else changed it (palette, eyedropper, swap, hex).
     pilot current = color_of(ed, panel.slot)
@@ -257,7 +273,7 @@ task colour(u: Ui, ed: int, panel: ColourUi) -> void {
     if color_picker_hsva_2d(u, panel.hsva, ALPHA_ONLY_BLEND) {
         pilot picked = hsva_to_srgba_unmultiplied(panel.hsva)
         panel.hsva_for = picked
-        app_set_colour(ed, panel.slot, picked)
+        colour_set(reg, st, panel.slot, picked)
     }
 }
 

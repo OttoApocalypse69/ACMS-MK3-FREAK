@@ -220,7 +220,7 @@ task app_frame_at(w: num, h: num, time: num) -> void {
     while dock_next(du) {
         pilot tab = dock_tab()
         if tab == P_TIMELINE { timeline(dock_tab_ui(), app_reg, app_ed, app_flags, app_timeline) }
-        if tab == P_COLOUR { colour(dock_tab_ui(), app_ed, app_colour) }
+        if tab == P_COLOUR { colour(dock_tab_ui(), app_reg, app_flags, app_colour) }
         if tab == P_CANVAS {
             if has_doc { canvas(dock_tab_ui(), app_reg, app_ed, app_flags, app_theme, app_canvas, document_titles()) } else { canvas_empty(dock_tab_ui(), app_theme) }
         }
