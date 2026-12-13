@@ -1,0 +1,751 @@
+-- Port of the tests in acms-core/src/stroke.rs.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_pop, hp_free, hp_with_capacity}
+use self::geom::{Rect, rect, rect_text, rect_is_empty, rect_contains}
+use self::color::{COLOR_TRANSPARENT, COLOR_WHITE, rgba, rgb, color_a}
+use self::image::{Image, img_new, img_filled, img_free, img_get, img_set}
+use self::line::{pts_len, pts_x, pts_y, pts_new, pts_push, line_points, line_abs, is_corner}
+use self::pattern::{pattern_of, PATTERN_CHECKER, PATTERN_BAYER2, PATTERN_BAYER4}
+use self::layer::{SYM_OFF, SYM_HORIZONTAL, SYM_VERTICAL, SYM_BOTH, SYM_RADIAL, slot, props_set_image, props_set_visible, props_opacity, props_blend, props_locked, props_alpha_lock}
+use self::sprite::{SE_UNKNOWN_LAYER, SE_LAYER_LOCKED, SE_LAYER_HIDDEN, SE_NOT_AN_IMAGE_LAYER, sp_err_a, sprite_new, sprite_pixel, sprite_cel, sprite_cel_count, sprite_bounds, cel_rect}
+use self::strokebuf::{sb_new, sb_free, sb_reset, sb_get, sb_bounds, sb_is_free, sb_put}
+use self::document::{doc_new, doc_sprite, doc_begin, doc_end, doc_undo, doc_can_undo, doc_history_len, doc_history_name, doc_set_symmetry, doc_layer_props, tx_update_layer, tx_add_layer, tx_set_pixels}
+use self::stroke::{MAX_BRUSH_SIZE, BRUSH_SQUARE, BRUSH_ROUND, Brush, Ink, StrokeSettings, brush_new, brush_default, brush_custom, brush_is_none, brush_is_custom, brush_set_size, brush_set_shape, brush_bounds_at, brush_footprint, brush_free, footprint_image, ink_simple, ink_erase, ink_dither, ink_shade, ink_clone, ink_free, ink_apply, lock_alpha, sym_copies, sym_is_exact, sym_image, stroke_settings, stroke_begin, stroke_begin_with, stroke_buffer, stroke_extend_to, stroke_commit, stroke_cancel, stroke_covered, stroke_stamp_line, stroke_fill}
+
+pilot RED = 0xFF0000FF
+pilot BLUE = 0x0000FFFF
+pilot GREEN = 0x00FF00FF
+pilot L1 = 1
+
+task check_rect(label: word, want: Rect, actual: Rect) -> void {
+    test_assert_word(label, rect_text(want), rect_text(actual))
+}
+
+-- The pixels of a line as "x,y x,y ...".
+task points(x0: int, y0: int, x1: int, y1: int) -> word {
+    pilot pts = line_points(x0, y0, x1, y1)
+    pilot mut text = ""
+    for each i in 0..pts_len(pts) {
+        if i > 0 { text = text + " " }
+        text = text + word_from_int(pts_x(pts, i)) + "," + word_from_int(pts_y(pts, i))
+    }
+    hp_free(pts)
+    give back text
+}
+
+task line_includes_both_ends() -> void {
+    test_assert_word("one pixel", "3,3", points(3, 3, 3, 3))
+    test_assert_word("right", "0,0 1,0 2,0 3,0", points(0, 0, 3, 0))
+    test_assert_word("up", "0,2 0,1 0,0", points(0, 2, 0, 0))
+    test_assert_word("diagonal", "0,0 1,1 2,2", points(0, 0, 2, 2))
+    test_assert_word("shallow", "0,0 1,1 2,1 3,2 4,2", points(0, 0, 4, 2))
+}
+
+task line_never_leaves_a_gap_in_any_direction() -> void {
+    pilot targets = [40, 7, -40, 7, 7, 40, 7, -40, -13, -29, 25, -25, 0, 31]
+    pilot mut k = 0
+    while k < 14 {
+        pilot tx = targets[k]
+        pilot ty = targets[k + 1]
+        pilot pts = line_points(0, 0, tx, ty)
+        pilot n = pts_len(pts)
+        test_assert("starts at 0,0", pts_x(pts, 0) == 0 and pts_y(pts, 0) == 0)
+        test_assert("ends on target", pts_x(pts, n - 1) == tx and pts_y(pts, n - 1) == ty)
+        for each i in 1..n {
+            pilot dx = pts_x(pts, i) - pts_x(pts, i - 1)
+            pilot dy = pts_y(pts, i) - pts_y(pts, i - 1)
+            test_assert("touching step", line_abs(dx) <= 1 and line_abs(dy) <= 1 and not (dx == 0 and dy == 0))
+        }
+        pilot mut longest = line_abs(tx)
+        if line_abs(ty) > longest { longest = line_abs(ty) }
+        test_assert_int("one pixel per step", longest + 1, n)
+        hp_free(pts)
+        k = k + 2
+    }
+}
+
+-- The footprint of a brush as rows of '#' and '.', joined with "|".
+task rows(b: Brush) -> word {
+    pilot img = footprint_image(b, RED)
+    pilot mut text = ""
+    for each y in 0..img.h {
+        if y > 0 { text = text + "|" }
+        for each x in 0..img.w {
+            if img_get(img, x, y) == RED { text = text + "#" } else { text = text + "." }
+        }
+    }
+    img_free(img)
+    give back text
+}
+
+task round_brush_shapes() -> void {
+    test_assert_word("round 1", "#", rows(brush_new(BRUSH_ROUND, 1)))
+    test_assert_word("round 2", "##|##", rows(brush_new(BRUSH_ROUND, 2)))
+    test_assert_word("round 3", ".#.|###|.#.", rows(brush_new(BRUSH_ROUND, 3)))
+    test_assert_word("round 4", ".##.|####|####|.##.", rows(brush_new(BRUSH_ROUND, 4)))
+    test_assert_word("round 5", ".###.|#####|#####|#####|.###.", rows(brush_new(BRUSH_ROUND, 5)))
+    test_assert_word("round 7", "..###..|.#####.|#######|#######|#######|.#####.|..###..", rows(brush_new(BRUSH_ROUND, 7)))
+}
+
+task square_brush_fills_its_bounds_and_sizes_are_clamped() -> void {
+    test_assert_word("square 3", "###|###|###", rows(brush_new(BRUSH_SQUARE, 3)))
+    test_assert_int("clamped up", 1, brush_new(BRUSH_SQUARE, 0).size)
+    test_assert_int("clamped down", MAX_BRUSH_SIZE, brush_new(BRUSH_SQUARE, 1000).size)
+
+    pilot b = brush_new(BRUSH_SQUARE, 4)
+    pilot bounds = brush_bounds_at(b, 10, 10)
+    check_rect("bounds", rect(8, 8, 4, 4), bounds)
+    pilot foot = brush_footprint(b)
+    for each i in 0..pts_len(foot) {
+        test_assert("inside bounds", rect_contains(bounds, 10 + pts_x(foot, i), 10 + pts_y(foot, i)))
+    }
+    hp_free(foot)
+}
+
+task inks() -> void {
+    test_assert_int("simple", RED, ink_apply(ink_simple(RED), BLUE, 0, 0))
+    test_assert_int("simple on nothing", RED, ink_apply(ink_simple(RED), COLOR_TRANSPARENT, 0, 0))
+    test_assert_int("erase", COLOR_TRANSPARENT, ink_apply(ink_erase(), BLUE, 0, 0))
+    -- Painting with an invisible colour is the same as erasing.
+    test_assert_int("invisible", COLOR_TRANSPARENT, ink_apply(ink_simple(rgba(9, 9, 9, 0)), BLUE, 0, 0))
+}
+
+task buffer_tracks_touched_pixels_and_resets_cleanly() -> void {
+    pilot b = sb_new()
+    sb_reset(b, rect(0, 0, 8, 8))
+    test_assert_int("untouched", -1, sb_get(b, 2, 2))
+    test_assert("free", sb_is_free(b, 2, 2))
+    test_assert("off canvas", not sb_is_free(b, 8, 2))
+
+    sb_put(b, 2, 2, RED)
+    sb_put(b, 5, 3, COLOR_TRANSPARENT)
+    sb_put(b, 99, 99, RED)
+    test_assert_int("red", RED, sb_get(b, 2, 2))
+    test_assert_int("clear", COLOR_TRANSPARENT, sb_get(b, 5, 3))
+    check_rect("bounds", rect(2, 2, 4, 2), sb_bounds(b))
+    test_assert("taken", not sb_is_free(b, 2, 2))
+
+    sb_reset(b, rect(0, 0, 8, 8))
+    test_assert_int("wiped 1", -1, sb_get(b, 2, 2))
+    test_assert_int("wiped 2", -1, sb_get(b, 5, 3))
+    test_assert("no bounds", rect_is_empty(sb_bounds(b)))
+
+    sb_put(b, 1, 1, RED)
+    sb_reset(b, rect(0, 0, 4, 4))
+    test_assert_int("new canvas", -1, sb_get(b, 1, 1))
+    sb_free(b)
+}
+
+task document(w: int, h: int) -> int {
+    give back doc_new(sprite_new(w, h))
+}
+
+task stroke(d: int, b: Brush, ink: Ink) -> int {
+    pilot st = stroke_begin(doc_sprite(d), L1, 0, b, ink, sb_new())
+    test_assert("stroke begins", st > 0)
+    give back st
+}
+
+-- Commits a stroke and gives the buffer back.
+task commit(st: int, d: int, name: word) -> void {
+    pilot buffer = stroke_commit(st, d, name)
+    test_assert("commit " + name, buffer > 0)
+    sb_free(buffer)
+}
+
+task cel_rect_of(d: int) -> Rect {
+    pilot c = sprite_cel(doc_sprite(d), L1, 0)
+    if c == 0 { give back rect(0, 0, 0, 0) }
+    give back cel_rect(c)
+}
+
+task pixel(d: int, x: int, y: int) -> int {
+    give back sprite_pixel(doc_sprite(d), L1, 0, x, y)
+}
+
+task a_stroke_previews_without_changing_the_sprite_then_commits_as_one_step() -> void {
+    pilot d = document(16, 16)
+    pilot s = doc_sprite(d)
+    pilot st = stroke(d, brush_default(), ink_simple(RED))
+    check_rect("first damage", rect(2, 2, 1, 1), stroke_extend_to(st, s, 2, 2))
+    check_rect("damage", rect(2, 2, 8, 4), stroke_extend_to(st, s, 9, 5))
+    stroke_extend_to(st, s, 9, 12)
+
+    test_assert_int("previewed", RED, sb_get(stroke_buffer(st), 9, 8))
+    test_assert_int("no cels yet", 0, sprite_cel_count(doc_sprite(d)))
+    test_assert("nothing to undo", not doc_can_undo(d))
+
+    commit(st, d, "Pencil")
+    test_assert_int("one step", 1, doc_history_len(d))
+    test_assert_word("named", "Pencil", doc_history_name(d, 0))
+    test_assert_int("start", RED, pixel(d, 2, 2))
+    test_assert_int("end", RED, pixel(d, 9, 12))
+    check_rect("cel", rect(2, 2, 8, 11), cel_rect_of(d))
+
+    doc_undo(d)
+    test_assert_int("undone", 0, sprite_cel_count(doc_sprite(d)))
+}
+
+task a_fast_stroke_has_no_gaps() -> void {
+    pilot d = document(64, 64)
+    pilot st = stroke(d, brush_default(), ink_simple(RED))
+    -- Samples far apart, as from a fast mouse.
+    pilot samples = [1, 1, 40, 9, 60, 60, 3, 50, 30, 30]
+    pilot mut k = 0
+    while k < 10 {
+        stroke_extend_to(st, doc_sprite(d), samples[k], samples[k + 1])
+        k = k + 2
+    }
+    commit(st, d, "Pencil")
+
+    -- Walk the same path: every pixel on it must be painted.
+    k = 0
+    while k < 8 {
+        pilot pts = line_points(samples[k], samples[k + 1], samples[k + 2], samples[k + 3])
+        for each i in 0..pts_len(pts) {
+            test_assert_int("no gap", RED, pixel(d, pts_x(pts, i), pts_y(pts, i)))
+        }
+        hp_free(pts)
+        k = k + 2
+    }
+}
+
+task strokes_are_clipped_to_the_canvas() -> void {
+    pilot d = document(8, 8)
+    pilot st = stroke(d, brush_new(BRUSH_SQUARE, 4), ink_simple(RED))
+    stroke_extend_to(st, doc_sprite(d), -10, 4)
+    check_rect("damage", rect(0, 2, 8, 4), stroke_extend_to(st, doc_sprite(d), 20, 4))
+    commit(st, d, "Pencil")
+    check_rect("cel", rect(0, 2, 8, 4), cel_rect_of(d))
+}
+
+task erasing_removes_pixels_and_an_empty_stroke_leaves_no_undo_step() -> void {
+    pilot d = document(8, 8)
+    pilot st = stroke(d, brush_new(BRUSH_SQUARE, 8), ink_simple(RED))
+    stroke_extend_to(st, doc_sprite(d), 4, 4)
+    pilot buffer = stroke_commit(st, d, "Fill")
+    test_assert("filled", buffer > 0)
+
+    pilot st2 = stroke_begin(doc_sprite(d), L1, 0, brush_default(), ink_erase(), buffer)
+    stroke_extend_to(st2, doc_sprite(d), 0, 0)
+    stroke_extend_to(st2, doc_sprite(d), 7, 0)
+    -- The preview shows the erased pixels as transparent, and only those.
+    test_assert_int("erased", COLOR_TRANSPARENT, sb_get(stroke_buffer(st2), 3, 0))
+    test_assert_int("left alone", -1, sb_get(stroke_buffer(st2), 3, 1))
+    pilot buffer2 = stroke_commit(st2, d, "Eraser")
+    check_rect("cel", rect(0, 1, 8, 7), cel_rect_of(d))
+    test_assert_int("two steps", 2, doc_history_len(d))
+
+    -- Erasing where there is nothing changes nothing.
+    pilot st3 = stroke_begin(doc_sprite(d), L1, 0, brush_default(), ink_erase(), buffer2)
+    stroke_extend_to(st3, doc_sprite(d), 0, 0)
+    commit(st3, d, "Eraser")
+    test_assert_int("still two steps", 2, doc_history_len(d))
+}
+
+task cancelling_a_stroke_changes_nothing() -> void {
+    pilot d = document(8, 8)
+    pilot st = stroke(d, brush_default(), ink_simple(RED))
+    stroke_extend_to(st, doc_sprite(d), 1, 1)
+    stroke_extend_to(st, doc_sprite(d), 3, 1)
+    check_rect("covered", rect(1, 1, 3, 1), stroke_covered(st))
+    sb_free(stroke_cancel(st))
+    test_assert_int("no cels", 0, sprite_cel_count(doc_sprite(d)))
+    test_assert("nothing to undo", not doc_can_undo(d))
+}
+
+task a_stroke_needs_an_existing_cel_position() -> void {
+    pilot d = document(8, 8)
+    pilot outcome = stroke_begin(doc_sprite(d), 7, 0, brush_default(), ink_erase(), sb_new())
+    test_assert_int("unknown layer", 0 - SE_UNKNOWN_LAYER, outcome)
+    test_assert_int("which layer", 7, sp_err_a)
+}
+
+task alpha_lock_mask() -> void {
+    pilot faint_blue = rgba(0, 0, 255, 40)
+    -- Existing pixels take the new colour and keep their alpha.
+    test_assert_int("recolour", RED, lock_alpha(BLUE, RED))
+    test_assert_int("keeps alpha", rgba(255, 0, 0, 40), lock_alpha(faint_blue, RED))
+    test_assert_int("ink alpha ignored", RED, lock_alpha(BLUE, rgba(255, 0, 0, 10)))
+    -- Nothing appears where there was nothing, and nothing can be erased.
+    test_assert_int("nothing appears", COLOR_TRANSPARENT, lock_alpha(COLOR_TRANSPARENT, RED))
+    test_assert_int("nothing erased", faint_blue, lock_alpha(faint_blue, COLOR_TRANSPARENT))
+}
+
+-- Sets the image properties of layer 1 in one undo step.
+task set_image_props(d: int, locked: bool, alpha_lock: bool) -> void {
+    doc_begin(d)
+    pilot p = doc_layer_props(d, L1)
+    props_set_image(p, props_opacity(p), props_blend(p), locked, alpha_lock)
+    doc_end(d, "Props", tx_update_layer(d, L1, p))
+}
+
+task with_alpha_lock_a_stroke_only_recolours_what_is_there() -> void {
+    pilot d = document(8, 8)
+    pilot st = stroke(d, brush_default(), ink_simple(rgba(0, 0, 255, 100)))
+    stroke_extend_to(st, doc_sprite(d), 2, 3)
+    stroke_extend_to(st, doc_sprite(d), 4, 3)
+    commit(st, d, "Pencil")
+    set_image_props(d, false, true)
+
+    -- A red line straight through the three blue pixels and well beyond them.
+    pilot st2 = stroke(d, brush_default(), ink_simple(RED))
+    stroke_extend_to(st2, doc_sprite(d), 0, 3)
+    stroke_extend_to(st2, doc_sprite(d), 7, 3)
+    commit(st2, d, "Pencil")
+    test_assert_int("recoloured", rgba(255, 0, 0, 100), pixel(d, 3, 3))
+    test_assert_int("nothing new", COLOR_TRANSPARENT, pixel(d, 1, 3))
+    check_rect("cel", rect(2, 3, 3, 1), cel_rect_of(d))
+
+    -- The eraser does nothing at all, and leaves no undo step.
+    pilot steps = doc_history_len(d)
+    pilot st3 = stroke(d, brush_new(BRUSH_SQUARE, 8), ink_erase())
+    stroke_extend_to(st3, doc_sprite(d), 4, 4)
+    commit(st3, d, "Eraser")
+    test_assert_int("not erased", rgba(255, 0, 0, 100), pixel(d, 3, 3))
+    test_assert_int("no step", steps, doc_history_len(d))
+}
+
+task try_begin(d: int, layer: int) -> int {
+    pilot outcome = stroke_begin(doc_sprite(d), layer, 0, brush_default(), ink_simple(RED), sb_new())
+    if outcome > 0 {
+        sb_free(stroke_cancel(outcome))
+        give back 0
+    }
+    give back outcome
+}
+
+task a_stroke_cannot_start_on_a_locked_hidden_or_group_layer() -> void {
+    pilot locked = document(8, 8)
+    set_image_props(locked, true, false)
+    test_assert_int("locked", 0 - SE_LAYER_LOCKED, try_begin(locked, L1))
+    test_assert_int("locked id", 1, sp_err_a)
+
+    pilot hidden = document(8, 8)
+    doc_begin(hidden)
+    pilot p = doc_layer_props(hidden, L1)
+    props_set_visible(p, false)
+    doc_end(hidden, "Props", tx_update_layer(hidden, L1, p))
+    test_assert_int("hidden", 0 - SE_LAYER_HIDDEN, try_begin(hidden, L1))
+
+    pilot grouped = document(8, 8)
+    doc_begin(grouped)
+    pilot group = doc_end(grouped, "Add", tx_add_layer(grouped, slot(0, 1), "Group", true))
+    test_assert("group added", group > 0)
+    test_assert_int("group", 0 - SE_NOT_AN_IMAGE_LAYER, try_begin(grouped, group))
+    test_assert_int("group id", group, sp_err_a)
+    test_assert_int("image layer", 0, try_begin(grouped, L1))
+}
+
+-- Settings with the default brush and red ink.
+task settings(pixel_perfect: bool, symmetric: bool, tiled: bool) -> StrokeSettings {
+    give back StrokeSettings { brush: brush_default(), ink: ink_simple(RED), pixel_perfect: pixel_perfect, symmetric: symmetric, tiled: tiled }
+}
+
+task plain() -> StrokeSettings {
+    give back settings(false, false, false)
+}
+
+task stroke_with(d: int, s: StrokeSettings) -> int {
+    pilot st = stroke_begin_with(doc_sprite(d), L1, 0, s, sb_new())
+    test_assert("stroke begins", st > 0)
+    give back st
+}
+
+-- Draws a freehand line through the (x, y) pairs of `path` and commits it.
+task draw(d: int, s: StrokeSettings, path: List<int>) -> void {
+    pilot st = stroke_with(d, s)
+    pilot mut k = 0
+    while k + 1 < path.length() {
+        stroke_extend_to(st, doc_sprite(d), path[k], path[k + 1])
+        k = k + 2
+    }
+    commit(st, d, "Draw")
+}
+
+-- The painted pixels of the layer, row by row, as "x,y x,y ...".
+task painted(d: int) -> word {
+    pilot b = sprite_bounds(doc_sprite(d))
+    pilot mut text = ""
+    for each y in 0..b.h {
+        for each x in 0..b.w {
+            if color_a(pixel(d, x, y)) != 0 {
+                if text != "" { text = text + " " }
+                text = text + word_from_int(x) + "," + word_from_int(y)
+            }
+        }
+    }
+    give back text
+}
+
+-- The painted pixels as a point list. The caller frees it.
+task painted_points(d: int) -> int {
+    pilot b = sprite_bounds(doc_sprite(d))
+    pilot out = pts_new()
+    for each y in 0..b.h {
+        for each x in 0..b.w {
+            if color_a(pixel(d, x, y)) != 0 { pts_push(out, x, y) }
+        }
+    }
+    give back out
+}
+
+task painted_count(d: int) -> int {
+    pilot pts = painted_points(d)
+    pilot n = pts_len(pts)
+    hp_free(pts)
+    give back n
+}
+
+task document_with_symmetry(size: int, kind: int, count: int) -> int {
+    pilot d = document(size, size)
+    doc_set_symmetry(d, kind, count)
+    give back d
+}
+
+task corners_of_an_l_are_recognised() -> void {
+    test_assert("corner 1", is_corner(0, 0, 1, 0, 1, 1))
+    test_assert("corner 2", is_corner(0, 0, 0, 1, 1, 1))
+    test_assert("corner 3", is_corner(5, 5, 5, 4, 4, 4))
+    -- Straight on, a diagonal, and a step back are not.
+    test_assert("straight", not is_corner(0, 0, 1, 0, 2, 0))
+    test_assert("diagonal", not is_corner(0, 0, 1, 1, 2, 2))
+    test_assert("step back", not is_corner(0, 0, 1, 0, 0, 0))
+    test_assert("knight", not is_corner(0, 0, 1, 1, 2, 1))
+}
+
+task pixel_perfect_turns_a_staircase_into_a_diagonal() -> void {
+    pilot stairs = [1, 1, 2, 1, 2, 2, 3, 2, 3, 3, 4, 3, 4, 4]
+
+    pilot flat = document(8, 8)
+    draw(flat, plain(), stairs)
+    test_assert_word("plain", "1,1 2,1 2,2 3,2 3,3 4,3 4,4", painted(flat))
+
+    pilot d = document(8, 8)
+    draw(d, settings(true, false, false), stairs)
+    test_assert_word("pixel perfect", "1,1 2,2 3,3 4,4", painted(d))
+    test_assert_int("one step", 1, doc_history_len(d))
+    doc_undo(d)
+    test_assert_word("undone", "", painted(d))
+}
+
+task pixel_perfect_shows_the_newest_pixel_until_it_turns_out_to_be_a_corner() -> void {
+    pilot d = document(8, 8)
+    pilot st = stroke_with(d, settings(true, false, false))
+    stroke_extend_to(st, doc_sprite(d), 1, 1)
+    stroke_extend_to(st, doc_sprite(d), 2, 1)
+    -- Nothing says yet that (2, 1) is a corner: it is under the pointer and shown.
+    test_assert_int("shown", RED, sb_get(stroke_buffer(st), 2, 1))
+
+    pilot damage = stroke_extend_to(st, doc_sprite(d), 2, 2)
+    test_assert_int("taken back", -1, sb_get(stroke_buffer(st), 2, 1))
+    test_assert_int("newest", RED, sb_get(stroke_buffer(st), 2, 2))
+    -- The pixel that went away is part of what has to be redrawn.
+    test_assert("damage covers it", rect_contains(damage, 2, 1))
+    sb_free(stroke_cancel(st))
+
+    -- Straight lines and long strokes are left as they are.
+    pilot d2 = document(8, 8)
+    draw(d2, settings(true, false, false), [0, 6, 7, 6])
+    test_assert_int("straight line", 8, painted_count(d2))
+}
+
+task has(d: int, x: int, y: int) -> bool {
+    give back color_a(pixel(d, x, y)) != 0
+}
+
+task pixel_perfect_cuts_the_corner_of_a_turn() -> void {
+    pilot d = document(8, 8)
+    draw(d, settings(true, false, false), [1, 1, 5, 1, 5, 5])
+    test_assert("corner gone", not has(d, 5, 1))
+    test_assert("joined", has(d, 4, 1) and has(d, 5, 2))
+    test_assert_int("count", 8, painted_count(d))
+}
+
+task mirror_symmetries_repeat_every_pixel() -> void {
+    pilot path = [1, 2, 3, 2]
+    pilot h = document_with_symmetry(8, SYM_HORIZONTAL, 0)
+    draw(h, settings(false, true, false), path)
+    test_assert_word("horizontal", "1,2 2,2 3,2 4,2 5,2 6,2", painted(h))
+    test_assert_int("horizontal one step", 1, doc_history_len(h))
+
+    pilot v = document_with_symmetry(8, SYM_VERTICAL, 0)
+    draw(v, settings(false, true, false), path)
+    test_assert_word("vertical", "1,2 2,2 3,2 1,5 2,5 3,5", painted(v))
+
+    pilot both = document_with_symmetry(8, SYM_BOTH, 0)
+    draw(both, settings(false, true, false), path)
+    test_assert_word("both", "1,2 2,2 3,2 4,2 5,2 6,2 1,5 2,5 3,5 4,5 5,5 6,5", painted(both))
+    test_assert_int("both one step", 1, doc_history_len(both))
+
+    -- A stroke that does not ask for symmetry ignores the sprite's setting.
+    pilot off = document_with_symmetry(8, SYM_BOTH, 0)
+    draw(off, plain(), path)
+    test_assert_int("ignored", 3, painted_count(off))
+}
+
+task mirrors_work_on_canvases_of_odd_size() -> void {
+    pilot d = document_with_symmetry(7, SYM_BOTH, 0)
+    draw(d, settings(false, true, false), [0, 3, 3, 3])
+    -- The middle row is its own mirror image; the middle pixel too.
+    test_assert_word("middle row", "0,3 1,3 2,3 3,3 4,3 5,3 6,3", painted(d))
+}
+
+task radial_symmetry_of_four_is_exact_quarter_turns() -> void {
+    pilot four = document_with_symmetry(8, SYM_RADIAL, 4)
+    draw(four, settings(false, true, false), [1, 2])
+    test_assert_word("four", "5,1 1,2 6,5 2,6", painted(four))
+
+    pilot two = document_with_symmetry(8, SYM_RADIAL, 2)
+    draw(two, settings(false, true, false), [1, 2])
+    test_assert_word("two", "1,2 6,5", painted(two))
+}
+
+-- How many groups of touching pixels a point list has.
+task components(pts: int) -> int {
+    pilot n = pts_len(pts)
+    pilot seen = hp_new(n, 0)
+    pilot stack = hp_with_capacity(n)
+    pilot mut count = 0
+    for each start in 0..n {
+        if hp_get(seen, start) == 0 {
+            count = count + 1
+            hp_set(seen, start, 1)
+            hp_push(stack, start)
+            while hp_len(stack) > 0 {
+                pilot at = hp_pop(stack)
+                for each j in 0..n {
+                    if hp_get(seen, j) == 0 {
+                        if line_abs(pts_x(pts, j) - pts_x(pts, at)) <= 1 and line_abs(pts_y(pts, j) - pts_y(pts, at)) <= 1 {
+                            hp_set(seen, j, 1)
+                            hp_push(stack, j)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    hp_free(seen)
+    hp_free(stack)
+    give back count
+}
+
+task radial_symmetry_at_other_angles_leaves_no_gaps() -> void {
+    for each count in [3, 5, 6, 7] {
+        pilot d = document_with_symmetry(64, SYM_RADIAL, count)
+        -- Well away from the centre, so the copies do not run into each other.
+        draw(d, settings(false, true, false), [40, 8, 47, 9, 52, 14, 50, 20])
+        pilot pts = painted_points(d)
+        test_assert_int("components {count}", count, components(pts))
+        -- Each copy has about as many pixels as the original line.
+        pilot per_copy = pts_len(pts) / count
+        test_assert("per nth {count}: {per_copy}", per_copy >= 16 and per_copy <= 26)
+        hp_free(pts)
+    }
+}
+
+task symmetry_images_stay_in_step_with_the_copy_count() -> void {
+    pilot kinds = [SYM_OFF, SYM_HORIZONTAL, SYM_VERTICAL, SYM_BOTH, SYM_RADIAL, SYM_RADIAL]
+    pilot counts = [0, 0, 0, 0, 4, 7]
+    for each k in 0..6 {
+        pilot kind = kinds[k]
+        pilot count = counts[k]
+        pilot first = sym_image(kind, count, 0, 3, 9, 20, 20)
+        test_assert("nth 0 is the original", first.x == 3 and first.y == 9)
+        pilot n = sym_copies(kind, count)
+        pilot images = hp_with_capacity(n)
+        for each nth in 0..n {
+            pilot p = sym_image(kind, count, nth, 3, 9, 20, 20)
+            pilot key = p.y * 1000 + p.x
+            pilot mut fresh = true
+            for each i in 0..hp_len(images) {
+                if hp_get(images, i) == key { fresh = false }
+            }
+            if fresh { hp_push(images, key) }
+        }
+        test_assert_int("distinct images {k}", n, hp_len(images))
+        hp_free(images)
+    }
+    test_assert("both exact", sym_is_exact(SYM_BOTH, 0) and sym_is_exact(SYM_RADIAL, 4))
+    test_assert("three is not", not sym_is_exact(SYM_RADIAL, 3))
+}
+
+task tiled_strokes_wrap_around_the_canvas() -> void {
+    pilot d = document(8, 8)
+    draw(d, settings(false, false, true), [6, 3, 10, 3])
+    test_assert_word("wraps", "0,3 1,3 2,3 6,3 7,3", painted(d))
+
+    -- A brush stamped on the corner shows up in all four corners.
+    pilot corner = document(8, 8)
+    pilot s = StrokeSettings { brush: brush_new(BRUSH_SQUARE, 2), ink: ink_simple(RED), pixel_perfect: false, symmetric: false, tiled: true }
+    draw(corner, s, [0, 0])
+    test_assert_word("corners", "0,0 7,0 0,7 7,7", painted(corner))
+
+    -- Without it, the same strokes are cut off at the edge.
+    pilot cut = document(8, 8)
+    draw(cut, plain(), [6, 3, 10, 3])
+    test_assert_word("cut off", "6,3 7,3", painted(cut))
+}
+
+task two_pixel_brush() -> Brush {
+    pilot img = img_new(4, 4)
+    img_set(img, 1, 1, RED)
+    img_set(img, 2, 2, BLUE)
+    pilot b = brush_custom(img)
+    img_free(img)
+    give back b
+}
+
+task a_custom_brush_is_cropped_and_centred() -> void {
+    pilot b = two_pixel_brush()
+    test_assert("custom", brush_is_custom(b))
+    test_assert_int("size", 2, b.size)
+    check_rect("bounds", rect(3, 3, 2, 2), brush_bounds_at(b, 4, 4))
+    pilot foot = brush_footprint(b)
+    test_assert_int("two pixels", 2, pts_len(foot))
+    test_assert("first", pts_x(foot, 0) == -1 and pts_y(foot, 0) == -1)
+    test_assert("second", pts_x(foot, 1) == 0 and pts_y(foot, 1) == 0)
+    hp_free(foot)
+
+    pilot blank = img_new(4, 4)
+    test_assert("nothing visible", brush_is_none(brush_custom(blank)))
+    img_free(blank)
+    pilot wide = img_filled(65, 1, RED)
+    test_assert("too large", brush_is_none(brush_custom(wide)))
+    img_free(wide)
+
+    -- Changing the size does nothing to a custom brush; picking a shape makes it plain.
+    pilot resized = brush_set_size(b, 9)
+    test_assert_int("custom keeps size", 2, resized.size)
+    pilot plain_brush = brush_set_shape(resized, BRUSH_ROUND)
+    test_assert("plain", not brush_is_custom(plain_brush))
+    test_assert_int("plain resizes", 9, brush_set_size(plain_brush, 9).size)
+}
+
+task brush_settings(b: Brush, ink: Ink) -> StrokeSettings {
+    give back stroke_settings(b, ink)
+}
+
+task a_custom_brush_stamps_its_own_colours_with_a_plain_ink() -> void {
+    pilot d = document(8, 8)
+    draw(d, brush_settings(two_pixel_brush(), ink_simple(GREEN)), [4, 4])
+    test_assert_int("own red", RED, pixel(d, 3, 3))
+    test_assert_int("own blue", BLUE, pixel(d, 4, 4))
+    test_assert_int("two pixels", 2, painted_count(d))
+
+    -- Other inks only use its shape.
+    draw(d, brush_settings(two_pixel_brush(), ink_dither(GREEN, COLOR_WHITE, pattern_of(PATTERN_CHECKER), 50)), [4, 4])
+    test_assert_int("dithered 1", GREEN, pixel(d, 3, 3))
+    test_assert_int("dithered 2", GREEN, pixel(d, 4, 4))
+    draw(d, brush_settings(two_pixel_brush(), ink_erase()), [4, 4])
+    test_assert_word("erased", "", painted(d))
+}
+
+task dither_ink_lays_two_colours_in_a_pattern() -> void {
+    test_assert_int("checker 0,0", RED, ink_apply(ink_dither(RED, BLUE, pattern_of(PATTERN_CHECKER), 0), COLOR_WHITE, 0, 0))
+    test_assert_int("checker 1,0", BLUE, ink_apply(ink_dither(RED, BLUE, pattern_of(PATTERN_CHECKER), 0), COLOR_WHITE, 1, 0))
+    test_assert_int("bayer4 0", BLUE, ink_apply(ink_dither(RED, BLUE, pattern_of(PATTERN_BAYER4), 0), COLOR_WHITE, 0, 0))
+    test_assert_int("bayer4 100", RED, ink_apply(ink_dither(RED, BLUE, pattern_of(PATTERN_BAYER4), 100), COLOR_WHITE, 3, 1))
+
+    pilot d = document(8, 8)
+    draw(d, brush_settings(brush_new(BRUSH_SQUARE, 4), ink_dither(RED, BLUE, pattern_of(PATTERN_BAYER2), 50)), [2, 2, 5, 2])
+    for each y in 0..4 {
+        for each x in 0..7 {
+            pilot mut want = BLUE
+            if (x + y) % 2 == 0 { want = RED }
+            test_assert_int("({x}, {y})", want, pixel(d, x, y))
+        }
+    }
+
+    -- A transparent second colour leaves holes rather than painting nothing.
+    pilot holes = ink_dither(RED, rgba(1, 2, 3, 0), pattern_of(PATTERN_CHECKER), 50)
+    test_assert_int("hole", COLOR_TRANSPARENT, ink_apply(holes, BLUE, 1, 0))
+}
+
+task shade_ink_steps_along_a_ramp_once_per_stroke() -> void {
+    pilot dark = rgb(60, 0, 0)
+    pilot mid = rgb(150, 0, 0)
+    pilot light = rgb(250, 0, 0)
+    pilot ramps = hp_with_capacity(2)
+    pilot first = hp_with_capacity(2)
+    hp_push(first, BLUE)
+    hp_push(first, COLOR_WHITE)
+    hp_push(ramps, first)
+    pilot second = hp_with_capacity(3)
+    hp_push(second, dark)
+    hp_push(second, mid)
+    hp_push(second, light)
+    hp_push(ramps, second)
+    pilot up = ink_shade(ramps, 1)
+    pilot down = Ink { kind: up.kind, first: 0, second: 0, pattern: up.pattern, density: 0, ramps: ramps, step: -1 }
+    pilot two = Ink { kind: up.kind, first: 0, second: 0, pattern: up.pattern, density: 0, ramps: ramps, step: 2 }
+    test_assert_int("dark up", mid, ink_apply(up, dark, 0, 0))
+    test_assert_int("light up", light, ink_apply(up, light, 0, 0))
+    test_assert_int("mid down", dark, ink_apply(down, mid, 0, 0))
+    test_assert_int("dark down", dark, ink_apply(down, dark, 0, 0))
+    test_assert_int("two up", light, ink_apply(two, dark, 0, 0))
+    test_assert_int("blue up", COLOR_WHITE, ink_apply(up, BLUE, 0, 0))
+    -- Colours in no ramp, and empty pixels, are left alone.
+    test_assert_int("red", RED, ink_apply(up, RED, 0, 0))
+    test_assert_int("empty", COLOR_TRANSPARENT, ink_apply(up, COLOR_TRANSPARENT, 0, 0))
+
+    pilot d = document(8, 1)
+    pilot row = img_new(4, 1)
+    img_set(row, 0, 0, dark)
+    img_set(row, 1, 0, mid)
+    img_set(row, 2, 0, light)
+    img_set(row, 3, 0, RED)
+    doc_begin(d)
+    doc_end(d, "Paint", tx_set_pixels(d, L1, 0, rect(0, 0, 4, 1), row))
+    img_free(row)
+    -- Back and forth over the same pixels: each still moves one step only.
+    draw(d, brush_settings(brush_default(), up), [0, 0, 7, 0, 0, 0, 7, 0])
+    test_assert_int("0", mid, pixel(d, 0, 0))
+    test_assert_int("1", light, pixel(d, 1, 0))
+    test_assert_int("2", light, pixel(d, 2, 0))
+    test_assert_int("3", RED, pixel(d, 3, 0))
+    test_assert_int("4", COLOR_TRANSPARENT, pixel(d, 4, 0))
+    test_assert_int("two steps", 2, doc_history_len(d))
+}
+
+task shapes_are_mirrored_too() -> void {
+    pilot d = document_with_symmetry(8, SYM_HORIZONTAL, 0)
+    pilot st = stroke_with(d, settings(false, true, false))
+    stroke_stamp_line(st, doc_sprite(d), 0, 0, 2, 2)
+    stroke_fill(st, doc_sprite(d), 1, 6)
+    commit(st, d, "Shape")
+    test_assert_word("mirrored", "0,0 7,0 1,1 6,1 2,2 5,2 1,6 6,6", painted(d))
+}
+
+task main() {
+    line_includes_both_ends()
+    line_never_leaves_a_gap_in_any_direction()
+    round_brush_shapes()
+    square_brush_fills_its_bounds_and_sizes_are_clamped()
+    inks()
+    buffer_tracks_touched_pixels_and_resets_cleanly()
+    a_stroke_previews_without_changing_the_sprite_then_commits_as_one_step()
+    a_fast_stroke_has_no_gaps()
+    strokes_are_clipped_to_the_canvas()
+    erasing_removes_pixels_and_an_empty_stroke_leaves_no_undo_step()
+    cancelling_a_stroke_changes_nothing()
+    a_stroke_needs_an_existing_cel_position()
+    alpha_lock_mask()
+    with_alpha_lock_a_stroke_only_recolours_what_is_there()
+    a_stroke_cannot_start_on_a_locked_hidden_or_group_layer()
+    corners_of_an_l_are_recognised()
+    pixel_perfect_turns_a_staircase_into_a_diagonal()
+    pixel_perfect_shows_the_newest_pixel_until_it_turns_out_to_be_a_corner()
+    pixel_perfect_cuts_the_corner_of_a_turn()
+    mirror_symmetries_repeat_every_pixel()
+    mirrors_work_on_canvases_of_odd_size()
+    radial_symmetry_of_four_is_exact_quarter_turns()
+    radial_symmetry_at_other_angles_leaves_no_gaps()
+    symmetry_images_stay_in_step_with_the_copy_count()
+    tiled_strokes_wrap_around_the_canvas()
+    a_custom_brush_is_cropped_and_centred()
+    a_custom_brush_stamps_its_own_colours_with_a_plain_ink()
+    dither_ink_lays_two_colours_in_a_pattern()
+    shade_ink_steps_along_a_ramp_once_per_stroke()
+    shapes_are_mirrored_too()
+}
