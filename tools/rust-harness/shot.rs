@@ -149,6 +149,63 @@ mod shot {
         fb
     }
 
+    // Line format read by the FREAK paint tests (tests/samples/screens/README.md).
+    fn f(x: f32) -> String { format!("{}", x as f64) }
+    fn col(c: egui::Color32) -> String { let a = c.to_array(); format!("{:02x}{:02x}{:02x}{:02x}", a[0], a[1], a[2], a[3]) }
+    fn tex(t: TextureId) -> String { match t { TextureId::Managed(n) => format!("m{n}"), TextureId::User(n) => format!("u{n}") } }
+    fn kind(k: egui::StrokeKind) -> u8 { match k { egui::StrokeKind::Inside => 0, egui::StrokeKind::Middle => 1, egui::StrokeKind::Outside => 2 } }
+    fn rect_s(r: egui::Rect) -> String { format!("{} {} {} {}", f(r.min.x), f(r.min.y), f(r.max.x), f(r.max.y)) }
+    fn mesh_s(m: &egui::epaint::Mesh) -> String {
+        let mut o = format!("{} {}", tex(m.texture_id), m.vertices.len());
+        for v in &m.vertices { o += &format!(" {} {} {} {} {}", f(v.pos.x), f(v.pos.y), f(v.uv.x), f(v.uv.y), col(v.color)); }
+        o += &format!(" {}", m.indices.len());
+        for i in &m.indices { o += &format!(" {i}"); }
+        o
+    }
+    fn dump_shapes(shapes: &[egui::epaint::ClippedShape]) -> String {
+        use egui::epaint::Shape;
+        let mut o = String::new();
+        fn one(o: &mut String, shape: &Shape) {
+            match shape {
+                Shape::Noop => {}
+                Shape::Vec(v) => for s in v { one(o, s) },
+                Shape::Rect(r) => {
+                    let c = r.corner_radius;
+                    let (bt, uv) = match &r.brush { Some(b) => (tex(b.fill_texture_id), rect_s(b.uv)), None => ("-".to_string(), "0 0 0 0".to_string()) };
+                    let rp = match r.round_to_pixels { None => -1, Some(false) => 0, Some(true) => 1 };
+                    *o += &format!("rect {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n", rect_s(r.rect), c.nw, c.ne, c.sw, c.se, col(r.fill), f(r.stroke.width), col(r.stroke.color), kind(r.stroke_kind), rp, f(r.blur_width), bt, uv, f(r.angle));
+                }
+                Shape::LineSegment { points, stroke } => {
+                    *o += &format!("seg {} {} {} {} {} {}\n", f(points[0].x), f(points[0].y), f(points[1].x), f(points[1].y), f(stroke.width), col(stroke.color));
+                }
+                Shape::Circle(c) => {
+                    *o += &format!("circle {} {} {} {} {} {}\n", f(c.center.x), f(c.center.y), f(c.radius), col(c.fill), f(c.stroke.width), col(c.stroke.color));
+                }
+                Shape::Path(p) => {
+                    let sc = match &p.stroke.color { egui::epaint::ColorMode::Solid(c) => col(*c), _ => panic!("uv path colour") };
+                    *o += &format!("path {} {} {} {} {} {}", p.closed as u8, col(p.fill), f(p.stroke.width), sc, kind(p.stroke.kind), p.points.len());
+                    for q in &p.points { *o += &format!(" {} {}", f(q.x), f(q.y)); }
+                    *o += "\n";
+                }
+                Shape::Mesh(m) => { *o += &format!("mesh {}\n", mesh_s(m)); }
+                Shape::Text(t) => {
+                    let g = &t.galley;
+                    let ov = match t.override_text_color { Some(c) => col(c), None => "-".to_string() };
+                    *o += &format!("text {} {} {} {} {} {} {} {} {}\n", f(t.pos.x), f(t.pos.y), ov, col(t.fallback_color), f(t.opacity_factor), f(t.angle), f(t.underline.width), col(t.underline.color), g.rows.len());
+                    for r in &g.rows {
+                        *o += &format!("row {} {} {} {} {} {}\n", f(r.pos.x), f(r.pos.y), rect_s(r.row.visuals.mesh_bounds), r.row.visuals.glyph_vertex_range.start, r.row.visuals.glyph_vertex_range.end, mesh_s(&r.row.visuals.mesh));
+                    }
+                }
+                other => panic!("shape not dumped: {other:?}"),
+            }
+        }
+        for c in shapes {
+            o += &format!("clip {}\n", rect_s(c.clip_rect));
+            one(&mut o, &c.shape);
+        }
+        o
+    }
+
     #[test]
     fn dump_shot() {
         let out = std::path::Path::new("/tmp/rust-shot");
@@ -170,7 +227,23 @@ mod shot {
         }
         let output = last.unwrap();
         std::fs::write(out.join("shapes.txt"), format!("{:#?}", output.shapes)).unwrap();
+        std::fs::write(out.join("shapes.lines"), dump_shapes(&output.shapes)).unwrap();
+        for (id, t) in &textures {
+            let mut bytes = Vec::new();
+            for p in &t.px { for i in 0..4 { bytes.push((p[i] * 255.0).round() as u8); } }
+            let img = acms_core::image::Image::from_rgba_bytes(t.w as u32, t.h as u32, &bytes).unwrap();
+            let mut png = Vec::new();
+            acms_io::png::encode_png(&img, &mut png).unwrap();
+            let lin = if t.linear { "linear" } else { "nearest" };
+            std::fs::write(out.join(format!("tex-{}-{lin}.png", tex(*id))), png).unwrap();
+        }
+        std::fs::write(out.join("pixels_per_point.txt"), format!("{}\n", output.pixels_per_point)).unwrap();
         let prims = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+        let mut pl = String::new();
+        for p in &prims {
+            if let Primitive::Mesh(m) = &p.primitive { pl += &format!("prim {} {}\n", rect_s(p.clip_rect), mesh_s(m)); }
+        }
+        std::fs::write(out.join("prims.lines"), pl).unwrap();
         for (fixed, name) in [(false, "soft.png"), (true, "soft8.png")] {
             let fb = rasterize(&prims, &textures, 1280, 800, [0.0, 0.0, 0.0, 1.0], fixed);
             let mut bytes = Vec::new();
