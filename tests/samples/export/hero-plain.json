@@ -1,0 +1,71 @@
+{
+  "frames": {
+    "hero 0.acms": {
+      "frame": {
+        "x": 0,
+        "y": 0,
+        "w": 16,
+        "h": 12
+      },
+      "rotated": false,
+      "trimmed": false,
+      "spriteSourceSize": {
+        "x": 0,
+        "y": 0,
+        "w": 16,
+        "h": 12
+      },
+      "sourceSize": {
+        "w": 16,
+        "h": 12
+      },
+      "duration": 80
+    },
+    "hero 1.acms": {
+      "frame": {
+        "x": 16,
+        "y": 0,
+        "w": 16,
+        "h": 12
+      },
+      "rotated": false,
+      "trimmed": false,
+      "spriteSourceSize": {
+        "x": 0,
+        "y": 0,
+        "w": 16,
+        "h": 12
+      },
+      "sourceSize": {
+        "w": 16,
+        "h": 12
+      },
+      "duration": 120
+    }
+  },
+  "meta": {
+    "app": "ACMS mk3",
+    "version": "0.4.2",
+    "image": "hero.png",
+    "format": "RGBA8888",
+    "size": {
+      "w": 32,
+      "h": 12
+    },
+    "scale": "1",
+    "frameTags": [],
+    "layers": [
+      {
+        "name": "Ground",
+        "opacity": 255,
+        "blendMode": "normal"
+      },
+      {
+        "name": "Body",
+        "opacity": 255,
+        "blendMode": "normal"
+      }
+    ],
+    "slices": []
+  }
+}
