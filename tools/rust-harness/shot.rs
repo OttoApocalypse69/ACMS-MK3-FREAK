@@ -206,6 +206,46 @@ mod shot {
         o
     }
 
+    // Every galley in the frame: its job and what the layout made of it (galleys.lines).
+    fn dump_galleys(shapes: &[egui::epaint::ClippedShape]) -> String {
+        use egui::epaint::Shape;
+        fn hex(s: &str) -> String { if s.is_empty() { "-".to_string() } else { s.bytes().map(|b| format!("{b:02x}")).collect() } }
+        fn stroke(s: egui::Stroke) -> String { format!("{} {}", f(s.width), col(s.color)) }
+        fn align(a: egui::Align) -> u8 { match a { egui::Align::Min => 0, egui::Align::Center => 1, egui::Align::Max => 2 } }
+        fn one(o: &mut String, shape: &Shape) {
+            match shape {
+                Shape::Vec(v) => for s in v { one(o, s) },
+                Shape::Text(t) => {
+                    let g = &t.galley;
+                    let j = &g.job;
+                    let rows = if j.wrap.max_rows == usize::MAX { -1 } else { j.wrap.max_rows as i64 };
+                    let over = j.wrap.overflow_character.map_or(-1, |c| c as i64);
+                    *o += &format!("job {} {} {} {} {} {} {} {} {} {} {} {}\n", hex(&j.text), f(j.wrap.max_width), rows, j.wrap.break_anywhere as u8, over,
+                        f(j.first_row_min_height), j.break_on_newline as u8, align(j.halign), j.justify as u8, j.round_output_to_gui as u8, j.keep_trailing_whitespace as u8, j.sections.len());
+                    for s in &j.sections {
+                        let fm = &s.format;
+                        let fam = match &fm.font_id.family { egui::FontFamily::Proportional => 0, egui::FontFamily::Monospace => 1, other => panic!("family {other:?}") };
+                        *o += &format!("sec {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n", f(s.leading_space), s.byte_range.start.0, s.byte_range.end.0, f(fm.font_id.size), fam, col(fm.color),
+                            f(fm.extra_letter_spacing), fm.line_height.map_or(-1.0, |h| h as f64), col(fm.background), f(fm.expand_bg), fm.italics as u8, stroke(fm.underline), stroke(fm.strikethrough), align(fm.valign));
+                    }
+                    *o += &format!("galley {} {} {} {} {} {} {}\n", f(g.pixels_per_point), rect_s(g.rect), rect_s(g.mesh_bounds), g.elided as u8, f(g.intrinsic_size().x), f(g.intrinsic_size().y), g.rows.len());
+                    for r in &g.rows {
+                        *o += &format!("grow {} {} {} {} {} {} {} {}\n", f(r.pos.x), f(r.pos.y), f(r.row.size.x), f(r.row.size.y), r.ends_with_newline as u8, r.row.glyphs.len(), r.row.visuals.glyph_index_start, r.row.visuals.mesh.vertices.len());
+                        for gl in &r.row.glyphs {
+                            let u = gl.uv_rect;
+                            *o += &format!("glyph {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n", gl.chr as u32, f(gl.pos.x), f(gl.pos.y), f(gl.advance_width), f(gl.line_height),
+                                f(gl.font_face_height), f(gl.font_face_ascent), f(gl.font_height), f(gl.font_ascent), f(u.offset.x), f(u.offset.y), f(u.size.x), f(u.size.y), u.min[0], u.min[1], u.max[0], u.max[1], gl.first_vertex);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut o = String::new();
+        for c in shapes { one(&mut o, &c.shape); }
+        o
+    }
+
     #[test]
     fn dump_shot() {
         let out = std::path::Path::new("/tmp/rust-shot");
@@ -228,6 +268,7 @@ mod shot {
         let output = last.unwrap();
         std::fs::write(out.join("shapes.txt"), format!("{:#?}", output.shapes)).unwrap();
         std::fs::write(out.join("shapes.lines"), dump_shapes(&output.shapes)).unwrap();
+        std::fs::write(out.join("galleys.lines"), dump_galleys(&output.shapes)).unwrap();
         for (id, t) in &textures {
             let mut bytes = Vec::new();
             for p in &t.px { for i in 0..4 { bytes.push((p[i] * 255.0).round() as u8); } }
