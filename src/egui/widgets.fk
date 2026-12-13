@@ -5,14 +5,14 @@
 -- A WText is egui's WidgetText: plain text (rich = false) or RichText. The calls that
 -- change a RichText (wt_weak, wt_color, ...) change it in place and give it back, so they
 -- chain like egui's builder: wt_weak(rich("No sprite open")).
-use self::fmath::{f32r, fadd, fsub, fmul, fround, ffloor}
-use self::emath::{ERect, floor_ui, ALIGN_MIN, ALIGN_CENTER, ALIGN_MAX, rect, width, height, inf, is_finite, at_least, at_most, emax, sub_margin, add_margin, align_size_within_rect, midpoint}
+use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fround, ffloor}
+use self::emath::{ERect, floor_ui, ALIGN_MIN, ALIGN_CENTER, ALIGN_MAX, rect, width, height, inf, is_finite, at_least, at_most, emax, sub_margin, add_margin, align_size_within_rect, midpoint, rect_from_center_size, center_x, center_y}
 use self::style::{Style, WV, TS_SMALL, TS_BODY, TS_MONOSPACE, TS_BUTTON, TS_HEADING, FAM_PROPORTIONAL, FAM_MONOSPACE, WRAP_EXTEND, WRAP_WRAP, WRAP_TRUNCATE, WS_INACTIVE, PLACEHOLDER, TRANSPARENT, style_wv, text_color, weak_text_color, strong_text_color, ts_size, ts_family}
 use self::context::{SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, in_ppp}
-use self::shapes::{SK_INSIDE}
+use self::shapes::{SK_INSIDE, SK_MIDDLE}
 use self::font::{fn_family_metrics, fm_row_height}
 use self::text::{ELLIPSIS, NO_ROW_LIMIT, job_new, job_wrap, job_section, section_format, section_lines, layout_job, job_set_align, job_set_first_row_min_height, job_first_section, section_set_leading, gl_get, L_ISX, L_ISY}
-use self::ui::{Ui, Response, Layout, Painter, DIR_LEFT_TO_RIGHT, ui_text_valign, ui_wrap_mode, ui_available_width, ui_available_size, au_w, au_h, ui_allocate_exact_size, ae_rect, ui_allocate_space, ui_allocate_response, ui_available_rect_before_wrap, ui_interact, ui_next_auto_id, ui_is_rect_visible, ui_add_space, ui_layer, horizontal_placement, horizontal_justify, horizontal_align, vertical_align, is_horizontal, painter_rect_at, painter_galley_at, painter_hline, painter_vline, galley_w, galley_h, read_response_state, response_state}
+use self::ui::{Ui, Response, Layout, Painter, DIR_LEFT_TO_RIGHT, ui_text_valign, ui_wrap_mode, ui_available_width, ui_available_size, au_w, au_h, ui_allocate_exact_size, ae_rect, ui_allocate_space, ui_allocate_response, ui_available_rect_before_wrap, ui_interact, ui_next_auto_id, ui_is_rect_visible, ui_add_space, ui_layer, horizontal_placement, horizontal_justify, horizontal_align, vertical_align, is_horizontal, painter_rect_at, painter_galley_at, painter_hline, painter_vline, painter_path, galley_w, galley_h, read_response_state, response_state}
 
 -- ---------------------------------------------------------------------------
 -- WidgetText.
@@ -358,13 +358,15 @@ shape Button {
     sense: int
     prefix: WText
     has_prefix: bool
+    suffix: WText
+    has_suffix: bool
     gap: num
     wrap: int
 }
 
 -- Button::new (frame -1 = the style's button_frame, selected -1 = not selectable).
 task button_new(w: WText) -> Button {
-    give back Button { text: w, shortcut: wt(""), has_shortcut: false, fill: -1, stroke_w: -1.0, stroke_c: 0, small: false, frame: -1, frame_when_inactive: true, min_w: 0.0, min_h: 0.0, radius: -1, selected: -1, enabled: true, sense: SENSE_CLICK, prefix: wt(""), has_prefix: false, gap: -1.0, wrap: -1 }
+    give back Button { text: w, shortcut: wt(""), has_shortcut: false, fill: -1, stroke_w: -1.0, stroke_c: 0, small: false, frame: -1, frame_when_inactive: true, min_w: 0.0, min_h: 0.0, radius: -1, selected: -1, enabled: true, sense: SENSE_CLICK, prefix: wt(""), has_prefix: false, suffix: wt(""), has_suffix: false, gap: -1.0, wrap: -1 }
 }
 
 -- Button::shortcut_text: a grow atom, then the text made weak.
@@ -388,6 +390,13 @@ task button_frame(b: Button, frame: bool) -> Button {
 task button_prefix(b: Button, w: WText) -> Button {
     b.prefix = w
     b.has_prefix = true
+    give back b
+}
+
+-- A text atom after the button's text (DragValue::suffix).
+task button_suffix(b: Button, w: WText) -> Button {
+    b.suffix = w
+    b.has_suffix = true
     give back b
 }
 
@@ -535,6 +544,14 @@ task button_ui(u: Ui, b: Button) -> Response {
         intrinsic_w = fadd(intrinsic_w, gl_get(pf_g, L_ISX))
         cross = emax(cross, galley_h(pf_g))
     }
+    pilot mut sf_g = -1
+    if b.has_suffix {
+        n_atoms = n_atoms + 1
+        sf_g = wt_galley(u, b.suffix, WRAP_EXTEND, inner_avail_w, TS_BODY)
+        inner_w = fadd(inner_w, galley_w(sf_g))
+        intrinsic_w = fadd(intrinsic_w, gl_get(sf_g, L_ISX))
+        cross = emax(cross, galley_h(sf_g))
+    }
     if n_atoms > 1 {
         pilot gaps = fmul(gap, (n_atoms - 1).to_num())
         inner_w = fadd(inner_w, gaps)
@@ -581,6 +598,13 @@ task button_ui(u: Ui, b: Button) -> Response {
         pilot cell = rect(cursor, aligned.y0, fadd(cursor, tw), aligned.y1)
         pilot item = align_size_within_rect(ALIGN_CENTER, ALIGN_CENTER, tw, galley_h(g), cell)
         painter_galley_at(u.painter, -1, item.x0, item.y0, g, bs_text, -1, 0.0, TRANSPARENT)
+        if b.has_suffix {
+            cursor = fadd(fadd(cursor, tw), gap)
+            pilot fw = galley_w(sf_g)
+            pilot cell3 = rect(cursor, aligned.y0, fadd(cursor, fw), aligned.y1)
+            pilot item3 = align_size_within_rect(ALIGN_CENTER, ALIGN_CENTER, fw, galley_h(sf_g), cell3)
+            painter_galley_at(u.painter, -1, item3.x0, item3.y0, sf_g, bs_text, -1, 0.0, TRANSPARENT)
+        }
         if b.has_shortcut {
             cursor = fadd(fadd(cursor, tw), gap)
             -- The empty grow atom between the text and the shortcut.
@@ -596,6 +620,60 @@ task button_ui(u: Ui, b: Button) -> Response {
 
 task ui_button(u: Ui, text: word) -> Response {
     give back button_ui(u, button_new(wt(text)))
+}
+
+-- ---------------------------------------------------------------------------
+-- Checkbox.
+
+-- Checkbox::ui (egui 0.36.2 widgets/checkbox.rs): the icon atom and the text in an
+-- AtomLayout with no frame. Gives back the response; `changed` when clicked (the caller
+-- flips its bool).
+task checkbox(u: Ui, checked: bool, text: word) -> Response {
+    pilot s = u.style
+    pilot id = ui_next_auto_id(u)
+    pilot state = read_response_state(id)
+    pilot v = style_wv(s, state)
+    pilot cb = s.icon_width
+    pilot min_side = at_least(s.interact_y, cb)
+    pilot icon_w = cb
+    pilot icon_h = at_least(cb, min_side)
+    pilot gap = s.icon_spacing
+    ui_available_size(u)
+    pilot g = wt_galley(u, wt(text), ui_wrap_mode(u), fsub(at_least(au_w, s.interact_y), fadd(icon_w, gap)), TS_BODY)
+    pilot inner_w = fadd(fadd(icon_w, gap), galley_w(g))
+    pilot cross = emax(icon_h, galley_h(g))
+    pilot outer_w = at_least(inner_w, s.interact_y)
+    pilot outer_h = at_least(cross, min_side)
+    pilot r = ui_allocate_space(u, outer_w, outer_h)
+    pilot resp = ui_interact(u, r, id, SENSE_CLICK)
+    resp.intrinsic_w = outer_w
+    resp.intrinsic_h = outer_h
+    if resp.clicked { resp.changed = true }
+    if ui_is_rect_visible(u, resp.rect) {
+        pilot aligned = align_size_within_rect(horizontal_align(u.layout), vertical_align(u.layout), inner_w, cross, r)
+        pilot icon_cell = rect(aligned.x0, aligned.y0, fadd(aligned.x0, icon_w), aligned.y1)
+        pilot icon = align_size_within_rect(ALIGN_CENTER, ALIGN_CENTER, icon_w, icon_h, icon_cell)
+        pilot tx = fadd(fadd(aligned.x0, icon_w), gap)
+        pilot tcell = rect(tx, aligned.y0, fadd(tx, galley_w(g)), aligned.y1)
+        pilot titem = align_size_within_rect(ALIGN_CENTER, ALIGN_CENTER, galley_w(g), galley_h(g), tcell)
+        pilot mut tc = s.override_text_color
+        if tc == -1 { tc = v.fg_stroke_c }
+        painter_galley_at(u.painter, -1, titem.x0, titem.y0, g, tc, -1, 0.0, TRANSPARENT)
+        pilot big = rect_from_center_size(fadd(icon.x0, fdiv(cb, 2.0)), center_y(icon), cb, cb)
+        painter_rect_at(u.painter, -1, big, v.cr_nw, v.cr_ne, v.cr_sw, v.cr_se, v.bg_fill, v.bg_stroke_w, v.bg_stroke_c, SK_INSIDE)
+        if checked {
+            pilot small = rect_from_center_size(center_x(big), center_y(big), s.icon_width_inner, s.icon_width_inner)
+            pilot mut pts: List<num> = []
+            pts.push(small.x0)
+            pts.push(center_y(small))
+            pts.push(center_x(small))
+            pts.push(small.y1)
+            pts.push(small.x1)
+            pts.push(small.y0)
+            painter_path(u.painter, pts, false, TRANSPARENT, v.fg_stroke_w, v.fg_stroke_c, SK_MIDDLE)
+        }
+    }
+    give back resp
 }
 
 -- ---------------------------------------------------------------------------
