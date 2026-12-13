@@ -60,6 +60,8 @@ context = "src/egui/context.fk"
 ui = "src/egui/ui.fk"
 widgets = "src/egui/widgets.fk"
 containers = "src/egui/containers.fk"
+scroll = "src/egui/scroll.fk"
+dock = "src/egui/dock.fk"
 
 [tests]
 heap = "tests/heap_test.fk"

@@ -1,0 +1,839 @@
+-- acms::dock: egui_dock 0.21.1's DockState (main surface) and DockArea, without closures.
+--
+-- The tree is egui_dock's binary tree: node i has children 2i+1 and 2i+2. Leaves hold their
+-- tabs in a heap vector (acms::heap); a tab is an int the app picks (ACMS: its panel kinds).
+-- What egui_dock asks a TabViewer for, the app gives the dock beforehand per tab
+-- (dock_tab_info, dock_tab_body_override).
+--
+-- A frame shows the dock like this:
+--
+--     dock_begin(ui, style)
+--     while dock_next(ui) {
+--         show_panel(dock_body(), dock_tab())
+--         dock_leaf_end(ui)
+--     }
+--     dock_end(ui)
+--
+-- Not ported yet: tab drag and drop with its overlay, windows (floating surfaces), closing
+-- tabs (close clicks are recorded in dock_close_requests), tab context menus, keyboard focus
+-- styles' focus, the tab bar's scroll bar drag, collapsing.
+use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fround, ffloor, fceil}
+use self::emath::{ERect, ALIGN_MIN, ALIGN_CENTER, rect, rect_from_min_size, rect_from_center_size, width, height, center_x, center_y, expand, expand2, shrink, shrink2, intersect, contains, emax, emin, inf, remap_clamp, lerp}
+use self::style::{Style, TRANSPARENT, Tokens, tokens, text_color, strong_text_color, TS_BUTTON}
+use self::context::{id_new, id_with, id_word, id_with_word, in_ppp, in_has_pointer, in_px, in_py, in_released, in_scroll_x, in_scroll_y, in_dx, in_dy, ix_top_layer, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG}
+use self::shapes::{SK_INSIDE, SK_OUTSIDE}
+use self::heap::{hp_new, hp_len, hp_get, hp_push, hp_with_capacity}
+use self::ui::{Ui, Response, layout_top_down_justified, layout_left_to_right, ui_child, ui_end, ui_new, ui_stk_set, ub_new, ub_max_rect, ub_layout, ub_id_salt, ub_layer, ui_style_mut, ui_set_clip_rect, ui_clip, ui_layer, ui_available_width, ui_available_height, ui_available_rect_before_wrap, ui_expand_to_include_rect, ui_allocate_exact_size, ae_rect, ui_allocate_space, ui_allocate_rect, ui_interact, painter_rect_at, painter_hline, painter_line_segment, painter_galley, galley_w, galley_h}
+use self::widgets::{wt, wt_galley}
+use self::containers::{Frame, FramePrep, frame_new, frame_inner_margin, frame_begin, frame_end}
+use self::scroll::{ScrollPrep, scroll_new, scroll_begin, scroll_end}
+
+-- Node kinds.
+pilot NK_EMPTY = 0
+pilot NK_LEAF = 1
+pilot NK_HORIZONTAL = 2
+pilot NK_VERTICAL = 3
+
+-- Split.
+pilot SPLIT_LEFT = 0
+pilot SPLIT_RIGHT = 1
+pilot SPLIT_ABOVE = 2
+pilot SPLIT_BELOW = 3
+
+-- Style::TAB_* sizes.
+pilot TAB_CLOSE_BUTTON_SIZE = 24.0
+pilot TAB_CLOSE_X_SIZE = 9.0
+
+-- ---------------------------------------------------------------------------
+-- Style (egui_dock::Style, the parts the main surface uses).
+
+-- TabInteractionStyle.
+shape TabIS {
+    outline: int
+    bg: int
+    text: int
+    nw: int
+    ne: int
+    sw: int
+    se: int
+}
+
+shape DockStyle {
+    border_w: num
+    border_c: int
+    border_radius: int
+    -- SeparatorStyle.
+    sep_width: num
+    sep_extra_interact: num
+    sep_extra: num
+    sep_idle: int
+    sep_hovered: int
+    sep_dragged: int
+    -- TabBarStyle.
+    bar_bg: int
+    bar_height: num
+    bar_nw: int
+    bar_ne: int
+    bar_sw: int
+    bar_se: int
+    bar_hline: int
+    bar_fill: bool
+    bar_scroll_on_overflow: bool
+    -- TabStyle.
+    active: TabIS
+    inactive: TabIS
+    focused: TabIS
+    hovered: TabIS
+    active_kb: TabIS
+    inactive_kb: TabIS
+    focused_kb: TabIS
+    tab_spacing: num
+    tab_min_width: num
+    hline_below_active: bool
+    -- TabBodyStyle.
+    body_margin: num
+    body_stroke_w: num
+    body_stroke_c: int
+    body_radius: int
+    body_bg: int
+    -- ButtonsStyle (close buttons).
+    close_bg: int
+    close_color: int
+    close_active: int
+    -- OverlayStyle.
+    selection: int
+}
+
+task tab_is(outline: int, bg: int, text: int, nw: int, ne: int) -> TabIS {
+    give back TabIS { outline: outline, bg: bg, text: text, nw: nw, ne: ne, sw: 0, se: 0 }
+}
+
+task tab_is_copy(t: TabIS) -> TabIS {
+    give back TabIS { outline: t.outline, bg: t.bg, text: t.text, nw: t.nw, ne: t.ne, sw: t.sw, se: t.se }
+}
+
+-- ecolor::tint_color_towards.
+task tint_color_towards(c: int, target: int) -> int {
+    pilot mut r = c.shr_logical(24) & 255
+    pilot mut g = c.shr_logical(16) & 255
+    pilot mut b = c.shr_logical(8) & 255
+    pilot mut a = c & 255
+    pilot tr = target.shr_logical(24) & 255
+    pilot tg = target.shr_logical(16) & 255
+    pilot tb = target.shr_logical(8) & 255
+    if a == 0 {
+        r = r / 2
+        g = g / 2
+        b = b / 2
+    } else if a < 170 {
+        pilot div = (2 * 255 / a) & 255
+        r = (r / 2 + tr / div) & 255
+        g = (g / 2 + tg / div) & 255
+        b = (b / 2 + tb / div) & 255
+        a = a / 2
+    } else {
+        r = r / 2 + tr / 2
+        g = g / 2 + tg / 2
+        b = b / 2 + tb / 2
+    }
+    give back (r << 24) | (g << 16) | (b << 8) | a
+}
+
+-- Style::from_egui.
+task dock_style_from_egui(s: Style) -> DockStyle {
+    pilot act = s.w_active
+    pilot ina = s.w_inactive
+    pilot non = s.w_noninteractive
+    pilot hov = s.w_hovered
+    pilot active = tab_is(non.bg_stroke_c, s.window_fill, text_color(s), act.cr_nw, act.cr_ne)
+    pilot inactive = tab_is(tint_color_towards(non.bg_stroke_c, s.extreme_bg_color), tint_color_towards(s.window_fill, s.extreme_bg_color), text_color(s), act.cr_nw, act.cr_ne)
+    pilot focused = tab_is(non.bg_stroke_c, s.window_fill, strong_text_color(s), act.cr_nw, act.cr_ne)
+    pilot hovered = tab_is(hov.bg_stroke_c, inactive.bg, strong_text_color(s), act.cr_nw, act.cr_ne)
+    pilot active_kb = tab_is(hov.bg_stroke_c, s.window_fill, strong_text_color(s), act.cr_nw, act.cr_ne)
+    pilot inactive_kb = tab_is(hov.bg_stroke_c, inactive.bg, strong_text_color(s), act.cr_nw, act.cr_ne)
+    pilot focused_kb = tab_is(hov.bg_stroke_c, s.window_fill, strong_text_color(s), act.cr_nw, act.cr_ne)
+    give back DockStyle { border_w: 0.0, border_c: TRANSPARENT, border_radius: 0, sep_width: 1.0, sep_extra_interact: 2.0, sep_extra: 175.0, sep_idle: non.bg_stroke_c, sep_hovered: hov.fg_stroke_c, sep_dragged: act.fg_stroke_c, bar_bg: s.extreme_bg_color, bar_height: 24.0, bar_nw: ina.cr_nw + 2, bar_ne: ina.cr_ne + 2, bar_sw: 0, bar_se: 0, bar_hline: non.bg_stroke_c, bar_fill: false, bar_scroll_on_overflow: true, active: active, inactive: inactive, focused: focused, hovered: hovered, active_kb: active_kb, inactive_kb: inactive_kb, focused_kb: focused_kb, tab_spacing: 0.0, tab_min_width: -1.0, hline_below_active: false, body_margin: s.window_margin.to_num(), body_stroke_w: non.bg_stroke_w, body_stroke_c: non.bg_stroke_c, body_radius: act.cr_nw, body_bg: s.window_fill, close_bg: hov.bg_fill, close_color: text_color(s), close_active: strong_text_color(s), selection: TRANSPARENT }
+}
+
+-- acms-app theme::dock_style.
+task acms_dock_style(s: Style, kind: int) -> DockStyle {
+    pilot t = tokens(kind)
+    pilot d = dock_style_from_egui(s)
+    d.border_w = 0.0
+    d.border_c = TRANSPARENT
+    d.bar_bg = t.surface
+    d.bar_hline = t.border
+    d.bar_height = 30.0
+    d.body_bg = t.panel
+    d.body_stroke_w = 0.0
+    d.body_stroke_c = TRANSPARENT
+    d.body_margin = 12.0
+    d.active.bg = t.panel
+    d.active.text = t.text
+    d.active.outline = t.border
+    d.focused.bg = t.panel
+    d.focused.text = t.text
+    d.focused.outline = t.border
+    d.inactive.bg = t.surface
+    d.inactive.text = t.text_muted
+    d.inactive.outline = TRANSPARENT
+    d.hovered.bg = t.control
+    d.hovered.text = t.text
+    d.hovered.outline = TRANSPARENT
+    d.sep_extra = 64.0
+    d.sep_idle = t.border
+    d.sep_hovered = t.accent
+    d.sep_dragged = t.accent
+    d.selection = gamma_multiply_dock(t.accent, 0.35)
+    give back d
+}
+
+task gamma_multiply_dock(c: int, f: num) -> int {
+    pilot r = c.shr_logical(24) & 255
+    pilot g = c.shr_logical(16) & 255
+    pilot b = c.shr_logical(8) & 255
+    pilot a = c & 255
+    give back (rnd(r, f) << 24) | (rnd(g, f) << 16) | (rnd(b, f) << 8) | rnd(a, f)
+}
+
+task rnd(v: int, f: num) -> int {
+    give back fround(fmul(v.to_num(), f)).to_int()
+}
+
+-- ---------------------------------------------------------------------------
+-- The tree (DockState's main surface).
+
+pilot mut dk_kind: List<int> = [0]
+pilot mut dk_frac: List<num> = [0.0]
+pilot mut dk_x0: List<num> = [0.0]
+pilot mut dk_y0: List<num> = [0.0]
+pilot mut dk_x1: List<num> = [0.0]
+pilot mut dk_y1: List<num> = [0.0]
+pilot mut dk_tabs: List<int> = [0]
+pilot mut dk_active: List<int> = [0]
+pilot mut dk_scroll: List<num> = [0.0]
+pilot mut dk_focused = -1
+
+task dk_clear() -> void {
+    dk_kind.clear()
+    dk_frac.clear()
+    dk_x0.clear()
+    dk_y0.clear()
+    dk_x1.clear()
+    dk_y1.clear()
+    dk_tabs.clear()
+    dk_active.clear()
+    dk_scroll.clear()
+}
+
+task dk_push_empty() -> void {
+    dk_kind.push(NK_EMPTY)
+    dk_frac.push(0.5)
+    dk_x0.push(inf())
+    dk_y0.push(inf())
+    dk_x1.push(0.0 - inf())
+    dk_y1.push(0.0 - inf())
+    dk_tabs.push(-1)
+    dk_active.push(0)
+    dk_scroll.push(0.0)
+}
+
+task dk_len() -> int {
+    give back dk_kind.length()
+}
+
+task dk_is_leaf(i: int) -> bool {
+    give back i < dk_len() and dk_kind[i] == NK_LEAF
+}
+
+task dk_is_parent(i: int) -> bool {
+    give back i < dk_len() and (dk_kind[i] == NK_HORIZONTAL or dk_kind[i] == NK_VERTICAL)
+}
+
+task dk_rect(i: int) -> ERect {
+    give back rect(dk_x0[i], dk_y0[i], dk_x1[i], dk_y1[i])
+}
+
+task dk_set_rect(i: int, r: ERect) -> void {
+    dk_x0[i] = r.x0
+    dk_y0[i] = r.y0
+    dk_x1[i] = r.x1
+    dk_y1[i] = r.y1
+}
+
+-- The tabs of a leaf (a heap vector) and its active tab.
+task dock_leaf_tabs(i: int) -> int {
+    give back dk_tabs[i]
+}
+
+task dock_leaf_active(i: int) -> int {
+    give back dk_active[i]
+}
+
+-- A vector of tabs.
+task dock_tabs1(a: int) -> int {
+    pilot h = hp_with_capacity(1)
+    hp_push(h, a)
+    give back h
+}
+
+task dock_tabs2(a: int, b: int) -> int {
+    pilot h = dock_tabs1(a)
+    hp_push(h, b)
+    give back h
+}
+
+task dock_tabs4(a: int, b: int, c: int, d: int) -> int {
+    pilot h = dock_tabs2(a, b)
+    hp_push(h, c)
+    hp_push(h, d)
+    give back h
+}
+
+-- DockState::new: one leaf with these tabs (the dock takes the vector).
+task dock_new(tabs: int) -> void {
+    dk_clear()
+    dk_push_empty()
+    dk_kind[0] = NK_LEAF
+    dk_tabs[0] = tabs
+    dk_active[0] = 0
+    dk_focused = -1
+    dk_close.clear()
+}
+
+task node_level(i: int) -> int {
+    pilot mut n = i + 1
+    pilot mut bits = 0
+    while n > 0 {
+        bits = bits + 1
+        n = n / 2
+    }
+    give back bits
+}
+
+task children_start(i: int, level: int) -> int {
+    give back (i + 1) * (1 << level) - 1
+}
+
+task dk_swap(a: int, b: int) -> void {
+    pilot k = dk_kind[a]
+    dk_kind[a] = dk_kind[b]
+    dk_kind[b] = k
+    pilot f = dk_frac[a]
+    dk_frac[a] = dk_frac[b]
+    dk_frac[b] = f
+    pilot x0 = dk_x0[a]
+    dk_x0[a] = dk_x0[b]
+    dk_x0[b] = x0
+    pilot y0 = dk_y0[a]
+    dk_y0[a] = dk_y0[b]
+    dk_y0[b] = y0
+    pilot x1 = dk_x1[a]
+    dk_x1[a] = dk_x1[b]
+    dk_x1[b] = x1
+    pilot y1 = dk_y1[a]
+    dk_y1[a] = dk_y1[b]
+    dk_y1[b] = y1
+    pilot t = dk_tabs[a]
+    dk_tabs[a] = dk_tabs[b]
+    dk_tabs[b] = t
+    pilot ac = dk_active[a]
+    dk_active[a] = dk_active[b]
+    dk_active[b] = ac
+    pilot sc = dk_scroll[a]
+    dk_scroll[a] = dk_scroll[b]
+    dk_scroll[b] = sc
+}
+
+-- Tree::split with a new leaf of `tabs`: gives back the old node's new index in ds_old and
+-- the new leaf's in ds_new (egui_dock's [NodeIndex; 2] is [ds_a, ds_b], left/top first).
+pilot mut ds_a = 0
+pilot mut ds_b = 0
+
+task dock_split(parent: int, split: int, fraction: num, tabs: int) -> void {
+    -- The old node (kept aside while the parent becomes the split node).
+    pilot okind = dk_kind[parent]
+    pilot ofr = dk_frac[parent]
+    pilot ot = dk_tabs[parent]
+    pilot oa = dk_active[parent]
+    pilot os = dk_scroll[parent]
+    pilot old_parent = okind == NK_HORIZONTAL or okind == NK_VERTICAL
+    if split == SPLIT_LEFT or split == SPLIT_RIGHT { dk_kind[parent] = NK_HORIZONTAL } else { dk_kind[parent] = NK_VERTICAL }
+    dk_frac[parent] = f32r(fraction)
+    dk_tabs[parent] = -1
+    dk_active[parent] = 0
+    dk_scroll[parent] = 0.0
+    dk_set_rect(parent, rect(inf(), inf(), 0.0 - inf(), 0.0 - inf()))
+    -- Resize to fit one more level below the deepest node.
+    pilot mut last = 0
+    for each i in 0..dk_len() {
+        if dk_kind[i] != NK_EMPTY { last = i }
+    }
+    pilot want = (1 << (node_level(last) + 1)) - 1
+    while dk_len() < want { dk_push_empty() }
+    pilot left = 2 * parent + 1
+    pilot right = 2 * parent + 2
+    pilot mut i0 = left
+    pilot mut i1 = right
+    if split == SPLIT_LEFT or split == SPLIT_ABOVE {
+        i0 = right
+        i1 = left
+    }
+    if old_parent {
+        pilot levels = node_level(dk_len()) - node_level(i0)
+        pilot mut level = levels - 1
+        while level >= 1 {
+            pilot old_start = children_start(parent, level)
+            pilot new_start = children_start(i0, level)
+            pilot n = 1 << level
+            for each k in 0..n { dk_swap(old_start + k, new_start + k) }
+            level = level - 1
+        }
+    }
+    dk_kind[i0] = okind
+    dk_frac[i0] = ofr
+    dk_tabs[i0] = ot
+    dk_active[i0] = oa
+    dk_scroll[i0] = os
+    dk_set_rect(i0, rect(inf(), inf(), 0.0 - inf(), 0.0 - inf()))
+    dk_kind[i1] = NK_LEAF
+    dk_frac[i1] = 0.5
+    dk_tabs[i1] = tabs
+    dk_active[i1] = 0
+    dk_scroll[i1] = 0.0
+    dk_set_rect(i1, rect(inf(), inf(), 0.0 - inf(), 0.0 - inf()))
+    dk_focused = i1
+    if split == SPLIT_LEFT or split == SPLIT_ABOVE {
+        ds_a = i1
+        ds_b = i0
+    } else {
+        ds_a = i0
+        ds_b = i1
+    }
+}
+
+-- ---------------------------------------------------------------------------
+-- What the TabViewer says about each tab.
+
+pilot mut ti_title: List<word> = []
+pilot mut ti_closeable: List<bool> = []
+pilot mut ti_scroll_x: List<bool> = []
+pilot mut ti_scroll_y: List<bool> = []
+pilot mut ti_override: List<bool> = []
+pilot mut ti_margin: List<num> = []
+pilot mut ti_bg: List<int> = []
+
+task ti_grow(tab: int) -> void {
+    while ti_title.length() <= tab {
+        ti_title.push("")
+        ti_closeable.push(true)
+        ti_scroll_x.push(true)
+        ti_scroll_y.push(true)
+        ti_override.push(false)
+        ti_margin.push(0.0)
+        ti_bg.push(TRANSPARENT)
+    }
+}
+
+-- TabViewer::title, is_closeable and scroll_bars.
+task dock_tab_info(tab: int, title: word, closeable: bool, scroll_x: bool, scroll_y: bool) -> void {
+    ti_grow(tab)
+    ti_title[tab] = title
+    ti_closeable[tab] = closeable
+    ti_scroll_x[tab] = scroll_x
+    ti_scroll_y[tab] = scroll_y
+}
+
+-- TabViewer::tab_style_override, as far as ACMS uses it: the tab body's margin and fill.
+task dock_tab_body_override(tab: int, margin: num, bg: int) -> void {
+    ti_grow(tab)
+    ti_override[tab] = true
+    ti_margin[tab] = margin
+    ti_bg[tab] = bg
+}
+
+-- Close buttons clicked this pass (tabs), for the app to act on.
+pilot mut dk_close: List<int> = []
+
+-- ---------------------------------------------------------------------------
+-- DockArea::show_inside.
+
+pilot mut da_style: List<DockStyle> = []
+pilot mut da_id = 0
+pilot mut da_max_rect = ERect { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+pilot mut da_next = 0
+pilot mut da_new_focused = -1
+-- The leaf being shown: its Ui, its tab body Ui, scroll area and margin frame.
+pilot mut da_leaf: List<Ui> = []
+pilot mut da_body: List<Ui> = []
+pilot mut da_sp: List<ScrollPrep> = []
+pilot mut da_fp: List<FramePrep> = []
+pilot mut da_tab = 0
+pilot mut da_spacing_x = 0.0
+pilot mut da_spacing_y = 0.0
+
+task dock_begin(u: Ui, style: DockStyle) -> void {
+    da_style.clear()
+    da_style.push(style)
+    da_id = id_word("egui_dock::DockArea")
+    da_next = 0
+    da_new_focused = -1
+    dk_close.clear()
+    -- allocate_area_for_root_node.
+    pilot mut r = ui_available_rect_before_wrap(u)
+    painter_rect_at(u.painter, -1, r, style.border_radius, style.border_radius, style.border_radius, style.border_radius, TRANSPARENT, style.border_w, style.border_c, SK_INSIDE)
+    r = expand(r, fdiv(0.0 - style.border_w, 2.0))
+    ui_allocate_rect(u, r, SENSE_HOVER)
+    da_max_rect = r
+    if dk_len() == 0 or dk_kind[0] == NK_EMPTY { da_next = dk_len() } else {
+        dk_set_rect(0, r)
+        for each i in 0..dk_len() {
+            if dk_is_parent(i) { compute_rect_sizes(i) }
+        }
+    }
+}
+
+task map_to_pixel_round(x: num) -> num {
+    give back fdiv(fround(fmul(x, in_ppp)), in_ppp)
+}
+
+-- compute_rect_sizes (no collapsed leaves).
+task compute_rect_sizes(i: int) -> void {
+    pilot s = da_style[0]
+    pilot r0 = dk_rect(i)
+    pilot ppp = in_ppp
+    pilot r = rect(fdiv(ffloor(fmul(r0.x0, ppp)), ppp), fdiv(ffloor(fmul(r0.y0, ppp)), ppp), fdiv(fceil(fmul(r0.x1, ppp)), ppp), fdiv(fceil(fmul(r0.y1, ppp)), ppp))
+    pilot fr = dk_frac[i]
+    pilot big = inf()
+    if dk_kind[i] == NK_HORIZONTAL {
+        pilot size = width(r)
+        pilot mut mid = r.x0
+        if size > 0.0 { mid = fadd(r.x0, fmul(size, fr)) }
+        pilot lb = map_to_pixel_round(fsub(mid, fmul(s.sep_width, 0.5)))
+        pilot rb = map_to_pixel_round(fadd(mid, fmul(s.sep_width, 0.5)))
+        dk_set_rect(2 * i + 1, intersect(intersect(r, rect(0.0 - big, 0.0 - big, lb, big)), da_max_rect))
+        dk_set_rect(2 * i + 2, intersect(intersect(r, rect(rb, 0.0 - big, big, big)), da_max_rect))
+    } else {
+        pilot size = height(r)
+        pilot mut mid = r.y0
+        if size > 0.0 { mid = fadd(r.y0, fmul(size, fr)) }
+        pilot lb = map_to_pixel_round(fsub(mid, fmul(s.sep_width, 0.5)))
+        pilot rb = map_to_pixel_round(fadd(mid, fmul(s.sep_width, 0.5)))
+        dk_set_rect(2 * i + 1, intersect(intersect(r, rect(0.0 - big, 0.0 - big, big, lb)), da_max_rect))
+        dk_set_rect(2 * i + 2, intersect(intersect(r, rect(0.0 - big, rb, big, big)), da_max_rect))
+    }
+}
+
+-- Shows the next leaf's tab bar and opens its tab body: true while there is one to fill.
+task dock_next(u: Ui) -> bool {
+    while da_next < dk_len() {
+        pilot i = da_next
+        da_next = da_next + 1
+        if dk_is_leaf(i) {
+            if show_leaf_begin(u, i) { give back true }
+        }
+    }
+    give back false
+}
+
+-- The Ui to show the current tab in, and the tab.
+task dock_body() -> Ui {
+    give back da_body[0]
+}
+
+task dock_tab() -> int {
+    give back da_tab
+}
+
+task show_leaf_begin(u: Ui, i: int) -> bool {
+    pilot r = dk_rect(i)
+    if width(r) <= 0.0 or height(r) <= 0.0 { give back false }
+    pilot leaf = ui_child(u, ub_id_salt(ub_layout(ub_max_rect(ub_new(), r), layout_top_down_justified(ALIGN_MIN)), id_with_word(i, "node")))
+    da_spacing_x = leaf.style.item_x
+    da_spacing_y = leaf.style.item_y
+    pilot ls = ui_style_mut(leaf)
+    ls.item_x = 0.0
+    ls.item_y = 0.0
+    ui_set_clip_rect(leaf, r)
+    pilot tabs = dk_tabs[i]
+    if hp_len(tabs) == 0 {
+        ui_end(leaf)
+        ui_stk_set(u)
+        give back false
+    }
+    pilot bar = tab_bar(leaf, i)
+    if tab_body_begin(leaf, i, bar) { give back true }
+    ui_end(leaf)
+    ui_stk_set(u)
+    give back false
+}
+
+-- Finishes the leaf dock_next opened.
+task dock_leaf_end(u: Ui) -> void {
+    pilot body = da_body[0]
+    pilot sp = da_sp[0]
+    frame_end(sp.inner, da_fp[0])
+    scroll_end(body, sp)
+    ui_end(body)
+    ui_end(da_leaf[0])
+    ui_stk_set(u)
+}
+
+-- Separators, then what the frame's clicks changed.
+task dock_end(u: Ui) -> void {
+    for each i in 0..dk_len() {
+        if dk_is_parent(i) { show_separator(u, i) }
+    }
+    if da_new_focused >= 0 { dk_focused = da_new_focused }
+}
+
+-- tab_bar: the bar's outer rect.
+task tab_bar(leaf: Ui, i: int) -> ERect {
+    pilot s = da_style[0]
+    pilot bar_resp = ui_allocate_exact_size(leaf, ui_available_width(leaf), s.bar_height, SENSE_HOVER)
+    pilot outer = ae_rect
+    painter_rect_at(leaf.painter, -1, outer, s.bar_nw, s.bar_ne, s.bar_sw, s.bar_se, s.bar_bg, 0.0, TRANSPARENT, SK_OUTSIDE)
+    pilot avail = width(outer)
+    if avail == 0.0 { give back outer }
+    pilot inner = rect_from_min_size(fadd(outer.x0, dk_scroll[i]), outer.y0, width(outer), height(outer))
+    pilot tabs_ui = ui_child(leaf, ub_id_salt(ub_layout(ub_max_rect(ub_new(), inner), layout_left_to_right(ALIGN_CENTER)), id_word("tabs")))
+    pilot clip = rect(outer.x0, outer.y0, fadd(outer.x0, avail), outer.y1)
+    ui_set_clip_rect(tabs_ui, clip)
+    pilot mut preferred = -1.0
+    if s.bar_fill { preferred = fdiv(avail, hp_len(dk_tabs[i]).to_num()) }
+    pilot tab_hovered = show_tabs(tabs_ui, i, outer, preferred)
+    pilot px = fdiv(1.0, in_ppp)
+    painter_hline(leaf.painter, emin(tabs_ui.min_rect.x1, clip.x1), outer.x1, fsub(outer.y1, px), px, s.bar_hline)
+    pilot actual = width(tabs_ui.min_rect)
+    ui_end(tabs_ui)
+    ui_stk_set(leaf)
+    tab_bar_scroll(leaf, i, actual, avail, avail, bar_resp.hovered, tab_hovered)
+    give back outer
+}
+
+-- tabs: the bar's tab buttons; true if one is hovered.
+task show_tabs(tabs_ui: Ui, i: int, outer: ERect, preferred: num) -> bool {
+    pilot s = da_style[0]
+    pilot tabs = dk_tabs[i]
+    pilot mut hovered = false
+    for each k in 0..hp_len(tabs) {
+        pilot tab = hp_get(tabs, k)
+        ti_grow(tab)
+        pilot id = id_with(id_with(id_with(da_id, id_word("surface")), id_with_word(i, "node")), id_with_word(k, "tab"))
+        pilot is_active = dk_active[i] == k
+        if k != 0 { ui_allocate_space(tabs_ui, s.tab_spacing, 0.0) }
+        pilot show_close = ti_closeable[tab]
+        pilot resp = tab_title(tabs_ui, id, ti_title[tab], is_active and dk_focused == i, is_active, preferred, show_close)
+        if tt_close_clicked { dk_close.push(tab) }
+        if resp.hovered { hovered = true }
+        if not is_active or s.hline_below_active {
+            pilot px = fdiv(1.0, in_ppp)
+            painter_hline(tabs_ui.painter, resp.rect.x0, resp.rect.x1, fsub(outer.y1, px), px, s.bar_hline)
+        }
+        if resp.clicked {
+            dk_active[i] = k
+            da_new_focused = i
+        }
+    }
+    give back hovered
+}
+
+pilot mut tt_close_clicked = false
+
+-- tab_title.
+task tab_title(u: Ui, id: int, title: word, focused: bool, active: bool, preferred: num, show_close: bool) -> Response {
+    pilot s = da_style[0]
+    pilot g = wt_galley(u, wt(title), -1, inf(), TS_BUTTON)
+    pilot x_spacing = 8.0
+    pilot text_width = fadd(galley_w(g), fmul(2.0, x_spacing))
+    pilot mut close_size = 0.0
+    if show_close { close_size = emin(TAB_CLOSE_BUTTON_SIZE, s.bar_height) }
+    pilot mut min_width = fadd(text_width, close_size)
+    if s.tab_min_width > min_width { min_width = s.tab_min_width }
+    pilot mut tab_width = min_width
+    if preferred > tab_width { tab_width = preferred }
+    pilot tr = ui_allocate_space(u, tab_width, ui_available_height(u))
+    pilot resp = ui_interact(u, tr, id, SENSE_CLICK | SENSE_DRAG)
+    pilot mut ts = s.inactive
+    if focused {
+        ts = s.focused
+    } else if active {
+        ts = s.active
+    } else if resp.hovered {
+        ts = s.hovered
+    }
+    painter_rect_at(u.painter, -1, tr, ts.nw, ts.ne, ts.sw, ts.se, ts.bg, 0.0, TRANSPARENT, SK_OUTSIDE)
+    pilot sr = shrink(tr, 1.0)
+    painter_rect_at(u.painter, -1, sr, ts.nw, ts.ne, ts.sw, ts.se, TRANSPARENT, 1.0, ts.outline, SK_INSIDE)
+    painter_hline(u.painter, fadd(sr.x0, emax(ts.sw.to_num(), 1.5)), fsub(sr.x1, emax(ts.se.to_num(), 1.5)), sr.y1, 2.0, ts.bg)
+    pilot text_r = rect(tr.x0, tr.y0, fsub(tr.x1, close_size), tr.y1)
+    pilot inner = shrink2(text_r, x_spacing, 0.0)
+    pilot tx = fsub(center_x(inner), fdiv(galley_w(g), 2.0))
+    pilot ty = fsub(center_y(inner), fdiv(galley_h(g), 2.0))
+    painter_galley(u.painter, tx, ty, g, ts.text)
+    tt_close_clicked = false
+    if show_close {
+        pilot cb0 = rect(text_r.x1, tr.y0, tr.x1, tr.y1)
+        pilot cb = rect_from_center_size(center_x(cb0), center_y(cb0), close_size, close_size)
+        pilot cresp = ui_interact(u, cb, id_with_word(id, "close-button"), SENSE_CLICK)
+        pilot mut color = s.close_color
+        if cresp.hovered {
+            color = s.close_active
+            painter_rect_at(u.painter, -1, cb, 0, ts.ne, 0, ts.se, s.close_bg, 0.0, TRANSPARENT, SK_OUTSIDE)
+        }
+        pilot xr = rect_from_center_size(center_x(cb), center_y(cb), TAB_CLOSE_X_SIZE, TAB_CLOSE_X_SIZE)
+        painter_line_segment(u.painter, xr.x0, xr.y0, xr.x1, xr.y1, 1.0, color)
+        painter_line_segment(u.painter, xr.x1, xr.y0, xr.x0, xr.y1, 1.0, color)
+        tt_close_clicked = cresp.clicked
+    }
+    give back resp
+}
+
+-- tab_bar_scroll (the bar's handle cannot be dragged yet).
+task tab_bar_scroll(leaf: Ui, i: int, actual: num, avail: num, bar_w: num, bar_hovered: bool, tab_hovered: bool) -> void {
+    if avail <= 0.0 { give back }
+    pilot s = da_style[0]
+    pilot overflow = emax(fsub(actual, avail), 0.0)
+    if overflow > 1.0 {
+        if s.bar_scroll_on_overflow {
+            pilot bar_h = 7.5
+            ui_allocate_exact_size(leaf, bar_w, bar_h, SENSE_CLICK | SENSE_DRAG)
+            pilot br = ae_rect
+            pilot ratio = fdiv(actual, avail)
+            pilot scroll_ratio = fdiv(0.0 - dk_scroll[i], overflow)
+            pilot hsize = fmul(fdiv(1.0, ratio), width(br))
+            pilot hstart = lerp(br.x0, fsub(br.x1, hsize), scroll_ratio)
+            pilot hr = rect_from_min_size(hstart, br.y0, hsize, bar_h)
+            pilot hresp = ui_interact(leaf, hr, id_with_word(da_id, "bar"), SENSE_DRAG)
+            pilot coeff = fdiv(overflow, fsub(width(br), hsize))
+            dk_scroll[i] = fsub(dk_scroll[i], fmul(in_dx_if(hresp.dragged), coeff))
+            if in_has_pointer and contains(br, in_px, in_py) {
+                dk_scroll[i] = fadd(dk_scroll[i], fmul(fadd(in_scroll_y, in_scroll_x), coeff))
+            }
+            pilot st = leaf.style
+            painter_rect_at(leaf.painter, -1, br, 0, 0, 0, 0, st.extreme_bg_color, 0.0, TRANSPARENT, SK_OUTSIDE)
+            pilot mut v = st.w_inactive
+            if hresp.pointer_down_on { v = st.w_active } else if hresp.hovered { v = st.w_hovered }
+            pilot rr = fround(fdiv(bar_h, 2.0)).to_int()
+            painter_rect_at(leaf.painter, -1, hr, rr, rr, rr, rr, v.bg_fill, 0.0, TRANSPARENT, SK_OUTSIDE)
+        }
+        if bar_hovered or tab_hovered {
+            dk_scroll[i] = fadd(dk_scroll[i], fadd(in_scroll_y, in_scroll_x))
+        }
+    }
+    pilot lo = 0.0 - overflow
+    if dk_scroll[i] < lo { dk_scroll[i] = lo }
+    if dk_scroll[i] > 0.0 { dk_scroll[i] = 0.0 }
+}
+
+task in_dx_if(dragged: bool) -> num {
+    if dragged { give back in_dx }
+    give back 0.0
+}
+
+-- tab_body up to the tab's own ui (the rest is in dock_leaf_end).
+task tab_body_begin(leaf: Ui, i: int, bar: ERect) -> bool {
+    pilot s = da_style[0]
+    pilot ar = ui_available_rect_before_wrap(leaf)
+    ui_allocate_exact_size(leaf, width(ar), height(ar), SENSE_HOVER)
+    pilot body = ae_rect
+    pilot tabs = dk_tabs[i]
+    pilot k = dk_active[i]
+    if k >= hp_len(tabs) { give back false }
+    pilot tab = hp_get(tabs, k)
+    ti_grow(tab)
+    if in_released and in_has_pointer and contains(body, in_px, in_py) and not contains(bar, in_px, in_py) and ix_top_layer == ui_layer(leaf) {
+        da_new_focused = i
+    }
+    pilot mut margin = s.body_margin
+    pilot mut bg = s.body_bg
+    if ti_override[tab] {
+        margin = ti_margin[tab]
+        bg = ti_bg[tab]
+    }
+    pilot br = s.body_radius
+    painter_rect_at(leaf.painter, -1, body, br, br, br, br, bg, 0.0, TRANSPARENT, SK_OUTSIDE)
+    pilot id = id_with(id_with(da_id, id_word("surface")), id_new(tab))
+    pilot bu = ui_new(leaf, id, ub_layer(ub_max_rect(ub_new(), body), ui_layer(leaf)))
+    pilot clip = ui_clip(bu)
+    ui_set_clip_rect(bu, rect(bu.cursor.x0, bu.cursor.y0, clip.x1, clip.y1))
+    pilot bs = ui_style_mut(bu)
+    bs.item_x = da_spacing_x
+    bs.item_y = da_spacing_y
+    pilot c2 = ui_clip(bu)
+    pilot esw = fmul(fceil(fdiv(s.body_stroke_w, 2.0)), 2.0)
+    pilot tbr = rect(c2.x0, fsub(c2.y0, esw), c2.x1, c2.y1)
+    painter_rect_at(bu.painter, -1, shrink(tbr, fceil(fdiv(s.body_stroke_w, 2.0))), br, br, br, br, TRANSPARENT, s.body_stroke_w, s.body_stroke_c, SK_INSIDE)
+    pilot sp = scroll_begin(bu, scroll_new(ti_scroll_x[tab], ti_scroll_y[tab]))
+    pilot fp = frame_begin(sp.inner, frame_inner_margin(frame_new(), margin, margin))
+    pilot inner = fp.content
+    ui_expand_to_include_rect(inner, ui_available_rect_before_wrap(inner))
+    da_leaf.clear()
+    da_leaf.push(leaf)
+    da_body.clear()
+    da_body.push(bu)
+    da_sp.clear()
+    da_sp.push(sp)
+    da_fp.clear()
+    da_fp.push(fp)
+    da_tab = tab
+    give back true
+}
+
+-- The Ui the tab's contents go in (inside the scroll area and the body margin).
+task dock_tab_ui() -> Ui {
+    give back da_fp[0].content
+}
+
+-- show_separator.
+task show_separator(u: Ui, i: int) -> void {
+    pilot s = da_style[0]
+    pilot r = dk_rect(i)
+    pilot fr = dk_frac[i]
+    pilot horizontal = dk_kind[i] == NK_HORIZONTAL
+    pilot half = fmul(s.sep_width, 0.5)
+    pilot mut sep = r
+    pilot mut interact = r
+    pilot mut mid = 0.0
+    pilot mut range = 0.0
+    if horizontal {
+        mid = fadd(r.x0, fmul(width(r), fr))
+        sep = rect(fsub(mid, half), r.y0, fadd(mid, half), r.y1)
+        interact = expand2(sep, fdiv(s.sep_extra_interact, 2.0), 0.0)
+        range = fsub(r.x1, r.x0)
+    } else {
+        mid = fadd(r.y0, fmul(height(r), fr))
+        sep = rect(r.x0, fsub(mid, half), r.x1, fadd(mid, half))
+        interact = expand2(sep, 0.0, fdiv(s.sep_extra_interact, 2.0))
+        range = fsub(r.y1, r.y0)
+    }
+    pilot resp = ui_allocate_rect(u, interact, SENSE_CLICK | SENSE_DRAG)
+    if horizontal {
+        sep = rect(map_to_pixel_round(fsub(mid, half)), sep.y0, map_to_pixel_round(fadd(mid, half)), sep.y1)
+    } else {
+        sep = rect(sep.x0, map_to_pixel_round(fsub(mid, half)), sep.x1, map_to_pixel_round(fadd(mid, half)))
+    }
+    pilot mut color = s.sep_idle
+    if resp.dragged {
+        color = s.sep_dragged
+    } else if resp.hovered {
+        color = s.sep_hovered
+    }
+    painter_rect_at(u.painter, -1, sep, 0, 0, 0, 0, color, 0.0, TRANSPARENT, SK_OUTSIDE)
+    if range > 0.0 {
+        pilot mut lo = emin(fdiv(s.sep_extra, range), 1.0)
+        pilot mut hi = fsub(1.0, lo)
+        pilot a = emin(lo, hi)
+        pilot b = emax(hi, lo)
+        lo = a
+        hi = b
+        pilot mut delta = 0.0
+        if resp.dragged {
+            if horizontal { delta = in_dx } else { delta = in_dy }
+        }
+        pilot mut f = fadd(fr, fdiv(delta, range))
+        if f < lo { f = lo }
+        if f > hi { f = hi }
+        dk_frac[i] = f
+    }
+}
