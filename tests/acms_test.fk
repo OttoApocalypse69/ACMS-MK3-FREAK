@@ -1,0 +1,852 @@
+-- Port of the tests in acms-io/src/acms.rs: the .acms project file.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::table::{wt_get}
+use self::heap::{hp_get, hp_set, hp_len, hp_push, hp_free, hp_remove, hp_with_capacity}
+use self::color::{rgb, rgba}
+use self::geom::{Rect, rect, rect_text}
+use self::image::{Image, img_new, img_free, img_set, img_get, img_equal, img_filled}
+use self::palette::{pal_from_colors, pal_set_ramps, pal_len, pal_name, pal_ramp_count, pal_ramp}
+use self::layer::{BLEND_NORMAL, BLEND_ADD, SYM_OFF, SYM_HORIZONTAL, SYM_VERTICAL, SYM_BOTH, SYM_RADIAL, slot, layer_name, layer_visible, layer_opacity, layer_blend, layer_locked, layer_alpha_lock, layer_collapsed, layer_is_group, layer_is_reference, layer_ref_rect, layer_ref_image, walk_len, walk_layer, props_set_ref, props_ref_rect}
+use self::tiles::{tileset_len, grid_cell, grid_cell_count, slice_has_center, slice_center, slice_has_pivot, slice_pivot_x, slice_pivot_y}
+use self::sprite::{sprite_clone, DIR_FORWARD, DIR_PINGPONG, MAX_FRAME_MS, sprite_new, sprite_free, sprite_equal, sprite_width, sprite_height, sprite_layers, sprite_walk, sprite_palette, sprite_pixel, sprite_cel, sprite_cel_count, sprite_frames, sprite_symmetry, sprite_symmetry_count, sprite_set_symmetry, sprite_tags, sprite_link_groups, sprite_grid, sprite_tilesets, sprite_slices, sprite_layer, tag_name, tag_from, tag_to, tag_direction, tag_color}
+use self::compositor::{compose}
+use self::document::{doc_new, doc_sprite, doc_free, doc_begin, doc_end, doc_layer_props, doc_set_symmetry, tx_set_pixels, tx_set_palette, tx_add_reference_layer, tx_update_layer}
+use self::iofile::{io_with_file_name, IOE_IO, IOE_ARCHIVE, IOE_MANIFEST, IOE_PNG_DECODE, IOE_TOO_NEW, IOE_INVALID, IOE_UNSUPPORTED, IOE_SPRITE, io_status, io_reason, io_found, io_supported, io_message}
+use self::json::{JS_A, JS_B, js_parse, js_free, js_get, js_at, js_len, js_int, js_text, js_set, js_new_int, js_new_text, js_new_array, js_new_object, js_push, jw_reset, jw_node}
+use self::zip::{zp_open, zp_close, zp_count, zp_find, zp_name_at, zp_read, zp_writer, zp_add, zp_finish}
+use self::png::{png_encode, png_decode}
+use self::acms::{MAX_DECODED_BYTES, ac_budget, ac_charge, acms_write, acms_read, acms_save, acms_load}
+use self::testkit::{testkit_temp_path, testkit_cleanup, drawn_sprite, layered_sprite, animated_sprite, tiled_sprite}
+
+pilot WHITE = 0xFFFFFFFF
+
+-- Archives.
+
+task entry(archive: ByteBuffer, name: word) -> ByteBuffer {
+    pilot a = zp_open(archive)
+    pilot bytes = zp_read(a, archive, name, 1 << 26)
+    zp_close(a)
+    give back bytes
+}
+
+-- The manifest of a sprite's archive, parsed. The caller frees it.
+task manifest_json(s: int) -> int {
+    pilot archive = acms_write(s)
+    pilot text = entry(archive, "manifest.json")
+    pilot m = js_parse(text, 0, text.length())
+    archive.release()
+    text.release()
+    give back m
+}
+
+task json_bytes(m: int) -> ByteBuffer {
+    pilot out = ByteBuffer::new()
+    jw_reset()
+    jw_node(out, m)
+    give back out
+}
+
+-- An archive built by hand, to test how damaged or foreign files are handled: the manifest
+-- (a JSON tree, or 0 for none) and the entries named in `names` copied from `source`.
+task archive_with(m: int, source: ByteBuffer, names: List<word>) -> ByteBuffer {
+    pilot out = ByteBuffer::new()
+    pilot w = zp_writer()
+    if m > 0 {
+        pilot text = json_bytes(m)
+        zp_add(w, out, "manifest.json", text, true)
+        text.release()
+    }
+    for each name in names {
+        pilot bytes = entry(source, name)
+        zp_add(w, out, name, bytes, true)
+        bytes.release()
+    }
+    zp_finish(w, out)
+    give back out
+}
+
+task archive_of(name: word, bytes: ByteBuffer) -> ByteBuffer {
+    pilot out = ByteBuffer::new()
+    pilot w = zp_writer()
+    zp_add(w, out, name, bytes, true)
+    zp_finish(w, out)
+    give back out
+}
+
+task text_bytes(text: word) -> ByteBuffer {
+    pilot b = ByteBuffer::new()
+    b.write_word(text)
+    give back b
+}
+
+-- Reads the archive `archive_with` makes and gives back the sprite or the error code.
+task read_with(m: int, source: ByteBuffer, names: List<word>) -> int {
+    pilot bytes = archive_with(m, source, names)
+    pilot s = acms_read(bytes)
+    bytes.release()
+    give back s
+}
+
+task expect_error(label: word, code: int, s: int) -> void {
+    test_assert_int(label, 0 - code, s)
+    if s > 0 { sprite_free(s) }
+}
+
+-- JSON edits: a copy, a path into it, and setting what is there.
+task copy_json(m: int) -> int {
+    pilot text = json_bytes(m)
+    pilot c = js_parse(text, 0, text.length())
+    text.release()
+    give back c
+}
+
+task json_set_at(list: int, i: int, child: int) -> void {
+    pilot items = hp_get(list, JS_A)
+    js_free(hp_get(items, i))
+    hp_set(items, i, child)
+}
+
+task json_remove(obj: int, key: word) -> void {
+    pilot keys = hp_get(obj, JS_A)
+    for each i in 0..hp_len(keys) {
+        if wt_get(hp_get(keys, i)) == key {
+            hp_remove(keys, i)
+            js_free(hp_remove(hp_get(obj, JS_B), i))
+            give back
+        }
+    }
+}
+
+-- m[list][i]
+task item(m: int, list: word, i: int) -> int {
+    give back js_at(js_get(m, list), i)
+}
+
+task json_ints(list: List<int>) -> int {
+    pilot a = js_new_array()
+    for each v in list { js_push(a, js_new_int(v)) }
+    give back a
+}
+
+task same_sprite(label: word, want: int, actual: int) -> void {
+    test_assert(label, actual > 0 and sprite_equal(want, actual))
+}
+
+task round_trip(s: int) -> int {
+    pilot bytes = acms_write(s)
+    pilot loaded = acms_read(bytes)
+    bytes.release()
+    give back loaded
+}
+
+task thumb_is(label: word, archive: ByteBuffer, s: int) -> void {
+    pilot png = entry(archive, "thumb.png")
+    pilot thumb = png_decode(png)
+    pilot want = compose(s, 0)
+    if not img_equal(want, thumb) {
+        say "{label}: want {want.w}x{want.h}, got {thumb.w}x{thumb.h}"
+        pilot mut shown = 0
+        for each y in 0..want.h {
+            for each x in 0..want.w {
+                if shown < 5 and img_get(want, x, y) != img_get(thumb, x, y) {
+                    say "  ({x}, {y}) want {img_get(want, x, y)} got {img_get(thumb, x, y)}"
+                    shown = shown + 1
+                }
+            }
+        }
+    }
+    test_assert(label, img_equal(want, thumb))
+    img_free(want)
+    img_free(thumb)
+    png.release()
+}
+
+task default_image_layer(label: word, l: int) -> void {
+    test_assert(label, layer_visible(l) and layer_opacity(l) == 255 and layer_blend(l) == BLEND_NORMAL and not layer_locked(l) and not layer_alpha_lock(l))
+}
+
+task names_of(archive: ByteBuffer) -> word {
+    pilot a = zp_open(archive)
+    pilot mut text = ""
+    for each i in 0..zp_count(a) {
+        if i > 0 { text = text + " " }
+        text = text + zp_name_at(a, i)
+    }
+    zp_close(a)
+    give back text
+}
+
+-- The layered sprite with everything format version 3 added: ramps, a symmetry setting
+-- and a reference layer inside the group.
+task phase_4_sprite() -> int {
+    pilot d = doc_new(layered_sprite())
+    pilot red = rgb(200, 30, 40)
+    pilot blue = rgba(40, 90, 220, 128)
+    pilot picture = img_new(6, 3)
+    img_set(picture, 0, 0, red)
+    img_set(picture, 5, 2, blue)
+    doc_begin(d)
+    pilot colors = hp_with_capacity(3)
+    hp_push(colors, red)
+    hp_push(colors, blue)
+    hp_push(colors, WHITE)
+    pilot palette = pal_from_colors(colors)
+    hp_free(colors)
+    pilot ramps = hp_with_capacity(2)
+    pilot first = hp_with_capacity(2)
+    hp_push(first, red)
+    hp_push(first, WHITE)
+    pilot second = hp_with_capacity(3)
+    hp_push(second, blue)
+    hp_push(second, red)
+    hp_push(second, WHITE)
+    hp_push(ramps, first)
+    hp_push(ramps, second)
+    pal_set_ramps(palette, ramps)
+    pilot mut r = tx_set_palette(d, palette)
+    pilot mut id = 0
+    if r >= 0 {
+        id = tx_add_reference_layer(d, slot(10, 1), "Sketch", picture)
+        r = id
+    }
+    if r >= 0 {
+        pilot props = doc_layer_props(d, id)
+        props_set_ref(props, 77, props_ref_rect(props))
+        r = tx_update_layer(d, id, props)
+    }
+    test_assert("phase 4 sprite built", doc_end(d, "Setup", r) >= 0)
+    doc_set_symmetry(d, SYM_RADIAL, 6)
+    pilot s = sprite_clone(doc_sprite(d))
+    doc_free(d)
+    give back s
+}
+
+-- The tests.
+
+task save_then_load_returns_the_same_sprite() -> void {
+    pilot s = drawn_sprite()
+    pilot loaded = round_trip(s)
+    same_sprite("drawn sprite", s, loaded)
+}
+
+task layers_groups_and_their_properties_round_trip() -> void {
+    pilot s = layered_sprite()
+    pilot loaded = round_trip(s)
+    same_sprite("layered sprite", s, loaded)
+    -- Spot checks, in case both sides agreed on losing something.
+    pilot walk = sprite_walk(loaded)
+    pilot mut names = ""
+    for each i in 0..walk_len(walk) { names = names + layer_name(walk_layer(walk, i)) + "," }
+    test_assert_word("names", "Background,Shading,Details,Line,Glow,Notes,", names)
+    pilot glow = sprite_layer(loaded, 7)
+    test_assert_int("glow opacity", 140, layer_opacity(glow))
+    test_assert_int("glow blend", BLEND_ADD, layer_blend(glow))
+    test_assert("glow locks", layer_alpha_lock(glow) and not layer_locked(glow))
+    test_assert("notes hidden", not layer_visible(sprite_layer(loaded, 12)))
+    test_assert("details collapsed", layer_collapsed(sprite_layer(loaded, 10)))
+    test_assert_int("cels", 4, sprite_cel_count(loaded))
+    hp_free(walk)
+
+    pilot m = manifest_json(s)
+    test_assert_word("group kind", "group", js_text(js_get(item(m, "layers", 2), "kind")))
+    test_assert_word("child blend", "add", js_text(js_get(js_at(js_get(item(m, "layers", 2), "children"), 1), "blend")))
+    js_free(m)
+}
+
+task a_version_1_file_is_upgraded_on_load() -> void {
+    pilot pixels = img_new(2, 1)
+    img_set(pixels, 0, 0, rgb(1, 2, 3))
+    img_set(pixels, 1, 0, rgb(4, 5, 6))
+    pilot cel = png_encode(pixels)
+    pilot manifest = text_bytes("{\"format_version\": 1, \"width\": 8, \"height\": 8, \"palette\": [{ \"color\": \"#FF0000\" }, { \"color\": \"#00FF0080\", \"name\": \"glass\" }], \"layers\": [{ \"id\": 1, \"name\": \"Layer 1\", \"kind\": \"image\" }, { \"id\": 5, \"name\": \"Ink\", \"kind\": \"image\" }], \"frames\": [{ \"duration_ms\": 80 }], \"cels\": [{ \"layer\": 5, \"frame\": 0, \"x\": 2, \"y\": 3, \"image\": 1 }]}")
+    pilot out = ByteBuffer::new()
+    pilot w = zp_writer()
+    zp_add(w, out, "manifest.json", manifest, true)
+    zp_add(w, out, "cels/1.png", cel, true)
+    zp_finish(w, out)
+
+    pilot s = acms_read(out)
+    test_assert("read", s > 0)
+    pilot layers = sprite_layers(s)
+    test_assert_int("two layers", 2, hp_len(layers))
+    default_image_layer("layer 1", hp_get(layers, 0))
+    default_image_layer("layer 2", hp_get(layers, 1))
+    test_assert_word("ink", "Ink", layer_name(hp_get(layers, 1)))
+    test_assert_int("pixel", rgb(4, 5, 6), sprite_pixel(s, 5, 0, 3, 3))
+    test_assert_int("duration", 80, hp_get(sprite_frames(s), 0))
+    test_assert_word("glass", "glass", pal_name(sprite_palette(s), 1))
+
+    -- Saving writes the current version.
+    pilot m = manifest_json(s)
+    test_assert_int("version", 5, js_int(js_get(m, "format_version")))
+    js_free(m)
+}
+
+task a_file_saved_by_the_phase_1_build_still_opens() -> void {
+    pilot s = acms_load("tests/samples/phase1-v1.acms")
+    test_assert("loaded", s > 0)
+    test_assert_int("width", 32, sprite_width(s))
+    test_assert_int("height", 32, sprite_height(s))
+    pilot layers = sprite_layers(s)
+    test_assert_int("one layer", 1, hp_len(layers))
+    test_assert_word("name", "Layer 1", layer_name(hp_get(layers, 0)))
+    default_image_layer("default", hp_get(layers, 0))
+    test_assert_int("palette", 32, pal_len(sprite_palette(s)))
+    -- The file holds one stroke from (3, 3) to (20, 9).
+    pilot stroke = rgb(200, 30, 40)
+    test_assert_int("start", stroke, sprite_pixel(s, 1, 0, 3, 3))
+    test_assert_int("end", stroke, sprite_pixel(s, 1, 0, 20, 9))
+    test_assert_int("off the line", 0, sprite_pixel(s, 1, 0, 20, 3))
+}
+
+task an_empty_sprite_round_trips() -> void {
+    pilot s = sprite_new(7, 3)
+    pilot loaded = round_trip(s)
+    same_sprite("empty", s, loaded)
+    test_assert_int("no cels", 0, sprite_cel_count(loaded))
+}
+
+task the_same_sprite_always_gives_the_same_bytes() -> void {
+    pilot s = drawn_sprite()
+    pilot a = acms_write(s)
+    pilot b = acms_write(s)
+    test_assert_int("length", a.length(), b.length())
+    pilot mut same = a.length() == b.length()
+    for each i in 0..a.length() {
+        if same and a.byte_at(i) != b.byte_at(i) { same = false }
+    }
+    test_assert("same bytes", same)
+}
+
+task the_archive_has_the_documented_layout() -> void {
+    pilot s = drawn_sprite()
+    pilot archive = acms_write(s)
+    test_assert_word("entries", "manifest.json cels/1.png thumb.png", names_of(archive))
+    pilot m = manifest_json(s)
+    test_assert_int("version", 5, js_int(js_get(m, "format_version")))
+    test_assert_int("width", 24, js_int(js_get(m, "width")))
+    test_assert_word("kind", "image", js_text(js_get(item(m, "layers", 0), "kind")))
+    test_assert_int("opacity", 255, js_int(js_get(item(m, "layers", 0), "opacity")))
+    test_assert_word("blend", "normal", js_text(js_get(item(m, "layers", 0), "blend")))
+    test_assert_word("colour", "#000000", js_text(js_get(item(m, "palette", 0), "color")))
+    js_free(m)
+    thumb_is("thumbnail", archive, s)
+}
+
+task a_file_from_a_newer_version_is_refused_with_a_clear_message() -> void {
+    pilot m = manifest_json(drawn_sprite())
+    js_set(m, "format_version", js_new_int(99))
+    js_set(m, "something_new", js_new_text("from the future"))
+    pilot s = read_with(m, ByteBuffer::new(), [])
+    expect_error("too new", IOE_TOO_NEW, s)
+    test_assert_int("found", 99, io_found)
+    test_assert_int("supported", 5, io_supported)
+    test_assert("message", io_message(IOE_TOO_NEW).contains("format version 99"))
+}
+
+task damaged_files_are_errors_not_panics() -> void {
+    pilot s = drawn_sprite()
+    pilot good = manifest_json(s)
+    pilot archive = acms_write(s)
+    pilot none: List<word> = []
+
+    -- Not a zip at all.
+    expect_error("not a zip", IOE_ARCHIVE, acms_read(text_bytes("hello")))
+    -- A zip without a manifest.
+    pilot readme = archive_of("readme.txt", text_bytes("hi"))
+    expect_error("no manifest", IOE_INVALID, acms_read(readme))
+    -- A manifest that is not JSON.
+    expect_error("not json", IOE_MANIFEST, acms_read(archive_of("manifest.json", text_bytes("{\"nope"))))
+    -- No version, or one that never existed.
+    expect_error("no version", IOE_INVALID, acms_read(archive_of("manifest.json", text_bytes("{}"))))
+    pilot zero = copy_json(good)
+    js_set(zero, "format_version", js_new_int(0))
+    expect_error("version 0", IOE_INVALID, read_with(zero, archive, none))
+    -- The manifest points at a cel image that is not in the archive.
+    expect_error("missing cel", IOE_INVALID, read_with(good, archive, none))
+    -- The cel image is not a PNG.
+    pilot fake = ByteBuffer::new()
+    pilot w = zp_writer()
+    pilot text = json_bytes(good)
+    zp_add(w, fake, "manifest.json", text, true)
+    zp_add(w, fake, "cels/1.png", text_bytes("not a png"), true)
+    zp_finish(w, fake)
+    expect_error("not a png", IOE_PNG_DECODE, acms_read(fake))
+    -- A cel on a layer that does not exist.
+    pilot stray = copy_json(good)
+    js_set(item(stray, "cels", 0), "layer", js_new_int(42))
+    expect_error("stray cel", IOE_SPRITE, read_with(stray, archive, ["cels/1.png"]))
+    -- An impossible canvas size.
+    pilot huge = copy_json(good)
+    js_set(huge, "width", js_new_int(1000000))
+    expect_error("huge canvas", IOE_SPRITE, read_with(huge, archive, ["cels/1.png"]))
+    -- A blend mode this version does not know.
+    pilot odd_blend = copy_json(good)
+    js_set(item(odd_blend, "layers", 0), "blend", js_new_text("dissolve"))
+    expect_error("odd blend", IOE_INVALID, read_with(odd_blend, archive, none))
+    -- A layer kind this version does not know (a tilemap needs a tileset).
+    pilot odd_kind = copy_json(good)
+    js_set(item(odd_kind, "layers", 0), "kind", js_new_text("tilemap"))
+    expect_error("odd kind", IOE_MANIFEST, read_with(odd_kind, archive, none))
+    pilot odder_kind = copy_json(good)
+    js_set(item(odder_kind, "layers", 0), "kind", js_new_text("hologram"))
+    expect_error("unknown kind", IOE_MANIFEST, read_with(odder_kind, archive, none))
+    -- A palette entry that is not a colour.
+    pilot bad_color = copy_json(good)
+    js_set(item(bad_color, "palette", 0), "color", js_new_text("blue-ish"))
+    expect_error("bad colour", IOE_INVALID, read_with(bad_color, archive, none))
+    -- A field of the wrong type.
+    pilot wrong_type = copy_json(good)
+    js_set(item(wrong_type, "layers", 0), "visible", js_new_int(1))
+    expect_error("wrong type", IOE_MANIFEST, read_with(wrong_type, archive, none))
+}
+
+task saving_to_a_path_and_loading_it_back() -> void {
+    pilot path = testkit_temp_path("roundtrip.acms")
+    pilot s = drawn_sprite()
+    test_assert_int("save", 0, acms_save(s, path))
+    same_sprite("load", s, acms_load(path))
+
+    -- Saving again over the existing file works and leaves no temporary file.
+    pilot other = sprite_new(3, 3)
+    test_assert_int("save again", 0, acms_save(other, path))
+    same_sprite("load again", other, acms_load(path))
+    test_assert("no temp file", not fs::exists(path + ".tmp"))
+    pilot listing = fs::list_dir(io_with_file_name(path, ""))
+    test_assert("no hidden temp file", not listing.contains(".roundtrip.acms."))
+    testkit_cleanup(path)
+}
+
+task loading_a_missing_file_is_an_io_error() -> void {
+    pilot path = testkit_temp_path("missing.acms")
+    expect_error("missing", IOE_IO, acms_load(path))
+}
+
+task ramps_symmetry_and_reference_layers_round_trip() -> void {
+    pilot s = phase_4_sprite()
+    pilot archive = acms_write(s)
+    pilot loaded = acms_read(archive)
+    same_sprite("phase 4", s, loaded)
+
+    -- Spot checks, in case both sides agreed on losing something.
+    test_assert_int("symmetry", SYM_RADIAL, sprite_symmetry(loaded))
+    test_assert_int("count", 6, sprite_symmetry_count(loaded))
+    test_assert_int("ramps", 2, pal_ramp_count(sprite_palette(loaded)))
+    test_assert_int("ramp length", 3, hp_len(pal_ramp(sprite_palette(loaded), 1)))
+    pilot walk = sprite_walk(loaded)
+    pilot reference = walk_layer(walk, 4)
+    hp_free(walk)
+    test_assert("is a reference", layer_is_reference(reference))
+    test_assert_int("opacity", 77, layer_opacity(reference))
+    test_assert_word("rect", rect_text(rect(0, 2, 16, 8)), rect_text(layer_ref_rect(reference)))
+    test_assert_int("picture", rgba(40, 90, 220, 128), img_get(layer_ref_image(reference), 5, 2))
+
+    pilot m = manifest_json(s)
+    test_assert_word("mode", "radial", js_text(js_get(js_get(m, "symmetry"), "mode")))
+    test_assert_int("count in file", 6, js_int(js_get(js_get(m, "symmetry"), "count")))
+    test_assert_word("ramp colour", "#FFFFFF", js_text(js_at(item(m, "ramps", 0), 1)))
+    pilot child = js_at(js_get(item(m, "layers", 2), "children"), 1)
+    test_assert_word("reference kind", "reference", js_text(js_get(child, "kind")))
+    test_assert_int("reference image", 1, js_int(js_get(child, "image")))
+    js_free(m)
+
+    pilot a = zp_open(archive)
+    test_assert("has the picture", zp_find(a, "refs/1.png") >= 0)
+    zp_close(a)
+    -- The reference is not part of the picture, so not of the thumbnail either.
+    thumb_is("thumbnail", archive, layered_sprite())
+}
+
+task symmetry_modes_round_trip() -> void {
+    for each kind in [SYM_OFF, SYM_HORIZONTAL, SYM_VERTICAL, SYM_BOTH, SYM_RADIAL] {
+        pilot s = sprite_new(4, 4)
+        sprite_set_symmetry(s, kind, 3)
+        pilot loaded = round_trip(s)
+        test_assert_int("symmetry", kind, sprite_symmetry(loaded))
+        test_assert_int("count", sprite_symmetry_count(s), sprite_symmetry_count(loaded))
+    }
+}
+
+task a_version_2_file_is_upgraded_on_load() -> void {
+    pilot s = layered_sprite()
+    pilot archive = acms_write(s)
+    -- What the Phase 3 build wrote: the same manifest without the version 3 fields.
+    pilot m = manifest_json(s)
+    json_remove(m, "ramps")
+    json_remove(m, "symmetry")
+    js_set(m, "format_version", js_new_int(2))
+    pilot loaded = read_with(m, archive, ["cels/1.png", "cels/2.png", "cels/3.png", "cels/4.png"])
+    same_sprite("version 2", s, loaded)
+    test_assert_int("symmetry off", SYM_OFF, sprite_symmetry(loaded))
+    test_assert_int("no ramps", 0, pal_ramp_count(sprite_palette(loaded)))
+}
+
+task a_file_saved_by_the_phase_3_build_still_opens() -> void {
+    same_sprite("phase 3 sample", layered_sprite(), acms_load("tests/samples/phase3-v2.acms"))
+}
+
+task damaged_version_3_parts_are_errors_not_panics() -> void {
+    pilot s = phase_4_sprite()
+    pilot good = manifest_json(s)
+    pilot archive = acms_write(s)
+    pilot cels = ["cels/1.png", "cels/2.png", "cels/3.png", "cels/4.png"]
+
+    -- The reference picture is missing, or is not a picture.
+    expect_error("missing picture", IOE_INVALID, read_with(good, archive, cels))
+    pilot fake = ByteBuffer::new()
+    pilot w = zp_writer()
+    pilot text = json_bytes(good)
+    zp_add(w, fake, "manifest.json", text, true)
+    for each name in cels {
+        pilot bytes = entry(archive, name)
+        zp_add(w, fake, name, bytes, true)
+    }
+    zp_add(w, fake, "refs/1.png", text_bytes("not a png"), true)
+    zp_finish(w, fake)
+    expect_error("not a picture", IOE_PNG_DECODE, acms_read(fake))
+    pilot with_picture = ["cels/1.png", "cels/2.png", "cels/3.png", "cels/4.png", "refs/1.png"]
+    pilot fine = read_with(good, archive, with_picture)
+    test_assert("with the picture", fine > 0)
+
+    pilot odd_symmetry = copy_json(good)
+    js_set(js_get(odd_symmetry, "symmetry"), "mode", js_new_text("kaleidoscope"))
+    expect_error("odd symmetry", IOE_INVALID, read_with(odd_symmetry, archive, with_picture))
+    pilot bad_ramp = copy_json(good)
+    json_set_at(item(bad_ramp, "ramps", 0), 0, js_new_text("reddish"))
+    expect_error("bad ramp", IOE_INVALID, read_with(bad_ramp, archive, with_picture))
+}
+
+task a_tagged_multi_layer_animation_round_trips() -> void {
+    pilot s = animated_sprite()
+    pilot archive = acms_write(s)
+    pilot loaded = acms_read(archive)
+    same_sprite("animation", s, loaded)
+
+    -- Spot checks, in case both sides agreed on losing something.
+    pilot frames = sprite_frames(loaded)
+    test_assert_word("durations", "100,80,120,60", "{hp_get(frames, 0)},{hp_get(frames, 1)},{hp_get(frames, 2)},{hp_get(frames, 3)}")
+    pilot tags = sprite_tags(loaded)
+    test_assert_int("two tags", 2, hp_len(tags))
+    pilot idle = hp_get(tags, 0)
+    pilot walk = hp_get(tags, 1)
+    test_assert("idle", tag_name(idle) == "Idle" and tag_from(idle) == 0 and tag_to(idle) == 0 and tag_direction(idle) == DIR_FORWARD)
+    test_assert("walk", tag_name(walk) == "Walk" and tag_from(walk) == 1 and tag_to(walk) == 3 and tag_direction(walk) == DIR_PINGPONG)
+    test_assert_int("walk colour", rgba(200, 90, 90, 128), tag_color(walk))
+    pilot groups = sprite_link_groups(loaded)
+    test_assert_int("group length", 5, hp_len(groups))
+    test_assert_word("link group", "1 3 0 1 3", "{hp_get(groups, 0)} {hp_get(groups, 1)} {hp_get(groups, 2)} {hp_get(groups, 3)} {hp_get(groups, 4)}")
+    hp_free(groups)
+    test_assert("linked cels are one", sprite_cel(loaded, 1, 0) == sprite_cel(loaded, 1, 3))
+    test_assert_int("frame 2 empty", 0, sprite_cel(loaded, 1, 2))
+    test_assert_int("cels", 7, sprite_cel_count(loaded))
+
+    -- The three linked cels are one picture in the file: 1 + 4 images for 7 cels.
+    pilot a = zp_open(archive)
+    pilot mut pictures = 0
+    for each i in 0..zp_count(a) {
+        if zp_name_at(a, i).starts_with("cels/") { pictures = pictures + 1 }
+    }
+    zp_close(a)
+    test_assert_int("pictures", 5, pictures)
+    pilot m = manifest_json(s)
+    test_assert_int("shared image", js_int(js_get(item(m, "cels", 0), "image")), js_int(js_get(item(m, "cels", 2), "image")))
+    pilot link_frames = js_get(item(m, "links", 0), "frames")
+    test_assert_word("link frames", "0 1 3", "{js_int(js_at(link_frames, 0))} {js_int(js_at(link_frames, 1))} {js_int(js_at(link_frames, 2))}")
+    test_assert_int("three link frames", 3, js_len(link_frames))
+    test_assert_word("direction", "pingpong", js_text(js_get(item(m, "tags", 1), "direction")))
+    js_free(m)
+    -- The thumbnail is still the first frame.
+    thumb_is("thumbnail", archive, s)
+}
+
+task linked_cels_are_still_linked_after_loading() -> void {
+    pilot loaded = round_trip(animated_sprite())
+    pilot d = doc_new(loaded)
+    pilot dot = img_filled(1, 1, WHITE)
+    doc_begin(d)
+    test_assert("paint", doc_end(d, "Paint", tx_set_pixels(d, 1, 1, rect(0, 0, 1, 1), dot)) >= 0)
+    img_free(dot)
+    for each frame in [0, 1, 3] {
+        test_assert_int("linked frame", WHITE, sprite_pixel(doc_sprite(d), 1, frame, 0, 0))
+    }
+    test_assert_int("frame 2", 0, sprite_pixel(doc_sprite(d), 1, 2, 0, 0))
+    doc_free(d)
+}
+
+task a_version_3_file_is_upgraded_on_load() -> void {
+    pilot s = layered_sprite()
+    pilot archive = acms_write(s)
+    -- What the Phase 4 build wrote: the same manifest without the version 4 fields.
+    pilot m = manifest_json(s)
+    json_remove(m, "tags")
+    json_remove(m, "links")
+    js_set(m, "format_version", js_new_int(3))
+    pilot loaded = read_with(m, archive, ["cels/1.png", "cels/2.png", "cels/3.png", "cels/4.png"])
+    same_sprite("version 3", s, loaded)
+    pilot groups = sprite_link_groups(loaded)
+    test_assert("no tags or links", hp_len(sprite_tags(loaded)) == 0 and hp_len(groups) == 0)
+    hp_free(groups)
+}
+
+task a_file_saved_by_the_phase_4_build_still_opens() -> void {
+    same_sprite("phase 4 sample", phase_4_sprite(), acms_load("tests/samples/phase4-v3.acms"))
+}
+
+task damaged_version_4_parts_are_errors_or_ignored_but_never_panics() -> void {
+    pilot s = animated_sprite()
+    pilot good = manifest_json(s)
+    pilot archive = acms_write(s)
+    pilot cels = ["cels/1.png", "cels/2.png", "cels/3.png", "cels/4.png", "cels/5.png"]
+    same_sprite("good", s, read_with(good, archive, cels))
+
+    pilot odd_direction = copy_json(good)
+    js_set(item(odd_direction, "tags", 0), "direction", js_new_text("sideways"))
+    expect_error("odd direction", IOE_INVALID, read_with(odd_direction, archive, cels))
+    pilot past_the_end = copy_json(good)
+    js_set(item(past_the_end, "tags", 1), "to", js_new_int(9))
+    expect_error("past the end", IOE_INVALID, read_with(past_the_end, archive, cels))
+    pilot bad_color = copy_json(good)
+    js_set(item(bad_color, "tags", 0), "color", js_new_text("bluish"))
+    expect_error("bad colour", IOE_INVALID, read_with(bad_color, archive, cels))
+
+    -- A link to a frame or layer that is not there is left out; the rest loads.
+    pilot stray = copy_json(good)
+    pilot links = js_new_array()
+    pilot one = js_new_object()
+    js_set(one, "layer", js_new_int(1))
+    js_set(one, "frames", json_ints([0, 40]))
+    pilot two = js_new_object()
+    js_set(two, "layer", js_new_int(77))
+    js_set(two, "frames", json_ints([0, 1]))
+    pilot three = js_new_object()
+    js_set(three, "layer", js_new_int(1))
+    js_set(three, "frames", json_ints([2]))
+    js_push(links, one)
+    js_push(links, two)
+    js_push(links, three)
+    js_set(stray, "links", links)
+    pilot loaded = read_with(stray, archive, cels)
+    test_assert("stray links load", loaded > 0)
+    pilot groups = sprite_link_groups(loaded)
+    test_assert_int("no links", 0, hp_len(groups))
+    hp_free(groups)
+    test_assert_int("cels", 7, sprite_cel_count(loaded))
+}
+
+task tilesets_tilemaps_and_slices_round_trip() -> void {
+    pilot s = tiled_sprite()
+    pilot archive = acms_write(s)
+    pilot loaded = acms_read(archive)
+    same_sprite("tiled", s, loaded)
+
+    -- Spot checks, in case both sides agreed on losing something.
+    pilot sets = sprite_tilesets(loaded)
+    test_assert_int("tilesets", 2, hp_len(sets))
+    test_assert_int("tiles", 3, tileset_len(hp_get(sets, 0)))
+    pilot g = sprite_grid(loaded, 2, 0)
+    test_assert("has a grid", g > 0)
+    pilot mut cells = ""
+    for each i in 0..grid_cell_count(g) { cells = cells + "{grid_cell(g, i)} " }
+    test_assert_word("cells", "1 2 2 1 0 0 3 0 0 0 0 0 ", cells)
+    test_assert_int("grass", rgb(60, 160, 70), sprite_pixel(loaded, 2, 0, 9, 5))
+    test_assert_int("nothing", 0, sprite_pixel(loaded, 2, 0, 9, 6))
+    test_assert_int("props opacity", 128, layer_opacity(sprite_layer(loaded, 3)))
+    pilot slices = sprite_slices(loaded)
+    test_assert_int("slices", 2, hp_len(slices))
+    pilot door = hp_get(slices, 0)
+    test_assert("door centre", slice_has_center(door) and rect_text(slice_center(door)) == rect_text(rect(2, 2, 4, 4)))
+    test_assert("door pivot", slice_has_pivot(door) and slice_pivot_x(door) == 4 and slice_pivot_y(door) == 7)
+    test_assert("hitbox has no centre", not slice_has_center(hp_get(slices, 1)))
+
+    -- The tiles are stored, not the pictures they make: one cel image, two tilesets.
+    test_assert_word("entries", "manifest.json cels/1.png tiles/1.png tiles/2.png thumb.png", names_of(archive))
+    pilot m = manifest_json(s)
+    test_assert_word("tilemap kind", "tilemap", js_text(js_get(item(m, "layers", 1), "kind")))
+    test_assert_int("tileset", 1, js_int(js_get(item(m, "layers", 1), "tileset")))
+    test_assert_int("cell", 2, js_int(js_at(js_get(item(m, "grids", 0), "cells"), 1)))
+    pilot r = js_get(item(m, "slices", 0), "rect")
+    test_assert_word("slice rect", "4 4 8 8", "{js_int(js_at(r, 0))} {js_int(js_at(r, 1))} {js_int(js_at(r, 2))} {js_int(js_at(r, 3))}")
+    js_free(m)
+    -- The thumbnail shows the tiles.
+    thumb_is("thumbnail", archive, s)
+}
+
+task a_loaded_tilemap_still_edits_its_tiles() -> void {
+    pilot d = doc_new(round_trip(tiled_sprite()))
+    pilot dot = img_filled(1, 1, WHITE)
+    doc_begin(d)
+    test_assert("paint", doc_end(d, "Paint", tx_set_pixels(d, 2, 0, rect(5, 1, 1, 1), dot)) >= 0)
+    img_free(dot)
+    -- Cells 1 and 2 hold the same tile: both show the dot.
+    test_assert_int("both cells", WHITE, sprite_pixel(doc_sprite(d), 2, 0, 9, 1))
+    doc_free(d)
+}
+
+task a_file_saved_by_the_phase_5_build_still_opens() -> void {
+    same_sprite("phase 5 sample", animated_sprite(), acms_load("tests/samples/phase5-v4.acms"))
+}
+
+pilot TILED_PARTS: List<word> = ["cels/1.png", "tiles/1.png", "tiles/2.png"]
+
+task damaged_version_5_parts_are_errors_not_panics() -> void {
+    pilot s = tiled_sprite()
+    pilot good = manifest_json(s)
+    pilot archive = acms_write(s)
+    same_sprite("good", s, read_with(good, archive, TILED_PARTS))
+    -- A tileset's picture is missing.
+    expect_error("missing tileset picture", IOE_INVALID, read_with(good, archive, ["cels/1.png", "tiles/1.png"]))
+
+    pilot too_many_tiles = copy_json(good)
+    js_set(item(too_many_tiles, "tilesets", 0), "count", js_new_int(400))
+    expect_error("tiles past the picture", IOE_INVALID, read_with(too_many_tiles, archive, TILED_PARTS))
+    pilot no_width = copy_json(good)
+    js_set(item(no_width, "tilesets", 0), "tile_width", js_new_int(0))
+    expect_error("tile width 0", IOE_INVALID, read_with(no_width, archive, TILED_PARTS))
+    pilot no_set = copy_json(good)
+    js_set(item(no_set, "layers", 1), "tileset", js_new_int(9))
+    expect_error("tileset not there", IOE_INVALID, read_with(no_set, archive, TILED_PARTS))
+    pilot wrong_cells = copy_json(good)
+    js_set(item(wrong_cells, "grids", 0), "width", js_new_int(7))
+    expect_error("wrong cell count", IOE_INVALID, read_with(wrong_cells, archive, TILED_PARTS))
+    pilot bad_rect = copy_json(good)
+    js_set(item(bad_rect, "slices", 0), "rect", json_ints([0, 0, -4, 4]))
+    expect_error("bad slice rect", IOE_INVALID, read_with(bad_rect, archive, TILED_PARTS))
+    pilot bad_color = copy_json(good)
+    js_set(item(bad_color, "slices", 0), "color", js_new_text("blue"))
+    expect_error("bad slice colour", IOE_INVALID, read_with(bad_color, archive, TILED_PARTS))
+
+    -- Tiles for a layer that is not a tilemap are left out; the rest loads.
+    pilot not_a_map = copy_json(good)
+    js_set(item(not_a_map, "grids", 0), "layer", js_new_int(1))
+    pilot loaded = read_with(not_a_map, archive, TILED_PARTS)
+    test_assert("loads", loaded > 0)
+    test_assert_int("no grid", 0, sprite_grid(loaded, 2, 0))
+    test_assert("backdrop cel", sprite_cel(loaded, 1, 0) > 0)
+}
+
+task an_entry_that_unpacks_to_more_than_it_may_is_refused() -> void {
+    pilot big = ByteBuffer::new()
+    repeat 4096 times { big.write_byte(32) }
+    pilot archive = archive_of("big.txt", big)
+    pilot a = zp_open(archive)
+    test_assert_int("at the limit", 4096, zp_read(a, archive, "big.txt", 4096).length())
+    zp_read(a, archive, "big.txt", 4095)
+    test_assert_int("past the limit", 0 - IOE_UNSUPPORTED, io_status)
+    zp_close(a)
+}
+
+task numbers_from_a_manifest_cannot_overflow_or_hang_the_app() -> void {
+    pilot s = tiled_sprite()
+    pilot good = manifest_json(s)
+    pilot archive = acms_write(s)
+    -- A count that would overflow the size check, or truncate.
+    for each count in [4611686018427387903, 4294967297, 1099511627776] {
+        pilot m = copy_json(good)
+        js_set(item(m, "tilesets", 0), "count", js_new_int(count))
+        pilot r = read_with(m, archive, TILED_PARTS)
+        test_assert("huge count {count}", r < 0)
+    }
+    -- A count too large for an int at all.
+    pilot huge = text_bytes("{\"n\": 18446744073709551615}")
+    pilot holder = js_parse(huge, 0, huge.length())
+    pilot m = copy_json(good)
+    js_set(item(m, "tilesets", 0), "count", copy_json(js_get(holder, "n")))
+    test_assert("u64 count", read_with(m, archive, TILED_PARTS) < 0)
+    -- Layer ids that leave no room for new layers.
+    pilot ids = copy_json(good)
+    js_set(item(ids, "layers", 0), "id", js_new_int(4294967295))
+    expect_error("layer id", IOE_SPRITE, read_with(ids, archive, TILED_PARTS))
+    -- Durations that would overflow the playback clock become ones that do not.
+    pilot long = copy_json(good)
+    js_set(item(long, "frames", 0), "duration_ms", js_new_int(4294967295))
+    pilot loaded = read_with(long, archive, TILED_PARTS)
+    test_assert_int("longest", MAX_FRAME_MS, hp_get(sprite_frames(loaded), 0))
+    pilot short = copy_json(good)
+    js_set(item(short, "frames", 0), "duration_ms", js_new_int(0))
+    pilot loaded_short = read_with(short, archive, TILED_PARTS)
+    test_assert_int("shortest", 1, hp_get(sprite_frames(loaded_short), 0))
+    -- Tiles the set does not have are not drawn from.
+    pilot odd_tile = copy_json(good)
+    json_set_at(js_get(item(odd_tile, "grids", 0), "cells"), 0, js_new_int(4294967295))
+    pilot loaded_odd = read_with(odd_tile, archive, TILED_PARTS)
+    test_assert_int("no grid", 0, sprite_grid(loaded_odd, 2, 0))
+    -- Past u32, a cell is not a tile number at all.
+    pilot past = copy_json(good)
+    json_set_at(js_get(item(past, "grids", 0), "cells"), 0, js_new_int(4294967296))
+    expect_error("cell past u32", IOE_MANIFEST, read_with(past, archive, TILED_PARTS))
+}
+
+task tilemap_cels_are_counted_before_their_pictures_are_made() -> void {
+    -- A 4096 × 4096 canvas, and many tilemap cels of one tile each: every one would be drawn
+    -- as a picture of the whole canvas. (The Rust test makes each map 1024 × 1024, which
+    -- also takes the manifest past its 16 MiB; one cell each tests the count alone.)
+    pilot s = tiled_sprite()
+    pilot good = manifest_json(s)
+    pilot archive = acms_write(s)
+    js_set(good, "width", js_new_int(4096))
+    js_set(good, "height", js_new_int(4096))
+    pilot grids = js_new_array()
+    pilot frames = js_new_array()
+    -- 17 cels of 64 MB each pass the 1 GB all pictures of a file may take.
+    for each frame in 0..17 {
+        pilot one = js_new_object()
+        js_set(one, "layer", js_new_int(2))
+        js_set(one, "frame", js_new_int(frame))
+        js_set(one, "width", js_new_int(1))
+        js_set(one, "height", js_new_int(1))
+        js_set(one, "cells", json_ints([1]))
+        js_push(grids, one)
+        pilot f = js_new_object()
+        js_set(f, "duration_ms", js_new_int(100))
+        js_push(frames, f)
+    }
+    js_set(good, "grids", grids)
+    js_set(good, "frames", frames)
+    js_set(good, "slices", js_new_array())
+    expect_error("counted", IOE_UNSUPPORTED, read_with(good, archive, TILED_PARTS))
+    test_assert("about memory", io_reason.contains("more memory"))
+}
+
+task only_ordinary_files_of_a_sensible_size_are_opened() -> void {
+    pilot r = acms_load("/tmp")
+    test_assert("a folder", r == 0 - IOE_UNSUPPORTED or r == 0 - IOE_IO)
+}
+
+task the_same_picture_named_again_and_again_is_counted_each_time() -> void {
+    ac_budget = MAX_DECODED_BYTES - 16
+    test_assert_int("fits", 0, ac_charge(16))
+    test_assert_int("does not", 0 - IOE_UNSUPPORTED, ac_charge(4))
+}
+
+task main() {
+    save_then_load_returns_the_same_sprite()
+    layers_groups_and_their_properties_round_trip()
+    a_version_1_file_is_upgraded_on_load()
+    a_file_saved_by_the_phase_1_build_still_opens()
+    an_empty_sprite_round_trips()
+    the_same_sprite_always_gives_the_same_bytes()
+    the_archive_has_the_documented_layout()
+    a_file_from_a_newer_version_is_refused_with_a_clear_message()
+    damaged_files_are_errors_not_panics()
+    saving_to_a_path_and_loading_it_back()
+    loading_a_missing_file_is_an_io_error()
+    ramps_symmetry_and_reference_layers_round_trip()
+    symmetry_modes_round_trip()
+    a_version_2_file_is_upgraded_on_load()
+    a_file_saved_by_the_phase_3_build_still_opens()
+    damaged_version_3_parts_are_errors_not_panics()
+    a_tagged_multi_layer_animation_round_trips()
+    linked_cels_are_still_linked_after_loading()
+    a_version_3_file_is_upgraded_on_load()
+    a_file_saved_by_the_phase_4_build_still_opens()
+    damaged_version_4_parts_are_errors_or_ignored_but_never_panics()
+    tilesets_tilemaps_and_slices_round_trip()
+    a_loaded_tilemap_still_edits_its_tiles()
+    a_file_saved_by_the_phase_5_build_still_opens()
+    damaged_version_5_parts_are_errors_not_panics()
+    an_entry_that_unpacks_to_more_than_it_may_is_refused()
+    numbers_from_a_manifest_cannot_overflow_or_hang_the_app()
+    tilemap_cels_are_counted_before_their_pictures_are_made()
+    only_ordinary_files_of_a_sensible_size_are_opened()
+    the_same_picture_named_again_and_again_is_counted_each_time()
+}
