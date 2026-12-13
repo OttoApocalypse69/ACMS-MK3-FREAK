@@ -1,0 +1,291 @@
+-- Port of the tests in acms-io/src/cmg.rs: CMG character pictures.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::color::{rgb, rgba, color_a}
+use self::geom::{rect}
+use self::image::{Image, img_new, img_set, img_get, img_free}
+use self::palette::{pal_len}
+use self::sprite::{MAX_SPRITE_SIZE, sprite_new, sprite_free, sprite_equal, sprite_width, sprite_height, sprite_palette, sprite_pixel, sprite_layer_count, sprite_frame_count}
+use self::document::{doc_new, doc_sprite, doc_free, doc_begin, doc_end, tx_set_pixels}
+use self::compositor::{compose}
+use self::iofile::{IOE_IO, IOE_INVALID, IOE_UNSUPPORTED, io_status, io_read_file, io_note_count, io_note_at}
+use self::png::{png_decode}
+use self::cmg::{CMG_CHARS, CMG_COLORS, CMG_TOOL_READ_LIMIT, cmg_has_color, cmg_color_of, cmg_palette, import_cmg, import_cmg_from_path, export_cmg, cmg_approximated, cmg_translucent, cmg_too_long}
+
+pilot RAYWHITE = 0xF5F5F5FF
+pilot TRANSPARENT = 0
+
+task sample(name: word) -> ByteBuffer {
+    give back io_read_file("tests/samples/cmg/{name}")
+}
+
+task bytes_of(text: word) -> ByteBuffer {
+    pilot b = ByteBuffer::new()
+    b.write_word(text)
+    give back b
+}
+
+-- import_cmg of some text; the caller frees the sprite (when it is one).
+task read(text: word) -> int {
+    pilot b = bytes_of(text)
+    pilot s = import_cmg(b)
+    b.release()
+    give back s
+}
+
+task pixel(s: int, x: int, y: int) -> int {
+    give back sprite_pixel(s, 1, 0, x, y)
+}
+
+task the_table_has_every_printable_character_but_space_once() -> void {
+    test_assert_int("characters", CMG_CHARS.length(), 94)
+    test_assert_int("colours", CMG_COLORS.length(), 94)
+    -- Each of ! to ~ once.
+    for each c in 33..127 {
+        pilot mut count = 0
+        for each i in 0..94 {
+            if CMG_CHARS[i] == c { count = count + 1 }
+        }
+        test_assert_int("character {c}", count, 1)
+    }
+    -- No two characters share a colour, so writing a colour back gives its character.
+    for each i in 0..94 {
+        test_assert_int("opaque {i}", color_a(CMG_COLORS[i]), 255)
+        for each j in (i + 1)..94 {
+            test_assert("distinct {i} {j}", CMG_COLORS[i] != CMG_COLORS[j])
+        }
+    }
+    -- Spot checks against CMG_raylib's main.c.
+    test_assert_int("backtick", cmg_color_of(96), rgb(177, 10, 235))
+    test_assert_int("backslash", cmg_color_of(92), rgb(224, 138, 173))
+    test_assert_int("quote", cmg_color_of(39), rgb(148, 12, 16))
+    test_assert_int("question mark", cmg_color_of(63), rgb(101, 43, 185))
+    test_assert("space has none", not cmg_has_color(32))
+    test_assert_int("palette", pal_len(cmg_palette()), 94)
+}
+
+task rows_columns_and_colours_are_read() -> void {
+    pilot s = read("ab\n`  ?\nz\n")
+    test_assert("read", s > 0)
+    -- As wide as the longest row, one row per line.
+    test_assert_int("width", sprite_width(s), 4)
+    test_assert_int("height", sprite_height(s), 3)
+    test_assert_int("a", pixel(s, 0, 0), cmg_color_of(97))
+    test_assert_int("b", pixel(s, 1, 0), cmg_color_of(98))
+    -- A short row leaves the rest of its line empty, and so does a space.
+    test_assert_int("short row", pixel(s, 2, 0), TRANSPARENT)
+    test_assert_int("space", pixel(s, 1, 1), TRANSPARENT)
+    test_assert_int("?", pixel(s, 3, 1), cmg_color_of(63))
+    test_assert_int("z", pixel(s, 0, 2), cmg_color_of(122))
+    test_assert_int("no notes", io_note_count(), 0)
+    -- The palette is CMG's, to draw with colours the format can hold.
+    test_assert_int("palette", pal_len(sprite_palette(s)), 94)
+    test_assert_int("layers", sprite_layer_count(s), 1)
+    test_assert_int("frames", sprite_frame_count(s), 1)
+    sprite_free(s)
+}
+
+task line_endings_and_a_last_line_without_one() -> void {
+    pilot unix = read("ab\ncd\n")
+    pilot crlf = bytes_of("ab\r\ncd\r\n")
+    test_assert_int("\\r is one byte", crlf.length(), 8)
+    pilot windows = import_cmg(crlf)
+    crlf.release()
+    -- Windows line endings give the same picture.
+    test_assert("windows", sprite_equal(windows, unix))
+    -- So does leaving off the last newline: the last line is still a row.
+    pilot open_end = read("ab\ncd")
+    test_assert("no last newline", sprite_equal(open_end, unix))
+    -- Empty lines are empty rows.
+    pilot gaps = read("a\n\n\nb\n")
+    test_assert_int("gaps width", sprite_width(gaps), 1)
+    test_assert_int("gaps height", sprite_height(gaps), 4)
+    test_assert_int("b", pixel(gaps, 0, 3), cmg_color_of(98))
+    sprite_free(unix)
+    sprite_free(windows)
+    sprite_free(open_end)
+    sprite_free(gaps)
+}
+
+task characters_without_a_colour_are_transparent_and_said() -> void {
+    pilot s = read("a\tb é")
+    -- Each byte is a pixel, as CMG_raylib reads it: é is two.
+    test_assert_int("width", sprite_width(s), 6)
+    test_assert_int("tab", pixel(s, 1, 0), TRANSPARENT)
+    test_assert_int("b", pixel(s, 2, 0), cmg_color_of(98))
+    test_assert_int("one note", io_note_count(), 1)
+    test_assert("three", io_note_at(0).starts_with("3 characters"))
+    sprite_free(s)
+}
+
+task what_cannot_be_a_picture_is_refused() -> void {
+    test_assert_int("empty", read(""), 0 - IOE_INVALID)
+    test_assert_int("only newlines", read("\n\n\n"), 0 - IOE_INVALID)
+    pilot blank = read("   \n  ")
+    test_assert("blank is a picture", blank > 0)
+    sprite_free(blank)
+    pilot wide = ByteBuffer::new()
+    repeat MAX_SPRITE_SIZE + 1 times { wide.write_byte(97) }
+    test_assert_int("too wide", import_cmg(wide), 0 - IOE_UNSUPPORTED)
+    wide.release()
+    test_assert_int("missing", import_cmg_from_path("tests/samples/cmg/none.cmg"), 0 - IOE_IO)
+}
+
+task a_long_file_is_read_whole_and_said_to_be_long() -> void {
+    pilot text = ByteBuffer::new()
+    repeat 200 times { text.write_word("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ!?\n") }
+    test_assert("long", text.length() > CMG_TOOL_READ_LIMIT)
+    pilot s = import_cmg(text)
+    text.release()
+    test_assert_int("height", sprite_height(s), 200)
+    test_assert_int("one note", io_note_count(), 1)
+    test_assert("says the limit", io_note_at(0).contains("10239"))
+    sprite_free(s)
+}
+
+-- The rows of a written file (without their newlines), skipping empty ones.
+task rows_of(text: ByteBuffer) -> List<word> {
+    pilot mut rows: List<word> = []
+    pilot mut start = 0
+    for each i in 0..text.length() {
+        if text.byte_at(i) == 10 {
+            if i > start {
+                pilot part = text.slice(start, i - start)
+                rows.push(part.to_word())
+                part.release()
+            }
+            start = i + 1
+        }
+    }
+    give back rows
+}
+
+task written_files_read_back_to_the_same_picture() -> void {
+    pilot sprite = read("`1234567890-=\nqwertyuiop[]\\\nasdfghjkl;' zx\n  ~!@#$%^&*()_+\n")
+    pilot text = export_cmg(sprite, 0)
+    test_assert_int("approximated", cmg_approximated, 0)
+    test_assert_int("translucent", cmg_translucent, 0)
+    test_assert("not too long", not cmg_too_long)
+    -- Every row ends with a newline and has the full width, so the size survives.
+    test_assert_int("ends with a newline", text.byte_at(text.length() - 1), 10)
+    test_assert_int("width", sprite_width(sprite), 15)
+    pilot rows = rows_of(text)
+    for each i in 0..rows.length() { test_assert_int("row {i} width", rows[i].byte_length(), 15) }
+    pilot again = import_cmg(text)
+    test_assert("same picture", sprite_equal(again, sprite))
+    -- And the text is the original, padded with spaces to the full width.
+    test_assert_word("row 0", rows[0], "`1234567890-=  ")
+    test_assert_word("row 2", rows[2], "asdfghjkl;' zx ")
+    text.release()
+    sprite_free(sprite)
+    sprite_free(again)
+}
+
+task other_colours_become_the_nearest_and_are_counted() -> void {
+    pilot d = doc_new(sprite_new(4, 1))
+    pilot img = img_new(4, 1)
+    img_set(img, 0, 0, cmg_color_of(90))
+    -- Next to Z's colour.
+    img_set(img, 1, 0, rgb(214, 51, 3))
+    -- ':' but partly transparent: still ':'.
+    img_set(img, 2, 0, rgba(10, 99, 125, 200))
+    -- Mostly transparent: a space.
+    img_set(img, 3, 0, rgba(10, 99, 125, 60))
+    doc_begin(d)
+    pilot r = tx_set_pixels(d, 1, 0, rect(0, 0, 4, 1), img)
+    doc_end(d, "Paint", r)
+    test_assert("painted", r >= 0)
+    img_free(img)
+    pilot text = export_cmg(doc_sprite(d), 0)
+    test_assert_word("text", text.to_word(), "ZZ: \n")
+    test_assert_int("approximated", cmg_approximated, 1)
+    test_assert_int("translucent", cmg_translucent, 2)
+    test_assert("not too long", not cmg_too_long)
+    text.release()
+    pilot none = export_cmg(doc_sprite(d), 3)
+    test_assert_int("no frame 4", io_status, 0 - IOE_UNSUPPORTED)
+    none.release()
+    doc_free(d)
+}
+
+task a_picture_too_long_for_the_tool_is_said_to_be() -> void {
+    pilot s = sprite_new(100, 120)
+    pilot text = export_cmg(s, 0)
+    test_assert_int("length", text.length(), 101 * 120)
+    test_assert("too long", cmg_too_long)
+    text.release()
+    sprite_free(s)
+}
+
+-- CMG_raylib's own rendering of the first 10 239 bytes of its main.c at 5 pixels a
+-- character, from its repository, compared with what ACMS reads from the same bytes.
+task the_picture_is_the_one_cmg_raylib_draws() -> void {
+    pilot source = sample("main.c")
+    pilot read_part = source.slice(0, CMG_TOOL_READ_LIMIT)
+    source.release()
+    pilot sprite = import_cmg(read_part)
+    test_assert("read", sprite > 0)
+    pilot png = sample("main.c.png")
+    pilot reference = png_decode(png)
+    png.release()
+    pilot scale = 5
+    -- CMG_raylib leaves out a last line that has no newline after it; ACMS keeps it.
+    pilot mut newlines = 0
+    for each i in 0..read_part.length() {
+        if read_part.byte_at(i) == 10 { newlines = newlines + 1 }
+    }
+    read_part.release()
+    test_assert_int("reference height", reference.h, newlines * scale)
+    test_assert_int("sprite height", sprite_height(sprite), newlines + 1)
+    test_assert_int("reference width", reference.w, sprite_width(sprite) * scale)
+
+    pilot picture = compose(sprite, 0)
+    pilot mut wrong = 0
+    for each y in 0..reference.h {
+        for each x in 0..reference.w {
+            pilot mut ours = img_get(picture, x / scale, y / scale)
+            -- Where ACMS has nothing, CMG_raylib shows its background.
+            if color_a(ours) == 0 { ours = RAYWHITE }
+            if ours != img_get(reference, x, y) {
+                if wrong == 0 { say "first different pixel: {x}, {y}" }
+                wrong = wrong + 1
+            }
+        }
+    }
+    test_assert_int("pixels that differ", wrong, 0)
+    img_free(picture)
+    img_free(reference)
+    sprite_free(sprite)
+}
+
+task a_file_of_endless_rows_is_refused_without_listing_them() -> void {
+    pilot bytes = ByteBuffer::new()
+    repeat 1000000 times { bytes.write_byte(10) }
+    test_assert_int("refused", import_cmg(bytes), 0 - IOE_UNSUPPORTED)
+    bytes.release()
+    -- As many rows as a sprite can be tall is fine, with or without a last newline.
+    pilot tall = ByteBuffer::new()
+    repeat MAX_SPRITE_SIZE times { tall.write_word("R\n") }
+    pilot s = import_cmg(tall)
+    test_assert_int("tall", sprite_height(s), MAX_SPRITE_SIZE)
+    sprite_free(s)
+    pilot cut = tall.slice(0, tall.length() - 1)
+    tall.release()
+    pilot t = import_cmg(cut)
+    test_assert_int("tall without last newline", sprite_height(t), MAX_SPRITE_SIZE)
+    sprite_free(t)
+    cut.release()
+}
+
+task main() {
+    the_table_has_every_printable_character_but_space_once()
+    rows_columns_and_colours_are_read()
+    line_endings_and_a_last_line_without_one()
+    characters_without_a_colour_are_transparent_and_said()
+    what_cannot_be_a_picture_is_refused()
+    a_long_file_is_read_whole_and_said_to_be_long()
+    written_files_read_back_to_the_same_picture()
+    other_colours_become_the_nearest_and_are_counted()
+    a_picture_too_long_for_the_tool_is_said_to_be()
+    the_picture_is_the_one_cmg_raylib_draws()
+    a_file_of_endless_rows_is_refused_without_listing_them()
+}
