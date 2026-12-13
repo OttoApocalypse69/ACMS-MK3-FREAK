@@ -270,14 +270,18 @@ task painter_galley_at(p: Painter, at: int, x: num, y: num, g: int, fallback: in
     pilot start = sh_d.length()
     pilot nrows = gl_rows(g)
     sh_begin(SH_TEXT, p.clip.x0, p.clip.y0, p.clip.x1, p.clip.y1)
+    -- multiply_opacity fades the shape's colours here (and the galley's own vertex colours
+    -- when it is tessellated: the opacity field).
+    pilot mut ov = override
+    if ov != -1 { ov = pc(p, ov) }
     sh_num(x)
     sh_num(y)
-    sh_int(override)
-    sh_int(fallback)
+    sh_int(ov)
+    sh_int(pc(p, fallback))
     sh_num(p.opacity)
     sh_num(0.0)
     sh_num(uw)
-    sh_int(uc)
+    sh_int(pc(p, uc))
     sh_int(nrows)
     for each k in 0..nrows {
         pilot r = gl_row(g, k)

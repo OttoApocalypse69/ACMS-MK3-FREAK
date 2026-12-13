@@ -864,13 +864,15 @@ task tess_text(at: int) -> void {
                 for each k in 0..ni { ms_i.push(sm_i[i0 + k] + base) }
                 for each k in 0..nv {
                     pilot j = v0 + k
+                    -- The fallback and override colours come faded already; the galley's
+                    -- own colours are faded here.
                     pilot mut col = sm_c[j]
+                    if opacity < 1.0 and col != 0x40FE0080 { col = gamma_multiply(col, opacity) }
                     if override != -1 {
                         if k >= g0 and k < g1 { col = override }
                     } else {
-                        if col == 0x40FE0080 { col = fallback }
+                        if sm_c[j] == 0x40FE0080 { col = fallback }
                     }
-                    if opacity < 1.0 { col = gamma_multiply(col, opacity) }
                     ms_vertex(fadd(fx, sm_x[j]), fadd(fy, sm_y[j]), fmul(sm_u[j], inv_w), fmul(sm_v[j], inv_h), col)
                 }
                 if not (uw <= 0.0 and uc == TRANSPARENT) {
