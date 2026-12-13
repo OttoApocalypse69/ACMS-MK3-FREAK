@@ -1,0 +1,506 @@
+-- acms::cmd_pixel: the commands for inks, patterns, symmetry, tiled drawing, custom
+-- brushes, the palette and reference layers (acms-app pixel_commands.rs).
+use self::heap::{hp_get, hp_set, hp_len, hp_push, hp_clear, hp_free, hp_with_capacity, hp_clone}
+use self::command::{PARAM_BOOL, PARAM_INT, PARAM_TEXT, PARAM_COLOR, ce_failed, cmd_new, cmd_param, cmd_optional_param, cmd_enabled_when, reg_register, params_has, params_int, params_bool, params_text, params_color}
+use self::color::{color_a, color_normalized, color_to_hex}
+use self::palette::{MAX_RAMP_STEPS, MAX_RAMPS, MAX_PALETTE_COLORS, RAMP_TOO_FEW_COLORS, RAMP_TOO_MANY_COLORS, SORT_HUE, SORT_BRIGHTNESS, pal_len, pal_color, pal_ramp_count, pal_sorted, pal_with_color, pal_with_moved, pal_without_entries, pal_with_ramp, pal_without_ramp, ramp_between}
+use self::pattern::{Pattern, MAX_DENSITY, PATTERN_CUSTOM, pattern_built_in, pattern_id, pattern_of}
+use self::tool::{OPT_INK, OPT_DENSITY, OPT_PIXEL_PERFECT, OPT_TILED, INK_KIND_COUNT, INK_KIND_DITHER, ink_kind_id, ink_kind_name, ink_kind_from_id, opt_set_pattern}
+use self::layer::{Slot, SYM_OFF, SYM_HORIZONTAL, SYM_VERTICAL, SYM_BOTH, SYM_RADIAL, MAX_RADIAL, sym_from_id}
+use self::edit::{edit_pattern_from_selection, edit_brush_from_selection, edit_replace_color, edit_reduce_to_palette}
+use self::sprite::{MAX_SPRITE_SIZE, sprite_palette}
+use self::heap::{hp_retain, hp_release}
+use self::editor::{ed_document, ed_document_mut, ed_options, ed_primary, ed_secondary, ed_custom_pattern, ed_set_custom_pattern, ed_set_brush}
+use self::document::{doc_sprite, doc_active_layer, doc_active_frame, doc_set_symmetry, tx_set_palette, tx_add_reference_layer}
+use self::image::{img_free}
+use self::iofile::{io_status, io_message, io_read_file}
+use self::png::{png_decode}
+use self::palfile::{load_palette, save_palette, palfile_truncated, pf_stem}
+use self::appstate::{AppState, DLG_RAMP, FR_IMPORT_PALETTE, FR_EXPORT_PALETTE, FR_REFERENCE_IMAGE, dlg_open, fr_request, log_push}
+use self::cmdkit::{EN_HAS_DOCUMENT, failed_se, no_document, tx_open, tx_close, sentence}
+
+-- Steps offered by the Generate Ramp dialog.
+pilot DEFAULT_RAMP_STEPS = 5
+
+pilot A_SET_INK = 401
+-- ink.<id>: 402 + the ink kind.
+pilot A_INK_FIRST = 402
+pilot A_SET_PATTERN = 410
+pilot A_SET_DENSITY = 411
+pilot A_PATTERN_FROM_SELECTION = 412
+pilot A_BRUSH_FROM_SELECTION = 413
+pilot A_SET_PIXEL_PERFECT = 414
+pilot A_TOGGLE_TILED = 415
+pilot A_SYMMETRY_SET = 416
+-- symmetry.off / horizontal / vertical / both: 417 + the symmetry kind.
+pilot A_SYMMETRY_FIRST = 417
+pilot A_SYMMETRY_RADIAL = 421
+pilot A_PALETTE_IMPORT = 422
+pilot A_PALETTE_EXPORT = 423
+pilot A_PALETTE_SORT_HUE = 424
+pilot A_PALETTE_SORT_BRIGHTNESS = 425
+pilot A_PALETTE_ADD = 426
+pilot A_PALETTE_MOVE = 427
+pilot A_PALETTE_REMOVE = 428
+pilot A_PALETTE_NEW_RAMP = 429
+pilot A_PALETTE_DELETE_RAMP = 430
+pilot A_PALETTE_GENERATE_RAMP = 431
+pilot A_PALETTE_REPLACE = 432
+pilot A_PALETTE_REDUCE = 433
+pilot A_ADD_REFERENCE = 434
+
+pilot EN_HAS_COLORS_SELECTED = 401
+
+task pixel_owns(action: int) -> bool {
+    give back action >= 401 and action <= 434
+}
+
+task has_colors_selected(st: AppState) -> bool {
+    give back ed_document(st.ed) != 0 and hp_len(st.swatch_selection) > 0
+}
+
+-- Replaces the sprite's palette (taken over) as one undo step.
+task set_palette(st: AppState, name: word, palette: int) -> int {
+    pilot d = tx_open(st)
+    if d == 0 { give back no_document() }
+    give back tx_close(d, name, tx_set_palette(d, palette))
+}
+
+pilot DIGITS: List<word> = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+
+task digit_value(ch: word) -> int {
+    for each i in 0..10 {
+        if DIGITS[i] == ch { give back i }
+    }
+    give back -1
+}
+
+-- A whole number written in digits only, or -1 (str::parse::<usize>).
+task parse_position(text: word) -> int {
+    pilot n = text.length()
+    if n == 0 { give back -1 }
+    pilot mut v = 0
+    for each i in 0..n {
+        pilot d = digit_value(text.substring(i, i + 1))
+        if d < 0 { give back -1 }
+        v = v * 10 + d
+    }
+    give back v
+}
+
+-- indices: the palette positions a command is about (a vector the caller frees): the
+-- `indices` argument ("0,3,4") if given, otherwise the colours selected in the Palette
+-- panel; or a negative failure.
+task indices(st: AppState, p: int) -> int {
+    if not params_has(p, "indices") { give back hp_clone(st.swatch_selection) }
+    pilot text = params_text(p, "indices", "")
+    pilot out = hp_with_capacity(4)
+    pilot n = text.length()
+    pilot mut start = 0
+    for each i in 0..(n + 1) {
+        if i == n or text.substring(i, i + 1) == "," {
+            pilot part = text.substring(start, i).trim()
+            if part.length() > 0 {
+                pilot v = parse_position(part)
+                if v < 0 {
+                    hp_free(out)
+                    give back ce_failed("\"{part}\" is not a position in the palette.")
+                }
+                hp_push(out, v)
+            }
+            start = i + 1
+        }
+    }
+    give back out
+}
+
+task set_ink(st: AppState, p: int) -> int {
+    pilot id = params_text(p, "ink", "")
+    pilot ink = ink_kind_from_id(id)
+    if ink < 0 {
+        pilot mut known = ""
+        for each k in 0..INK_KIND_COUNT {
+            if k > 0 { known = known + ", " }
+            known = known + ink_kind_id(k)
+        }
+        give back ce_failed("\"{id}\" is not an ink. The inks are: {known}.")
+    }
+    hp_set(ed_options(st.ed), OPT_INK, ink)
+    give back 0
+}
+
+task set_pattern(st: AppState, p: int) -> int {
+    pilot id = params_text(p, "pattern", "")
+    if id == "custom" {
+        -- The one made last with "Dither Pattern from Selection".
+        pilot custom = ed_custom_pattern(st.ed)
+        if custom.kind < 0 { give back ce_failed("There is no custom pattern yet: make one from a selection.") }
+        hp_retain(custom.tile.v)
+        opt_set_pattern(ed_options(st.ed), custom)
+        give back 0
+    }
+    pilot built = pattern_built_in(id)
+    if built.kind < 0 {
+        pilot mut known = ""
+        for each k in 0..4 {
+            if k > 0 { known = known + ", " }
+            known = known + pattern_id(pattern_of(k))
+        }
+        give back ce_failed("\"{id}\" is not a pattern. The patterns are: {known}, custom.")
+    }
+    opt_set_pattern(ed_options(st.ed), built)
+    give back 0
+}
+
+task pattern_from_selection(st: AppState) -> int {
+    pilot d = ed_document(st.ed)
+    if d == 0 { give back no_document() }
+    pilot pat = edit_pattern_from_selection(doc_sprite(d), doc_active_layer(d), doc_active_frame(d))
+    if pat.kind < 0 { give back failed_se(pat.kind) }
+    -- One share for the editor's custom pattern, one for the options.
+    hp_retain(pat.tile.v)
+    ed_set_custom_pattern(st.ed, pat)
+    opt_set_pattern(ed_options(st.ed), pat)
+    hp_set(ed_options(st.ed), OPT_INK, INK_KIND_DITHER)
+    give back 0
+}
+
+task brush_from_selection(st: AppState) -> int {
+    pilot d = ed_document(st.ed)
+    if d == 0 { give back no_document() }
+    pilot b = edit_brush_from_selection(doc_sprite(d), doc_active_layer(d), doc_active_frame(d))
+    if b.size == 0 { give back failed_se(b.kind) }
+    ed_set_brush(st.ed, b)
+    give back 0
+}
+
+task set_symmetry(st: AppState, kind: int, count: int) -> int {
+    if kind == SYM_RADIAL { st.radial_count = count }
+    pilot d = ed_document_mut(st.ed)
+    if d == 0 { give back no_document() }
+    doc_set_symmetry(d, kind, count)
+    give back 0
+}
+
+-- The `count` argument for a radial symmetry, or the count used last.
+task radial_count(st: AppState, p: int) -> int {
+    if not params_has(p, "count") { give back st.radial_count }
+    pilot c = params_int(p, "count", 2)
+    if c < 2 { give back 2 }
+    if c > MAX_RADIAL { give back MAX_RADIAL }
+    give back c
+}
+
+task symmetry_set(st: AppState, p: int) -> int {
+    pilot id = params_text(p, "mode", "")
+    pilot kind = sym_from_id(id)
+    if kind < 0 { give back ce_failed("\"{id}\" is not a symmetry. They are: off, horizontal, vertical, both, radial.") }
+    pilot mut count = 0
+    if kind == SYM_RADIAL { count = radial_count(st, p) }
+    give back set_symmetry(st, kind, count)
+}
+
+task palette_import(st: AppState, p: int) -> int {
+    if not params_has(p, "path") {
+        fr_request(st, FR_IMPORT_PALETTE)
+        give back 0
+    }
+    pilot path = params_text(p, "path", "")
+    pilot loaded = load_palette(path)
+    if loaded < 0 {
+        pilot why = io_message(loaded)
+        give back ce_failed("Could not read {path}: {why}")
+    }
+    pilot truncated = palfile_truncated
+    pilot count = pal_len(loaded)
+    pilot r = set_palette(st, "Import Palette", loaded)
+    if r < 0 { give back r }
+    hp_clear(st.swatch_selection)
+    pilot mut note = ""
+    if truncated { note = " (the picture has more; these are the first it shows)" }
+    log_push("Imported {count} colours from {path}{note}")
+    give back 0
+}
+
+task palette_export(st: AppState, p: int) -> int {
+    if not params_has(p, "path") {
+        fr_request(st, FR_EXPORT_PALETTE)
+        give back 0
+    }
+    pilot d = ed_document(st.ed)
+    if d == 0 { give back no_document() }
+    pilot path = params_text(p, "path", "")
+    pilot r = save_palette(sprite_palette(doc_sprite(d)), path)
+    if r < 0 {
+        pilot why = io_message(r)
+        give back ce_failed("Could not write {path}: {why}")
+    }
+    log_push("Exported {path}")
+    give back 0
+}
+
+task palette_sort(st: AppState, name: word, key: int) -> int {
+    pilot d = ed_document(st.ed)
+    if d == 0 { give back no_document() }
+    pilot r = set_palette(st, name, pal_sorted(sprite_palette(doc_sprite(d)), key))
+    if r < 0 { give back r }
+    -- The positions the selection was about now hold other colours.
+    hp_clear(st.swatch_selection)
+    give back 0
+}
+
+task palette_add(st: AppState, p: int) -> int {
+    pilot d = ed_document(st.ed)
+    if d == 0 { give back no_document() }
+    pilot color = params_color(p, "color", ed_primary(st.ed))
+    if color_a(color) == 0 { give back ce_failed("A fully transparent colour cannot go in the palette.") }
+    give back set_palette(st, "Add Colour", pal_with_color(sprite_palette(doc_sprite(d)), color))
+}
+
+task palette_move(st: AppState, p: int) -> int {
+    pilot d = ed_document(st.ed)
+    if d == 0 { give back no_document() }
+    pilot from = params_int(p, "from", -1)
+    pilot to = params_int(p, "to", -1)
+    pilot pal = sprite_palette(doc_sprite(d))
+    if from < 0 or to < 0 or from >= pal_len(pal) or to >= pal_len(pal) { give back ce_failed("There is no such position in the palette.") }
+    pilot r = set_palette(st, "Move Colour", pal_with_moved(pal, from, to))
+    if r < 0 { give back r }
+    hp_clear(st.swatch_selection)
+    give back 0
+}
+
+task palette_remove(st: AppState, p: int) -> int {
+    pilot list = indices(st, p)
+    if list < 0 { give back list }
+    if hp_len(list) == 0 {
+        hp_free(list)
+        give back ce_failed("Select the colours to remove first.")
+    }
+    pilot d = ed_document(st.ed)
+    if d == 0 {
+        hp_free(list)
+        give back no_document()
+    }
+    pilot without = pal_without_entries(sprite_palette(doc_sprite(d)), list)
+    hp_free(list)
+    pilot r = set_palette(st, "Remove Colours", without)
+    if r < 0 { give back r }
+    hp_clear(st.swatch_selection)
+    give back 0
+}
+
+-- RampError's text.
+task ramp_error_text(code: int) -> word {
+    if code == RAMP_TOO_FEW_COLORS { give back "a ramp needs at least two different colours" }
+    if code == RAMP_TOO_MANY_COLORS { give back "the palette would have more than {MAX_PALETTE_COLORS} colours" }
+    give back "a palette can have at most {MAX_RAMPS} ramps"
+}
+
+task palette_new_ramp(st: AppState, p: int) -> int {
+    pilot list = indices(st, p)
+    if list < 0 { give back list }
+    pilot d = ed_document(st.ed)
+    if d == 0 {
+        hp_free(list)
+        give back no_document()
+    }
+    pilot pal = sprite_palette(doc_sprite(d))
+    pilot colors = hp_with_capacity(hp_len(list) + 1)
+    for each i in 0..hp_len(list) {
+        pilot at = hp_get(list, i)
+        if at >= 0 and at < pal_len(pal) { hp_push(colors, pal_color(pal, at)) }
+    }
+    hp_free(list)
+    pilot with = pal_with_ramp(pal, colors)
+    hp_free(colors)
+    if with < 0 {
+        if 0 - with == RAMP_TOO_FEW_COLORS { give back ce_failed("A ramp needs at least two different colours: select them first.") }
+        give back ce_failed(sentence(ramp_error_text(0 - with)))
+    }
+    give back set_palette(st, "New Ramp", with)
+}
+
+task palette_delete_ramp(st: AppState, p: int) -> int {
+    pilot d = ed_document(st.ed)
+    if d == 0 { give back no_document() }
+    pilot pal = sprite_palette(doc_sprite(d))
+    pilot index = params_int(p, "ramp", -1)
+    if index < 0 or index >= pal_ramp_count(pal) { give back ce_failed("There is no such ramp.") }
+    give back set_palette(st, "Delete Ramp", pal_without_ramp(pal, index))
+}
+
+task palette_generate_ramp(st: AppState, p: int) -> int {
+    pilot d = ed_document(st.ed)
+    if d == 0 { give back no_document() }
+    if not params_has(p, "steps") {
+        dlg_open(st, DLG_RAMP, DEFAULT_RAMP_STEPS, 0)
+        give back 0
+    }
+    pilot mut steps = params_int(p, "steps", 2)
+    if steps < 2 { steps = 2 }
+    if steps > MAX_RAMP_STEPS { steps = MAX_RAMP_STEPS }
+    pilot colors = ramp_between(ed_primary(st.ed), ed_secondary(st.ed), steps)
+    pilot with = pal_with_ramp(sprite_palette(doc_sprite(d)), colors)
+    hp_free(colors)
+    if with < 0 {
+        if 0 - with == RAMP_TOO_FEW_COLORS { give back ce_failed("The primary and the secondary colour are the same.") }
+        give back ce_failed(sentence(ramp_error_text(0 - with)))
+    }
+    give back set_palette(st, "Generate Ramp", with)
+}
+
+task palette_replace(st: AppState, p: int) -> int {
+    pilot from = params_color(p, "from", ed_primary(st.ed))
+    pilot to = params_color(p, "to", ed_secondary(st.ed))
+    if color_normalized(from) == color_normalized(to) { give back ce_failed("Both colours are the same: there is nothing to replace.") }
+    pilot d = tx_open(st)
+    if d == 0 { give back no_document() }
+    pilot changed = tx_close(d, "Replace Colour", edit_replace_color(d, from, to))
+    if changed < 0 { give back changed }
+    pilot a = color_to_hex(from)
+    pilot b = color_to_hex(to)
+    log_push("Replaced {a} with {b} in {changed} pixels")
+    give back 0
+}
+
+task palette_reduce(st: AppState) -> int {
+    pilot d = tx_open(st)
+    if d == 0 { give back no_document() }
+    pilot changed = tx_close(d, "Reduce to Palette", edit_reduce_to_palette(d))
+    if changed < 0 { give back changed }
+    log_push("Changed {changed} pixels to palette colours")
+    give back 0
+}
+
+task add_reference(st: AppState, p: int) -> int {
+    if not params_has(p, "path") {
+        fr_request(st, FR_REFERENCE_IMAGE)
+        give back 0
+    }
+    pilot path = params_text(p, "path", "")
+    pilot bytes = io_read_file(path)
+    if io_status < 0 {
+        bytes.release()
+        pilot why = io_message(io_status)
+        give back ce_failed("Could not read {path}: {why}")
+    }
+    pilot img = png_decode(bytes)
+    bytes.release()
+    if io_status < 0 {
+        pilot why = io_message(io_status)
+        give back ce_failed("Could not read {path}: {why}")
+    }
+    -- It is shown as a single texture, like the canvas.
+    if img.w > MAX_SPRITE_SIZE or img.h > MAX_SPRITE_SIZE {
+        pilot w = img.w
+        pilot h = img.h
+        img_free(img)
+        give back ce_failed("The picture is {w} × {h} pixels; a reference can be at most {MAX_SPRITE_SIZE} on a side.")
+    }
+    pilot mut name = pf_stem(path)
+    if name == "" { name = "Reference" }
+    -- Underneath everything, so the drawing stays as it is and covers the picture where it
+    -- is opaque. Moved above an image layer, the picture is laid over the sprite.
+    pilot d = tx_open(st)
+    if d == 0 {
+        img_free(img)
+        give back no_document()
+    }
+    pilot r = tx_close(d, "Add Reference Layer", tx_add_reference_layer(d, Slot { parent: 0, index: 0 }, name, img))
+    if r < 0 { give back r }
+    give back 0
+}
+
+task flag_of(b: bool) -> int {
+    if b { give back 1 }
+    give back 0
+}
+
+task pixel_enabled(st: AppState, code: int) -> bool {
+    if code == EN_HAS_COLORS_SELECTED { give back has_colors_selected(st) }
+    give back false
+}
+
+task pixel_run(st: AppState, action: int, p: int) -> int {
+    if action == A_SET_INK { give back set_ink(st, p) }
+    if action >= A_INK_FIRST and action < A_INK_FIRST + INK_KIND_COUNT {
+        hp_set(ed_options(st.ed), OPT_INK, action - A_INK_FIRST)
+        give back 0
+    }
+    if action == A_SET_PATTERN { give back set_pattern(st, p) }
+    if action == A_SET_DENSITY {
+        pilot mut density = params_int(p, "density", 50)
+        if density < 0 { density = 0 }
+        if density > MAX_DENSITY { density = MAX_DENSITY }
+        hp_set(ed_options(st.ed), OPT_DENSITY, density)
+        give back 0
+    }
+    if action == A_PATTERN_FROM_SELECTION { give back pattern_from_selection(st) }
+    if action == A_BRUSH_FROM_SELECTION { give back brush_from_selection(st) }
+    if action == A_SET_PIXEL_PERFECT {
+        pilot o = ed_options(st.ed)
+        hp_set(o, OPT_PIXEL_PERFECT, flag_of(params_bool(p, "on", hp_get(o, OPT_PIXEL_PERFECT) == 0)))
+        give back 0
+    }
+    if action == A_TOGGLE_TILED {
+        pilot o = ed_options(st.ed)
+        hp_set(o, OPT_TILED, flag_of(params_bool(p, "on", hp_get(o, OPT_TILED) == 0)))
+        give back 0
+    }
+    if action == A_SYMMETRY_SET { give back symmetry_set(st, p) }
+    if action >= A_SYMMETRY_FIRST and action <= A_SYMMETRY_FIRST + SYM_BOTH { give back set_symmetry(st, action - A_SYMMETRY_FIRST, 0) }
+    if action == A_SYMMETRY_RADIAL { give back set_symmetry(st, SYM_RADIAL, radial_count(st, p)) }
+    if action == A_PALETTE_IMPORT { give back palette_import(st, p) }
+    if action == A_PALETTE_EXPORT { give back palette_export(st, p) }
+    if action == A_PALETTE_SORT_HUE { give back palette_sort(st, "Sort Palette by Hue", SORT_HUE) }
+    if action == A_PALETTE_SORT_BRIGHTNESS { give back palette_sort(st, "Sort Palette by Brightness", SORT_BRIGHTNESS) }
+    if action == A_PALETTE_ADD { give back palette_add(st, p) }
+    if action == A_PALETTE_MOVE { give back palette_move(st, p) }
+    if action == A_PALETTE_REMOVE { give back palette_remove(st, p) }
+    if action == A_PALETTE_NEW_RAMP { give back palette_new_ramp(st, p) }
+    if action == A_PALETTE_DELETE_RAMP { give back palette_delete_ramp(st, p) }
+    if action == A_PALETTE_GENERATE_RAMP { give back palette_generate_ramp(st, p) }
+    if action == A_PALETTE_REPLACE { give back palette_replace(st, p) }
+    if action == A_PALETTE_REDUCE { give back palette_reduce(st) }
+    if action == A_ADD_REFERENCE { give back add_reference(st, p) }
+    give back 0
+}
+
+task pixel_register(r: int) -> void {
+    -- Inks and the stroke pipeline.
+    reg_register(r, cmd_param(cmd_new("tool.set_ink", "Set Ink", A_SET_INK), "ink", PARAM_TEXT))
+    for each k in 0..INK_KIND_COUNT {
+        pilot id = ink_kind_id(k)
+        pilot name = ink_kind_name(k)
+        reg_register(r, cmd_new("ink.{id}", "Ink: {name}", A_INK_FIRST + k))
+    }
+    reg_register(r, cmd_param(cmd_new("tool.set_pattern", "Set Dither Pattern", A_SET_PATTERN), "pattern", PARAM_TEXT))
+    reg_register(r, cmd_param(cmd_new("tool.set_density", "Set Dither Density", A_SET_DENSITY), "density", PARAM_INT))
+    reg_register(r, cmd_enabled_when(cmd_new("pattern.from_selection", "Dither Pattern from Selection", A_PATTERN_FROM_SELECTION), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_new("brush.from_selection", "Brush from Selection", A_BRUSH_FROM_SELECTION), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_optional_param(cmd_new("tool.set_pixel_perfect", "Toggle Pixel-Perfect Lines", A_SET_PIXEL_PERFECT), "on", PARAM_BOOL))
+    reg_register(r, cmd_optional_param(cmd_new("view.toggle_tiled", "Toggle Tiled Mode", A_TOGGLE_TILED), "on", PARAM_BOOL))
+    -- Symmetry.
+    reg_register(r, cmd_enabled_when(cmd_optional_param(cmd_param(cmd_new("symmetry.set", "Set Symmetry", A_SYMMETRY_SET), "mode", PARAM_TEXT), "count", PARAM_INT), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_new("symmetry.off", "Symmetry: Off", A_SYMMETRY_FIRST + SYM_OFF), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_new("symmetry.horizontal", "Symmetry: Horizontal", A_SYMMETRY_FIRST + SYM_HORIZONTAL), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_new("symmetry.vertical", "Symmetry: Vertical", A_SYMMETRY_FIRST + SYM_VERTICAL), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_new("symmetry.both", "Symmetry: Both", A_SYMMETRY_FIRST + SYM_BOTH), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_optional_param(cmd_new("symmetry.radial", "Symmetry: Radial", A_SYMMETRY_RADIAL), "count", PARAM_INT), EN_HAS_DOCUMENT))
+    -- Palette.
+    reg_register(r, cmd_enabled_when(cmd_optional_param(cmd_new("palette.import", "Import Palette…", A_PALETTE_IMPORT), "path", PARAM_TEXT), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_optional_param(cmd_new("palette.export", "Export Palette…", A_PALETTE_EXPORT), "path", PARAM_TEXT), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_new("palette.sort_hue", "Sort Palette by Hue", A_PALETTE_SORT_HUE), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_new("palette.sort_brightness", "Sort Palette by Brightness", A_PALETTE_SORT_BRIGHTNESS), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_optional_param(cmd_new("palette.add_color", "Add Primary Colour to Palette", A_PALETTE_ADD), "color", PARAM_COLOR), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_param(cmd_param(cmd_new("palette.move_color", "Move Palette Colour", A_PALETTE_MOVE), "from", PARAM_INT), "to", PARAM_INT), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_optional_param(cmd_new("palette.remove_colors", "Remove Selected Colours from Palette", A_PALETTE_REMOVE), "indices", PARAM_TEXT), EN_HAS_COLORS_SELECTED))
+    reg_register(r, cmd_enabled_when(cmd_optional_param(cmd_new("palette.new_ramp", "New Ramp from Selected Colours", A_PALETTE_NEW_RAMP), "indices", PARAM_TEXT), EN_HAS_COLORS_SELECTED))
+    reg_register(r, cmd_enabled_when(cmd_param(cmd_new("palette.delete_ramp", "Delete Ramp", A_PALETTE_DELETE_RAMP), "ramp", PARAM_INT), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_optional_param(cmd_new("palette.generate_ramp", "Generate Ramp from Primary to Secondary…", A_PALETTE_GENERATE_RAMP), "steps", PARAM_INT), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_optional_param(cmd_optional_param(cmd_new("palette.replace_color", "Replace Primary with Secondary Colour in Sprite", A_PALETTE_REPLACE), "from", PARAM_COLOR), "to", PARAM_COLOR), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_new("palette.reduce", "Reduce Sprite to Palette", A_PALETTE_REDUCE), EN_HAS_DOCUMENT))
+    -- Reference layers.
+    reg_register(r, cmd_enabled_when(cmd_optional_param(cmd_new("layer.add_reference", "New Reference Layer…", A_ADD_REFERENCE), "path", PARAM_TEXT), EN_HAS_DOCUMENT))
+}
