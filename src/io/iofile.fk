@@ -205,3 +205,31 @@ task io_write_atomically(path: word, bytes: ByteBuffer) -> int {
     }
     give back 0
 }
+
+-- Notes from the last import: what the importer had to change or leave out (the notes of
+-- Rust's Imported).
+pilot mut io_notes: List<word> = []
+
+task io_notes_clear() -> void {
+    io_notes.clear()
+}
+
+task io_note(text: word) -> void {
+    io_notes.push(text)
+}
+
+-- Adds a note unless the same one is there already.
+task io_note_once(text: word) -> void {
+    for each note in io_notes {
+        if note == text { give back }
+    }
+    io_notes.push(text)
+}
+
+task io_note_count() -> int {
+    give back io_notes.length()
+}
+
+task io_note_at(i: int) -> word {
+    give back io_notes[i]
+}
