@@ -1,0 +1,176 @@
+-- acms::slider: egui's Slider (egui 0.36.2 widgets/slider.rs), horizontal, linear.
+--
+-- A Slider is a shape holding the value: sl_show changes s.value when the user drags the
+-- handle or the DragValue beside it. Not ported yet: vertical sliders, logarithmic ranges,
+-- keyboard steps, the label text after the value, trailing fill.
+use std::math
+use self::fmath::{f32r, fadd, fsub, fmul, fdiv}
+use self::emath::{ERect, rect, rect_from_center_size, width, height, center_x, center_y, at_least, remap_clamp, lerp}
+use self::style::{Style, WV, style_wv, WS_INACTIVE, TS_BODY}
+use self::context::{in_px, in_ppp, SENSE_DRAG}
+use self::ui::{Ui, Response, response_state, ui_allocate_response, ui_is_rect_visible, ui_horizontal_begin, ui_scope_end, painter_rect, painter_rect_filled, painter_circle}
+use self::shapes::{SK_INSIDE}
+use self::widgets::{font_resolve, fr_row_height}
+use self::drag_value::{DragValue, dv_new, dv_speed, dv_prefix, dv_suffix, dv_range, dv_min_decimals, dv_max_decimals, dv_clamp_existing, dv_show, best_in_range, round_to_decimals, clamp_to_range}
+
+-- SliderClamping.
+pilot CLAMP_NEVER = 0
+pilot CLAMP_EDITS = 1
+pilot CLAMP_ALWAYS = 2
+
+shape Slider {
+    value: num
+    lo: num
+    hi: num
+    clamping: int
+    smart_aim: bool
+    -- -1 = none.
+    step: num
+    min_decimals: int
+    max_decimals: int
+    prefix: word
+    suffix: word
+    show_value: bool
+    -- -1 = the DragValue speed follows the slider (current_gradient).
+    dv_speed: num
+}
+
+-- Slider::new for a float range.
+task sl_new(value: num, lo: num, hi: num) -> Slider {
+    give back Slider { value: value, lo: lo, hi: hi, clamping: CLAMP_ALWAYS, smart_aim: true, step: -1.0, min_decimals: 0, max_decimals: -1, prefix: "", suffix: "", show_value: true, dv_speed: -1.0 }
+}
+
+-- Slider::new for an integer type: Slider::integer (fixed_decimals(0), step_by(1)).
+task sl_int(value: int, lo: int, hi: int) -> Slider {
+    pilot s = sl_new(value.to_num(), lo.to_num(), hi.to_num())
+    s.min_decimals = 0
+    s.max_decimals = 0
+    s.step = 1.0
+    give back s
+}
+
+task sl_show_value(s: Slider, v: bool) -> Slider {
+    s.show_value = v
+    give back s
+}
+
+task sl_set_value(s: Slider, v0: num) -> void {
+    pilot mut v = v0
+    if s.clamping != CLAMP_NEVER { v = clamp_to_range(v, s.lo, s.hi) }
+    if s.step > 0.0 {
+        pilot start = s.lo
+        v = start + round_half_away((v - start) / s.step) * s.step
+    }
+    if s.max_decimals >= 0 { v = round_to_decimals(v, s.max_decimals) }
+    s.value = v
+}
+
+task round_half_away(x: num) -> num {
+    if x >= 0.0 { give back math::floor(x + 0.5) }
+    give back 0.0 - math::floor(0.5 - x)
+}
+
+-- value_from_normalized / normalized_from_value for a linear range (f64).
+task value_from_normalized(n: num, lo: num, hi: num) -> num {
+    if lo == hi { give back lo }
+    if lo > hi { give back value_from_normalized(1.0 - n, hi, lo) }
+    if n <= 0.0 { give back lo }
+    if n >= 1.0 { give back hi }
+    give back (1.0 - n) * lo + n * hi
+}
+
+task normalized_from_value(v: num, lo: num, hi: num) -> num {
+    if lo == hi { give back 0.5 }
+    if lo > hi { give back 1.0 - normalized_from_value(v, hi, lo) }
+    if v <= lo { give back 0.0 }
+    if v >= hi { give back 1.0 }
+    give back (v - lo) / (hi - lo)
+}
+
+-- The handle's reach along x (position_range): p0..p1.
+pilot mut pr0 = 0.0
+pilot mut pr1 = 0.0
+
+task position_range(s: Style, r: ERect) -> void {
+    pilot mut hr = fdiv(height(r), 2.5)
+    if s.handle_aspect_ratio > 0.0 { hr = fmul(hr, s.handle_aspect_ratio) }
+    pr0 = fadd(r.x0, hr)
+    pr1 = fsub(r.x1, hr)
+}
+
+task value_from_position(s: Slider, x: num) -> num {
+    give back value_from_normalized(remap_clamp(x, pr0, pr1, 0.0, 1.0), s.lo, s.hi)
+}
+
+task position_from_value(s: Slider, v: num) -> num {
+    give back lerp(pr0, pr1, f32r(normalized_from_value(v, s.lo, s.hi)))
+}
+
+task slider_paint(u: Ui, sl: Slider, resp: Response) -> void {
+    pilot s = u.style
+    pilot r = resp.rect
+    position_range(s, r)
+    if resp.pointer_down_on {
+        pilot x = in_px
+        if sl.smart_aim {
+            pilot aim = 1.0 / in_ppp
+            sl_set_value(sl, best_in_range(value_from_position(sl, fsub(x, aim)), value_from_position(sl, fadd(x, aim))))
+        } else {
+            sl_set_value(sl, value_from_position(sl, x))
+        }
+    }
+    if not ui_is_rect_visible(u, r) { give back }
+    pilot v = style_wv(s, response_state(resp))
+    pilot inactive = style_wv(s, WS_INACTIVE)
+    pilot mut rail_r = fdiv(s.slider_rail_height, 2.0)
+    if rail_r < 0.0 { rail_r = 0.0 }
+    pilot cy = center_y(r)
+    pilot rail = rect(r.x0, fsub(cy, rail_r), r.x1, fadd(cy, rail_r))
+    painter_rect_filled(u.painter, rail, inactive.cr_nw, inactive.bg_fill)
+    pilot px = position_from_value(sl, sl.value)
+    pilot hcy = center_y(rail)
+    pilot radius = fdiv(height(r), 2.5)
+    if s.handle_aspect_ratio > 0.0 {
+        pilot hw = fadd(fmul(radius, s.handle_aspect_ratio), v.expansion)
+        pilot hh = fadd(radius, v.expansion)
+        pilot hr = rect_from_center_size(px, hcy, fmul(2.0, hw), fmul(2.0, hh))
+        painter_rect(u.painter, hr, v.cr_nw, v.bg_fill, v.fg_stroke_w, v.fg_stroke_c, SK_INSIDE)
+    } else {
+        painter_circle(u.painter, px, hcy, fadd(radius, v.expansion), v.bg_fill, v.fg_stroke_w, v.fg_stroke_c)
+    }
+}
+
+-- current_gradient: how much the value changes for half a point either way.
+task current_gradient(sl: Slider) -> num {
+    pilot p = position_from_value(sl, sl.value)
+    give back value_from_position(sl, fadd(p, 0.5)) - value_from_position(sl, fsub(p, 0.5))
+}
+
+-- Slider::ui: a horizontal row of the slider and the DragValue showing its value.
+task sl_show(u: Ui, sl: Slider) -> Response {
+    pilot h = ui_horizontal_begin(u)
+    pilot old = sl.value
+    if sl.clamping == CLAMP_ALWAYS { sl_set_value(sl, old) }
+    font_resolve(h.style, TS_BODY, TS_BODY)
+    pilot thickness = at_least(fr_row_height(), h.style.interact_y)
+    pilot resp = ui_allocate_response(h, h.style.slider_width, thickness, SENSE_DRAG)
+    slider_paint(h, sl, resp)
+    if sl.value != old { resp.changed = true }
+    if sl.show_value {
+        position_range(h.style, resp.rect)
+        pilot mut speed = sl.dv_speed
+        if speed < 0.0 { speed = current_gradient(sl) }
+        pilot mut d = dv_suffix(dv_prefix(dv_speed(dv_new(sl.value), speed), sl.prefix), sl.suffix)
+        d = dv_max_decimals(dv_min_decimals(d, sl.min_decimals), sl.max_decimals)
+        if sl.clamping == CLAMP_EDITS { d = dv_clamp_existing(dv_range(d, sl.lo, sl.hi), false) }
+        if sl.clamping == CLAMP_ALWAYS { d = dv_clamp_existing(dv_range(d, sl.lo, sl.hi), true) }
+        pilot vr = dv_show(h, d)
+        if d.value != sl.value {
+            sl_set_value(sl, d.value)
+            resp.changed = true
+        }
+        if vr.changed { resp.changed = true }
+    }
+    ui_scope_end(u, h)
+    give back resp
+}
