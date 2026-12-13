@@ -133,10 +133,22 @@ task sc_compare(dir: word) -> int {
     sc_first_bad = ""
     sc_first_bad_record = -1
     pilot lines = read_lines(dir + "shapes.lines")
-    pilot mut rust: List<word> = []
+    -- Clip and shape lines in pairs. A clip line with no shape after it is a Shape::Noop
+    -- that was never set (a widget's background placeholder outside the clip): our painter
+    -- keeps no record for those.
+    pilot mut kept: List<word> = []
     for each i in 0..lines.length() {
         pilot l = lines[i]
-        if l.byte_length() > 0 and not l.starts_with("row ") { rust.push(l) }
+        if l.byte_length() > 0 and not l.starts_with("row ") { kept.push(l) }
+    }
+    pilot mut rust: List<word> = []
+    for each i in 0..kept.length() {
+        pilot l = kept[i]
+        if l.starts_with("clip ") {
+            if i + 1 < kept.length() and not kept[i + 1].starts_with("clip ") { rust.push(l) }
+        } else {
+            rust.push(l)
+        }
     }
     sc_rust_count = rust.length() / 2
     pilot n = sh_count()
