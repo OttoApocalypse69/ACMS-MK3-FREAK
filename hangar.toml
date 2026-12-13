@@ -22,6 +22,7 @@ sprite = "src/core/sprite.fk"
 playback = "src/core/playback.fk"
 strokebuf = "src/core/strokebuf.fk"
 compositor = "src/core/compositor.fk"
+document = "src/core/document.fk"
 
 [tests]
 heap = "tests/heap_test.fk"
@@ -36,3 +37,4 @@ palette = "tests/palette_test.fk"
 sprite = "tests/sprite_test.fk"
 playback = "tests/playback_test.fk"
 compositor = "tests/compositor_test.fk"
+document = "tests/document_test.fk"

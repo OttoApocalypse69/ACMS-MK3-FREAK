@@ -1,0 +1,1830 @@
+-- acms::document: a sprite together with its undo history. Port of
+-- acms-core/src/document.rs.
+--
+-- The only way to change the sprite is a transaction. FREAK has no closures, so where the
+-- original passes a closure to Document::transact, here a transaction is opened, edited
+-- and closed:
+--
+--     doc_begin(d)
+--     pilot mut r = tx_set_pixels(d, layer, frame, area, pixels)
+--     if r >= 0 { r = tx_add_frame(d, 1, 0) }
+--     doc_end(d, "Draw", r)
+--
+-- Every tx_* task gives back a value of zero or more on success (an id or a position where
+-- there is one to give) and a negated SE_* code on failure. doc_end records everything done
+-- since doc_begin as one undo step when the result is not negative, and takes it all back
+-- when it is. A transaction that changes nothing leaves no step.
+--
+-- A change is an op: a heap record [kind, bytes, a..h] that can be applied and reverted.
+-- An undo step (entry) is a heap record [revision, name, ops, merge].
+use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_pop, hp_free, hp_retain, hp_release, hp_with_capacity, hp_equal, hp_clone, hp_insert, hp_remove, hp_truncate, hp_sort}
+use self::table::{im_new, im_get, im_put, im_has, im_remove, im_free, im_cap, im_slot_used, im_slot_key, im_slot_val, im_sorted_keys, wt_new, wt_get, wt_free}
+use self::geom::{Rect, rect, rect_size, rect_empty, rect_is_empty, rect_intersect, rect_union, rect_translated, rect_eq}
+use self::image::{Image, img_new, img_free, img_get, img_set, img_crop, img_blit, img_content_bounds, img_scaled_to, img_byte_size}
+use self::color::{color_normalized}
+use self::selection::{Mask, mask_is_empty}
+use self::palette::{pal_clone, pal_free, pal_equal, pal_len, pal_name, pal_ramp_count, pal_ramp}
+use self::tiles::{MAX_TILE_SIZE, tileset_new, tileset_id, tileset_len, tileset_tile_width, tileset_tile_height, grid_cell_count, slice_name, slice_rect, slice_free}
+use self::layer::{Slot, slot, slot_eq, LY_ID, LY_CHILDREN, layer_image, layer_empty_group, layer_reference, layer_tilemap, layer_id, layer_name, layer_set_name, layer_clone, layer_children, layer_is_group, layer_has_pixels, layer_is_reference, layer_is_tilemap, layer_locked, layer_opacity, layer_blend, layer_ref_image, layer_props, props_free, props_equal, props_has_image, props_opacity, props_blend, props_locked, props_alpha_lock, props_set_image, props_clear_image, props_has_ref, props_ref_opacity, props_ref_rect, props_set_ref, props_name, tree_count, tree_depth, walk_len, walk_layer, walk_depth}
+use self::sprite::{MAX_SPRITE_SIZE, MAX_GROUP_DEPTH, MAX_LAYERS, MAX_FRAMES, MAX_TAGS, MAX_SLICES, MAX_TILESETS, MAX_FRAME_MS, DEFAULT_FRAME_MS, SE_INVALID_SIZE, SE_UNKNOWN_LAYER, SE_UNKNOWN_FRAME, SE_NOT_AN_IMAGE_LAYER, SE_EMPTY_IMAGE, SE_NOT_A_TILEMAP, SE_UNKNOWN_TILESET, SE_HAS_TILEMAPS, SE_TILEMAP_CEL, SE_UNKNOWN_SLICE, SE_INVALID_SLICE, SE_LAST_FRAME, SE_UNKNOWN_TAG, SE_INVALID_TAG, SE_LAYER_LOCKED, SE_LAST_LAYER, SE_INVALID_SLOT, SE_INTO_ITSELF, SE_TOO_DEEP, SE_TOO_MANY, SE_TOO_LARGE, SE_NOTHING_BELOW, SE_SIZE_MISMATCH, TOO_MANY_LAYERS, TOO_MANY_FRAMES, TOO_MANY_TAGS, TOO_MANY_SLICES, TOO_MANY_TILESETS, sp_fail, sp_fail4, tag_from, tag_to, tag_set_range, tag_free, tag_name, tags_equal, cel_key, key_layer, key_frame, CL_W, CL_H, CL_PX, cel_retain, cel_release, cel_rect, cel_image, cel_x, cel_y, cel_cropped, cels_put, grids_put, vec_free_with, slices_clone, vec_equal_with, sprite_free, sprite_clone, sprite_width, sprite_height, sprite_bounds, sprite_palette, sprite_set_palette, sprite_set_symmetry, sprite_fitted, sprite_layers, sprite_layer, sprite_slot_of, sprite_siblings, sprite_walk, sprite_walk_top_down, sprite_is_within, sprite_frame_count, sprite_selection, sprite_set_selection, sprite_cel, sprite_cel_keys, sprite_check_cel, sprite_read_region, sprite_layer_bounds, sprite_tags, sprite_linked_frames, sprite_tilesets, sprite_tileset, sprite_tileset_of, sprite_tile_context, tc_free, sprite_slices, sprite_set_slices, sprite_set_collapsed, FS_FRAMES, FS_CELS, FS_LINKS, FS_TAGS, FS_TILESETS, FS_GRIDS, sprite_frame_state, fs_clone, fs_free, fs_equal, sprite_set_frame_state, fs_remap, fs_drop_single_links, fs_new_link, fs_set_tiles, fs_edit_tile_pixels, CV_CELS, sprite_canvas_state, cs_clone, cs_free, cs_equal, sprite_set_canvas_state, SC_STRIDE, sprite_shared_cels, shared_cels_free, PLACE_TRANSLATE, PLACE_SCALE, sprite_rebuild_canvas, sprite_write_region, placed_free, sprite_insert_layer, tree_free_one, sprite_remove_layer, removed_free, sprite_move_layer, sprite_set_layer_props}
+use self::compositor::{with_opacity, blend, compose}
+
+-- Default cap on the memory the undo history may hold.
+pilot DEFAULT_HISTORY_BYTES = 268435456
+-- Most memory the changes of one transaction may hold. Edits of every frame at once
+-- (scaling the sprite, merging, flattening) are refused beyond it rather than run out of
+-- memory.
+pilot MAX_TRANSACTION_BYTES = 1073741824
+
+-- What every change in the history costs on top of the data it holds, and what the parts
+-- of a change cost. The original measures these with size_of on its own types; these are
+-- the sizes it reports on 64-bit targets, so the history fills up at the same rate.
+pilot OP_OVERHEAD = 96
+pilot LAYER_BYTES = 160
+pilot PLACED_CEL_BYTES = 32
+pilot SLICE_BYTES = 72
+pilot CEL_BYTES = 16
+pilot FRAME_BYTES = 4
+pilot LINK_BYTES = 24
+pilot TAG_BYTES = 48
+pilot PAL_ENTRY_BYTES = 32
+pilot RAMP_BYTES = 24
+
+-- Op kinds.
+pilot OP_PIXELS = 1
+pilot OP_INSERT = 2
+pilot OP_REMOVE = 3
+pilot OP_MOVE = 4
+pilot OP_PROPS = 5
+pilot OP_SELECTION = 6
+pilot OP_CANVAS = 7
+pilot OP_PALETTE = 8
+pilot OP_FRAMES = 9
+pilot OP_SLICES = 10
+
+-- Op record slots. What a..h hold depends on the kind:
+--   pixels     layer, frame, x, y, w, h, before px, after px (the area that changed)
+--   insert     parent, index, layer (and everything inside it), placed cels
+--   remove     the same, for the layer that was taken away
+--   move       id, from parent, from index, to parent, to index (both positions are the
+--              layer's with the layer itself not counted among its siblings)
+--   props      id, before props, after props
+--   selection  before v, w, h, after v, w, h (shares of the masks; v 0 = nothing selected)
+--   canvas     before, after canvas states
+--   palette    before, after palettes
+--   frames     before, after frame states
+--   slices     before, after slice vectors
+-- Everything an op holds is its own.
+pilot O_KIND = 0
+pilot O_BYTES = 1
+pilot O_A = 2
+pilot O_B = 3
+pilot O_C = 4
+pilot O_D = 5
+pilot O_E = 6
+pilot O_F = 7
+pilot O_G = 8
+pilot O_H = 9
+pilot OP_SIZE = 10
+
+task op_new(kind: int, a: int, b: int) -> int {
+    pilot op = hp_new(OP_SIZE, 0)
+    hp_set(op, O_KIND, kind)
+    hp_set(op, O_A, a)
+    hp_set(op, O_B, b)
+    give back op
+}
+
+task op_kind(op: int) -> int {
+    give back hp_get(op, O_KIND)
+}
+
+task op_bytes(op: int) -> int {
+    give back hp_get(op, O_BYTES)
+}
+
+task op_free(op: int) -> void {
+    if op <= 0 { give back }
+    pilot k = hp_get(op, O_KIND)
+    pilot a = hp_get(op, O_A)
+    pilot b = hp_get(op, O_B)
+    if k == OP_PIXELS {
+        hp_free(hp_get(op, O_G))
+        hp_free(hp_get(op, O_H))
+    } else if k == OP_INSERT or k == OP_REMOVE {
+        tree_free_one(hp_get(op, O_C))
+        placed_free(hp_get(op, O_D))
+    } else if k == OP_PROPS {
+        props_free(b)
+        props_free(hp_get(op, O_C))
+    } else if k == OP_SELECTION {
+        hp_release(a)
+        hp_release(hp_get(op, O_D))
+    } else if k == OP_CANVAS {
+        cs_free(a)
+        cs_free(b)
+    } else if k == OP_PALETTE {
+        pal_free(a)
+        pal_free(b)
+    } else if k == OP_FRAMES {
+        fs_free(a)
+        fs_free(b)
+    } else if k == OP_SLICES {
+        vec_free_with(a, 1)
+        vec_free_with(b, 1)
+    }
+    hp_free(op)
+}
+
+-- A copy of the placed cels of an insert or remove op, with a share of every cel.
+task placed_copy(placed: int) -> int {
+    pilot out = hp_with_capacity(hp_len(placed) + 1)
+    pilot mut i = 0
+    while i + 2 < hp_len(placed) {
+        hp_push(out, hp_get(placed, i))
+        hp_push(out, hp_get(placed, i + 1))
+        hp_push(out, cel_retain(hp_get(placed, i + 2)))
+        i = i + 3
+    }
+    give back out
+}
+
+task placement_insert(s: int, op: int) -> void {
+    sprite_insert_layer(s, slot(hp_get(op, O_A), hp_get(op, O_B)), layer_clone(hp_get(op, O_C)), placed_copy(hp_get(op, O_D)))
+}
+
+task placement_remove(s: int, op: int) -> void {
+    removed_free(sprite_remove_layer(s, layer_id(hp_get(op, O_C))))
+}
+
+task placement_bounds(op: int) -> Rect {
+    pilot placed = hp_get(op, O_D)
+    pilot mut bounds = rect_empty()
+    pilot mut i = 0
+    while i + 2 < hp_len(placed) {
+        bounds = rect_union(bounds, cel_rect(hp_get(placed, i + 2)))
+        i = i + 3
+    }
+    give back bounds
+}
+
+-- Applies an op (forward) or takes it back.
+task op_run(s: int, op: int, forward: bool) -> void {
+    pilot k = hp_get(op, O_KIND)
+    pilot a = hp_get(op, O_A)
+    pilot b = hp_get(op, O_B)
+    if k == OP_PIXELS {
+        pilot r = rect(hp_get(op, O_C), hp_get(op, O_D), hp_get(op, O_E), hp_get(op, O_F))
+        pilot mut px = hp_get(op, O_G)
+        if forward { px = hp_get(op, O_H) }
+        sprite_write_region(s, a, b, r, Image { w: r.w, h: r.h, px: px })
+    } else if k == OP_INSERT {
+        if forward { placement_insert(s, op) } else { placement_remove(s, op) }
+    } else if k == OP_REMOVE {
+        if forward { placement_remove(s, op) } else { placement_insert(s, op) }
+    } else if k == OP_MOVE {
+        if forward {
+            sprite_move_layer(s, a, slot(hp_get(op, O_D), hp_get(op, O_E)))
+        } else {
+            sprite_move_layer(s, a, slot(b, hp_get(op, O_C)))
+        }
+    } else if k == OP_PROPS {
+        if forward { sprite_set_layer_props(s, a, hp_get(op, O_C)) } else { sprite_set_layer_props(s, a, b) }
+    } else if k == OP_SELECTION {
+        if forward {
+            sprite_set_selection(s, Mask { w: hp_get(op, O_E), h: hp_get(op, O_F), v: hp_retain(hp_get(op, O_D)) })
+        } else {
+            sprite_set_selection(s, Mask { w: b, h: hp_get(op, O_C), v: hp_retain(a) })
+        }
+    } else if k == OP_CANVAS {
+        if forward { sprite_set_canvas_state(s, cs_clone(b)) } else { sprite_set_canvas_state(s, cs_clone(a)) }
+    } else if k == OP_PALETTE {
+        if forward { sprite_set_palette(s, pal_clone(b)) } else { sprite_set_palette(s, pal_clone(a)) }
+    } else if k == OP_FRAMES {
+        if forward { sprite_set_frame_state(s, fs_clone(b)) } else { sprite_set_frame_state(s, fs_clone(a)) }
+    } else if k == OP_SLICES {
+        if forward { sprite_set_slices(s, slices_clone(b)) } else { sprite_set_slices(s, slices_clone(a)) }
+    }
+}
+
+-- The canvas area that looks different after this op. The sprite may be in the state
+-- before or after it; the layers it refers to cover the same pixels either way.
+task op_damage(s: int, op: int) -> Rect {
+    pilot k = hp_get(op, O_KIND)
+    if k == OP_PIXELS { give back rect(hp_get(op, O_C), hp_get(op, O_D), hp_get(op, O_E), hp_get(op, O_F)) }
+    if k == OP_INSERT or k == OP_REMOVE { give back placement_bounds(op) }
+    if k == OP_MOVE or k == OP_PROPS { give back sprite_layer_bounds(s, hp_get(op, O_A)) }
+    -- The outline of a selection is drawn by the view, not composed into the picture.
+    if k == OP_CANVAS or k == OP_FRAMES { give back rect_size(MAX_SPRITE_SIZE, MAX_SPRITE_SIZE) }
+    give back rect_empty()
+}
+
+task layer_tree_bytes(layer: int) -> int {
+    pilot mut bytes = 0
+    pilot stack = hp_with_capacity(8)
+    hp_push(stack, layer)
+    while hp_len(stack) > 0 {
+        pilot l = hp_pop(stack)
+        bytes = bytes + LAYER_BYTES + layer_name(l).length()
+        if layer_is_reference(l) { bytes = bytes + img_byte_size(layer_ref_image(l)) }
+        pilot children = hp_get(l, LY_CHILDREN)
+        if children > 0 {
+            for each i in 0..hp_len(children) { hp_push(stack, hp_get(children, i)) }
+        }
+    }
+    hp_free(stack)
+    give back bytes
+}
+
+task slices_bytes(v: int) -> int {
+    pilot mut bytes = 0
+    for each i in 0..hp_len(v) { bytes = bytes + SLICE_BYTES + slice_name(hp_get(v, i)).length() }
+    give back bytes
+}
+
+task frame_state_bytes(st: int) -> int {
+    pilot mut bytes = 0
+    pilot sets = hp_get(st, FS_TILESETS)
+    for each i in 0..hp_len(sets) {
+        pilot set = hp_get(sets, i)
+        bytes = bytes + tileset_len(set) * tileset_tile_width(set) * tileset_tile_height(set) * 4
+    }
+    pilot grids = hp_get(st, FS_GRIDS)
+    for each i in 0..im_cap(grids) {
+        if im_slot_used(grids, i) { bytes = bytes + grid_cell_count(im_slot_val(grids, i)) * 4 }
+    }
+    pilot cels = hp_get(st, FS_CELS)
+    pilot mut count = 0
+    for each i in 0..im_cap(cels) {
+        if im_slot_used(cels, i) { count = count + 1 }
+    }
+    bytes = bytes + count * CEL_BYTES
+    bytes = bytes + hp_len(hp_get(st, FS_FRAMES)) * FRAME_BYTES
+    pilot links = hp_get(st, FS_LINKS)
+    for each i in 0..im_cap(links) {
+        if im_slot_used(links, i) { bytes = bytes + LINK_BYTES }
+    }
+    pilot tags = hp_get(st, FS_TAGS)
+    for each i in 0..hp_len(tags) { bytes = bytes + TAG_BYTES + tag_name(hp_get(tags, i)).length() }
+    give back bytes
+}
+
+task palette_bytes(p: int) -> int {
+    pilot mut bytes = 0
+    for each i in 0..pal_len(p) { bytes = bytes + PAL_ENTRY_BYTES + pal_name(p, i).length() }
+    for each i in 0..pal_ramp_count(p) { bytes = bytes + RAMP_BYTES + hp_len(pal_ramp(p, i)) * 4 }
+    give back bytes
+}
+
+-- A picture shared by several cels is counted once.
+task canvas_bytes(a: int, b: int) -> int {
+    pilot seen = im_new()
+    pilot mut bytes = 0
+    for each side in 0..2 {
+        pilot mut st = a
+        if side == 1 { st = b }
+        pilot cels = hp_get(st, CV_CELS)
+        for each i in 0..im_cap(cels) {
+            if im_slot_used(cels, i) {
+                pilot c = im_slot_val(cels, i)
+                pilot px = hp_get(c, CL_PX)
+                if not im_has(seen, px) {
+                    im_put(seen, px, 1)
+                    bytes = bytes + CEL_BYTES + hp_get(c, CL_W) * hp_get(c, CL_H) * 4
+                }
+            }
+        }
+    }
+    im_free(seen)
+    give back bytes
+}
+
+-- What an op holds in memory, its bookkeeping included, so that many small steps add up.
+task op_measure(op: int) -> int {
+    pilot k = hp_get(op, O_KIND)
+    pilot a = hp_get(op, O_A)
+    pilot b = hp_get(op, O_B)
+    pilot mut bytes = 0
+    if k == OP_PIXELS {
+        bytes = hp_get(op, O_E) * hp_get(op, O_F) * 4 * 2
+    } else if k == OP_INSERT or k == OP_REMOVE {
+        bytes = layer_tree_bytes(hp_get(op, O_C))
+        pilot placed = hp_get(op, O_D)
+        pilot mut i = 0
+        while i + 2 < hp_len(placed) {
+            pilot c = hp_get(placed, i + 2)
+            bytes = bytes + PLACED_CEL_BYTES + hp_get(c, CL_W) * hp_get(c, CL_H) * 4
+            i = i + 3
+        }
+    } else if k == OP_PROPS {
+        bytes = props_name(b).length() + props_name(hp_get(op, O_C)).length()
+    } else if k == OP_SLICES {
+        bytes = slices_bytes(a) + slices_bytes(b)
+    } else if k == OP_FRAMES {
+        bytes = frame_state_bytes(a) + frame_state_bytes(b)
+    } else if k == OP_PALETTE {
+        bytes = palette_bytes(a) + palette_bytes(b)
+    } else if k == OP_SELECTION {
+        bytes = b * hp_get(op, O_C) + hp_get(op, O_E) * hp_get(op, O_F)
+    } else if k == OP_CANVAS {
+        bytes = canvas_bytes(a, b)
+    }
+    give back OP_OVERHEAD + bytes
+}
+
+-- Undo steps.
+pilot E_REV = 0
+pilot E_NAME = 1
+pilot E_OPS = 2
+pilot E_MERGE = 3
+
+task entry_new(revision: int, name: word, ops: int, merge: int) -> int {
+    pilot e = hp_new(4, 0)
+    hp_set(e, E_REV, revision)
+    hp_set(e, E_NAME, wt_new(name))
+    hp_set(e, E_OPS, ops)
+    hp_set(e, E_MERGE, merge)
+    give back e
+}
+
+-- Gives back an entry; with_ops says its ops go too.
+task entry_free(e: int, with_ops: bool) -> void {
+    if e <= 0 { give back }
+    pilot ops = hp_get(e, E_OPS)
+    if with_ops {
+        for each i in 0..hp_len(ops) { op_free(hp_get(ops, i)) }
+        hp_free(ops)
+    }
+    wt_free(hp_get(e, E_NAME))
+    hp_free(e)
+}
+
+task entry_bytes(e: int) -> int {
+    pilot ops = hp_get(e, E_OPS)
+    pilot mut bytes = 0
+    for each i in 0..hp_len(ops) { bytes = bytes + op_bytes(hp_get(ops, i)) }
+    give back bytes
+}
+
+task only_props(ops: int) -> bool {
+    for each i in 0..hp_len(ops) {
+        if op_kind(hp_get(ops, i)) != OP_PROPS { give back false }
+    }
+    give back true
+}
+
+-- Folds a follow-up change into an entry if both only change layer properties, taking the
+-- ops over. false (leaving the ops alone) if they cannot be folded in.
+task entry_absorb(e: int, ops: int) -> bool {
+    pilot mine = hp_get(e, E_OPS)
+    if not only_props(mine) or not only_props(ops) { give back false }
+    for each i in 0..hp_len(ops) {
+        pilot op = hp_get(ops, i)
+        pilot id = hp_get(op, O_A)
+        pilot mut earlier = 0
+        for each j in 0..hp_len(mine) {
+            if earlier == 0 and hp_get(hp_get(mine, j), O_A) == id { earlier = hp_get(mine, j) }
+        }
+        if earlier > 0 {
+            -- The first "before" and the latest "after" are what undo and redo need.
+            props_free(hp_get(earlier, O_C))
+            hp_set(earlier, O_C, hp_get(op, O_C))
+            hp_set(op, O_C, 0)
+            hp_set(earlier, O_BYTES, op_measure(earlier))
+            op_free(op)
+        } else {
+            hp_push(mine, op)
+        }
+    }
+    hp_free(ops)
+    give back true
+}
+
+-- The document record.
+pilot D_SPRITE = 0
+-- Undo steps, oldest first. The first `cursor` of them are applied.
+pilot D_ENTRIES = 1
+pilot D_CURSOR = 2
+-- The revision of the state before the first entry.
+pilot D_BASE_REV = 3
+pilot D_LAST_REV = 4
+pilot D_LIMIT = 5
+-- Never reused, even after an undo, so an id always means the same layer.
+pilot D_NEXT_ID = 6
+-- Canvas area changed since the last doc_take_damage.
+pilot D_DX = 7
+pilot D_DY = 8
+pilot D_DW = 9
+pilot D_DH = 10
+pilot D_LAYER = 11
+pilot D_FRAME = 12
+-- The selected slice, -1 for none. Not part of undo.
+pilot D_SLICE = 13
+-- How many steps were applied when the open undo group began; -1 when none is open.
+pilot D_GROUP = 14
+-- The ops of the open transaction (0 when none is open) and the memory they hold.
+pilot D_TX = 15
+pilot D_TX_BYTES = 16
+pilot D_SIZE = 17
+
+-- A document for a sprite, which it takes over.
+task doc_new(s: int) -> int {
+    pilot d = hp_new(D_SIZE, 0)
+    hp_set(d, D_SPRITE, s)
+    hp_set(d, D_ENTRIES, hp_with_capacity(16))
+    hp_set(d, D_LIMIT, DEFAULT_HISTORY_BYTES)
+    hp_set(d, D_SLICE, -1)
+    hp_set(d, D_GROUP, -1)
+    pilot walk = sprite_walk(s)
+    pilot mut highest = 0
+    for each i in 0..walk_len(walk) {
+        pilot id = layer_id(walk_layer(walk, i))
+        if id > highest { highest = id }
+    }
+    hp_free(walk)
+    hp_set(d, D_NEXT_ID, highest + 1)
+    doc_repair_active(d)
+    give back d
+}
+
+task doc_free(d: int) -> void {
+    if d <= 0 { give back }
+    pilot tx = hp_get(d, D_TX)
+    if tx > 0 {
+        for each i in 0..hp_len(tx) { op_free(hp_get(tx, i)) }
+        hp_free(tx)
+    }
+    pilot entries = hp_get(d, D_ENTRIES)
+    for each i in 0..hp_len(entries) { entry_free(hp_get(entries, i), true) }
+    hp_free(entries)
+    sprite_free(hp_get(d, D_SPRITE))
+    hp_free(d)
+}
+
+-- The sprite as it is right now, inside a transaction the changes made so far included.
+-- Read it; change it only through tx_* tasks.
+task doc_sprite(d: int) -> int {
+    give back hp_get(d, D_SPRITE)
+}
+
+-- The layer that is selected: tools draw on it and layer commands act on it. It may be a
+-- group.
+task doc_active_layer(d: int) -> int {
+    give back hp_get(d, D_LAYER)
+}
+
+-- Selects a layer. false if there is no such layer. Not an undo step.
+task doc_set_active_layer(d: int, id: int) -> bool {
+    if sprite_layer(doc_sprite(d), id) == 0 { give back false }
+    hp_set(d, D_LAYER, id)
+    give back true
+}
+
+-- Shows or hides the children of a group in layer lists. false if `id` is not a group.
+-- This is how the tree is viewed, not what it contains: it is not an undo step.
+task doc_set_group_collapsed(d: int, id: int, collapsed: bool) -> bool {
+    give back sprite_set_collapsed(doc_sprite(d), id, collapsed)
+}
+
+-- Sets how strokes are mirrored. Not an undo step.
+task doc_set_symmetry(d: int, kind: int, count: int) -> void {
+    sprite_set_symmetry(doc_sprite(d), kind, count)
+}
+
+-- Makes sure the active layer, frame and slice exist, falling back to the topmost image
+-- layer.
+task doc_repair_active(d: int) -> void {
+    pilot s = doc_sprite(d)
+    pilot last = sprite_frame_count(s) - 1
+    if hp_get(d, D_FRAME) > last { hp_set(d, D_FRAME, last) }
+    if hp_get(d, D_SLICE) >= hp_len(sprite_slices(s)) { hp_set(d, D_SLICE, -1) }
+    if sprite_layer(s, hp_get(d, D_LAYER)) > 0 { give back }
+    pilot walk = sprite_walk_top_down(s)
+    pilot mut fallback = 0
+    for each i in 0..walk_len(walk) {
+        if fallback == 0 and layer_has_pixels(walk_layer(walk, i)) { fallback = walk_layer(walk, i) }
+    }
+    if fallback == 0 and walk_len(walk) > 0 { fallback = walk_layer(walk, 0) }
+    if fallback > 0 { hp_set(d, D_LAYER, layer_id(fallback)) }
+    hp_free(walk)
+}
+
+-- The selected slice, or -1.
+task doc_active_slice(d: int) -> int {
+    give back hp_get(d, D_SLICE)
+}
+
+-- Selects a slice, or none with -1. Not an undo step.
+task doc_set_active_slice(d: int, index: int) -> void {
+    if index >= 0 and index < hp_len(sprite_slices(doc_sprite(d))) {
+        hp_set(d, D_SLICE, index)
+    } else {
+        hp_set(d, D_SLICE, -1)
+    }
+}
+
+-- The frame being shown and edited.
+task doc_active_frame(d: int) -> int {
+    give back hp_get(d, D_FRAME)
+}
+
+-- Shows another frame. false if there is no such frame. Not an undo step.
+task doc_set_active_frame(d: int, frame: int) -> bool {
+    if frame < 0 or frame >= sprite_frame_count(doc_sprite(d)) { give back false }
+    if frame != hp_get(d, D_FRAME) {
+        hp_set(d, D_FRAME, frame)
+        doc_add_damage(d, rect_size(MAX_SPRITE_SIZE, MAX_SPRITE_SIZE))
+    }
+    give back true
+}
+
+-- Transactions.
+
+-- Opens a transaction. false (changing nothing) if one is already open.
+task doc_begin(d: int) -> bool {
+    if hp_get(d, D_TX) != 0 { give back false }
+    hp_set(d, D_TX, hp_with_capacity(8))
+    hp_set(d, D_TX_BYTES, 0)
+    give back true
+}
+
+-- Closes the transaction: with a result of zero or more, everything done in it becomes one
+-- undo step called `name`; with a negative result it is all taken back. Gives back the
+-- result.
+task doc_end(d: int, name: word, outcome: int) -> int {
+    give back doc_end_merging(d, name, -1, outcome)
+}
+
+-- Like doc_end, but consecutive transactions given the same `merge` token (zero or more;
+-- -1 for none) that only change layer properties become a single undo step. This is for a
+-- value being dragged: every step of the drag applies at once, and undo takes back the
+-- whole drag.
+task doc_end_merging(d: int, name: word, merge: int, outcome: int) -> int {
+    pilot ops = hp_get(d, D_TX)
+    if ops == 0 { give back outcome }
+    hp_set(d, D_TX, 0)
+    hp_set(d, D_TX_BYTES, 0)
+    pilot s = doc_sprite(d)
+    if outcome < 0 {
+        pilot mut i = hp_len(ops) - 1
+        while i >= 0 {
+            op_run(s, hp_get(ops, i), false)
+            op_free(hp_get(ops, i))
+            i = i - 1
+        }
+        hp_free(ops)
+        give back outcome
+    }
+    if hp_len(ops) == 0 {
+        hp_free(ops)
+        give back outcome
+    }
+    for each i in 0..hp_len(ops) { doc_add_damage(d, op_damage(s, hp_get(ops, i))) }
+    -- A new change discards whatever could have been redone.
+    doc_drop_redo(d)
+    pilot rev = hp_get(d, D_LAST_REV) + 1
+    hp_set(d, D_LAST_REV, rev)
+
+    pilot entries = hp_get(d, D_ENTRIES)
+    pilot group = hp_get(d, D_GROUP)
+    -- A step made before an open group is not part of it, and takes nothing in.
+    pilot in_reach = group < 0 or hp_len(entries) > group
+    if hp_len(entries) > 0 and merge >= 0 and in_reach {
+        pilot last = hp_get(entries, hp_len(entries) - 1)
+        if hp_get(last, E_MERGE) == merge and entry_absorb(last, ops) {
+            hp_set(last, E_REV, rev)
+            doc_repair_active(d)
+            give back outcome
+        }
+    }
+    hp_push(entries, entry_new(rev, name, ops, merge))
+    hp_set(d, D_CURSOR, hp_len(entries))
+    doc_enforce_history_limit(d)
+    doc_repair_active(d)
+    give back outcome
+}
+
+-- Takes back everything done in the open transaction.
+task doc_rollback(d: int) -> void {
+    doc_end(d, "", -1)
+}
+
+task doc_drop_redo(d: int) -> void {
+    pilot entries = hp_get(d, D_ENTRIES)
+    pilot cursor = hp_get(d, D_CURSOR)
+    while hp_len(entries) > cursor { entry_free(hp_pop(entries), true) }
+}
+
+-- Applies an op as part of the open transaction.
+task tx_push(d: int, op: int) -> void {
+    op_run(doc_sprite(d), op, true)
+    pilot bytes = op_measure(op)
+    hp_set(op, O_BYTES, bytes)
+    hp_set(d, D_TX_BYTES, hp_get(d, D_TX_BYTES) + bytes)
+    hp_push(hp_get(d, D_TX), op)
+}
+
+-- Refuses to go on once the changes hold more than MAX_TRANSACTION_BYTES, or would with
+-- `more` bytes on top.
+task tx_check_budget(d: int, more: int) -> int {
+    if hp_get(d, D_TX_BYTES) + more > MAX_TRANSACTION_BYTES { give back -sp_fail(SE_TOO_LARGE, 0, 0) }
+    give back 0
+}
+
+-- Refuses `added` more layers if the sprite would then have more than MAX_LAYERS.
+task tx_check_layer_count(d: int, added: int) -> int {
+    if tree_count(sprite_layers(doc_sprite(d))) + added > MAX_LAYERS { give back -sp_fail(SE_TOO_MANY, TOO_MANY_LAYERS, MAX_LAYERS) }
+    give back 0
+}
+
+task tx_new_layer_id(d: int) -> int {
+    pilot id = hp_get(d, D_NEXT_ID)
+    hp_set(d, D_NEXT_ID, id + 1)
+    give back id
+}
+
+-- Checks that a layer whose own children reach `below` levels down fits into `parent`
+-- (0 for the top level) without groups going deeper than MAX_GROUP_DEPTH.
+task tx_check_depth(d: int, parent: int, below: int) -> int {
+    pilot mut level = 0
+    if parent != 0 {
+        pilot walk = sprite_walk(doc_sprite(d))
+        pilot mut found = -1
+        for each i in 0..walk_len(walk) {
+            if found < 0 and layer_id(walk_layer(walk, i)) == parent { found = walk_depth(walk, i) }
+        }
+        hp_free(walk)
+        if found < 0 { give back -sp_fail(SE_UNKNOWN_LAYER, parent, 0) }
+        level = found + 1
+    }
+    if level + below > MAX_GROUP_DEPTH { give back -sp_fail(SE_TOO_DEEP, 0, 0) }
+    give back 0
+}
+
+-- The layer with this id, or a negated SE_UNKNOWN_LAYER.
+task tx_known(d: int, id: int) -> int {
+    pilot l = sprite_layer(doc_sprite(d), id)
+    if l == 0 { give back -sp_fail(SE_UNKNOWN_LAYER, id, 0) }
+    give back l
+}
+
+-- Checks that a layer could be placed at `at`. `already_there` says the layer is one of
+-- that slot's siblings now and will be taken out first, which leaves one place fewer.
+task tx_check_slot(d: int, at: Slot, already_there: bool) -> int {
+    pilot depth = tx_check_depth(d, at.parent, 0)
+    if depth < 0 { give back depth }
+    pilot siblings = sprite_siblings(doc_sprite(d), at.parent)
+    if siblings < 0 { give back siblings }
+    pilot mut room = hp_len(siblings)
+    if already_there { room = room - 1 }
+    if at.index < 0 or at.index > room { give back -sp_fail(SE_INVALID_SLOT, at.index, 0) }
+    give back 0
+}
+
+-- Changes what is laid out along the time axis as one reversible step: `before` is the
+-- sprite's frame state, `after` that state edited. Both are taken over.
+task tx_frames(d: int, before: int, after: int) -> void {
+    if fs_equal(before, after) {
+        fs_free(before)
+        fs_free(after)
+        give back
+    }
+    tx_push(d, op_new(OP_FRAMES, before, after))
+}
+
+-- Replaces the pixels of the canvas rectangle `r` on one cel with `pixels`, which must be
+-- exactly r-sized. Parts outside the canvas are ignored. A locked layer refuses. Only the
+-- area that really changes is written and remembered for undo. The caller keeps `pixels`.
+task tx_set_pixels(d: int, layer: int, frame: int, r: Rect, pixels: Image) -> int {
+    pilot s = doc_sprite(d)
+    pilot code = sprite_check_cel(s, layer, frame)
+    if code != 0 { give back -code }
+    if layer_locked(sprite_layer(s, layer)) { give back -sp_fail(SE_LAYER_LOCKED, layer, 0) }
+    if r.w != pixels.w or r.h != pixels.h { give back -sp_fail4(SE_SIZE_MISMATCH, r.w, r.h, pixels.w, pixels.h) }
+    -- A tilemap has no pixels of its own: the write goes to its tiles.
+    if sprite_tileset_of(s, layer) != 0 {
+        pilot tc = sprite_tile_context(s)
+        pilot before = sprite_frame_state(s)
+        pilot after = fs_clone(before)
+        fs_edit_tile_pixels(after, tc, layer, frame, r, pixels)
+        tc_free(tc)
+        tx_frames(d, before, after)
+        give back 0
+    }
+
+    pilot target = rect_intersect(r, sprite_bounds(s))
+    pilot before = sprite_read_region(s, layer, frame, target)
+    pilot after = img_new(target.w, target.h)
+    pilot mut changed = rect_empty()
+    for each y in 0..target.h {
+        for each x in 0..target.w {
+            pilot fresh = color_normalized(img_get(pixels, x + target.x - r.x, y + target.y - r.y))
+            img_set(after, x, y, fresh)
+            if fresh != img_get(before, x, y) { changed = rect_union(changed, rect(x, y, 1, 1)) }
+        }
+    }
+    if rect_is_empty(changed) {
+        img_free(before)
+        img_free(after)
+        give back 0
+    }
+    pilot was = img_crop(before, changed)
+    pilot now = img_crop(after, changed)
+    img_free(before)
+    img_free(after)
+    pilot op = op_new(OP_PIXELS, layer, frame)
+    hp_set(op, O_C, changed.x + target.x)
+    hp_set(op, O_D, changed.y + target.y)
+    hp_set(op, O_E, changed.w)
+    hp_set(op, O_F, changed.h)
+    hp_set(op, O_G, was.px)
+    hp_set(op, O_H, now.px)
+    tx_push(d, op)
+    -- However many cels one change writes (recolouring every frame, say), it stops at what
+    -- one change may hold.
+    give back tx_check_budget(d, 0)
+}
+
+-- Replaces the selection, taking over the mask. The none mask, or a mask with nothing in
+-- it, selects nothing, which leaves every pixel editable.
+task tx_set_selection(d: int, m: Mask) -> int {
+    pilot s = doc_sprite(d)
+    if m.v != 0 and (m.w != sprite_width(s) or m.h != sprite_height(s)) {
+        hp_release(m.v)
+        give back -sp_fail4(SE_SIZE_MISMATCH, sprite_width(s), sprite_height(s), m.w, m.h)
+    }
+    pilot before = sprite_selection(s)
+    pilot mut after = m
+    if m.v != 0 and mask_is_empty(m) {
+        hp_release(m.v)
+        after = Mask { w: 0, h: 0, v: 0 }
+    }
+    pilot mut same = before.v == 0 and after.v == 0
+    if before.v != 0 and after.v != 0 {
+        same = before.w == after.w and before.h == after.h and hp_equal(before.v, after.v)
+    }
+    if same {
+        hp_release(after.v)
+        give back 0
+    }
+    pilot op = op_new(OP_SELECTION, hp_retain(before.v), before.w)
+    hp_set(op, O_C, before.h)
+    hp_set(op, O_D, after.v)
+    hp_set(op, O_E, after.w)
+    hp_set(op, O_F, after.h)
+    tx_push(d, op)
+    give back 0
+}
+
+-- Adds an empty tileset. Gives back its id.
+task tx_add_tileset(d: int, name: word, tile_width: int, tile_height: int) -> int {
+    pilot s = doc_sprite(d)
+    pilot sets = sprite_tilesets(s)
+    if hp_len(sets) >= MAX_TILESETS { give back -sp_fail(SE_TOO_MANY, TOO_MANY_TILESETS, MAX_TILESETS) }
+    pilot mut highest = 0
+    for each i in 0..hp_len(sets) {
+        if tileset_id(hp_get(sets, i)) > highest { highest = tileset_id(hp_get(sets, i)) }
+    }
+    pilot id = highest + 1
+    pilot before = sprite_frame_state(s)
+    pilot after = fs_clone(before)
+    hp_push(hp_get(after, FS_TILESETS), tileset_new(id, name, tile_width, tile_height))
+    tx_frames(d, before, after)
+    give back id
+}
+
+-- Adds an empty tilemap layer that draws from `tileset`. Gives back its id.
+task tx_add_tilemap_layer(d: int, at: Slot, name: word, tileset: int) -> int {
+    pilot mut code = tx_check_slot(d, at, false)
+    if code < 0 { give back code }
+    code = tx_check_layer_count(d, 1)
+    if code < 0 { give back code }
+    if sprite_tileset(doc_sprite(d), tileset) == 0 { give back -sp_fail(SE_UNKNOWN_TILESET, tileset, 0) }
+    pilot id = tx_new_layer_id(d)
+    tx_insert(d, at, layer_tilemap(id, name, tileset), hp_with_capacity(1))
+    give back id
+}
+
+-- Puts tiles into cells of a tilemap cel: `cells` is a flat vector of (column, row, tile
+-- number) triples, 0 for no tile. Cells outside the map and tile numbers the set does not
+-- have are ignored or emptied. The caller keeps `cells`.
+task tx_set_tiles(d: int, layer: int, frame: int, cells: int) -> int {
+    pilot s = doc_sprite(d)
+    pilot code = sprite_check_cel(s, layer, frame)
+    if code != 0 { give back -code }
+    if layer_locked(sprite_layer(s, layer)) { give back -sp_fail(SE_LAYER_LOCKED, layer, 0) }
+    if sprite_tileset_of(s, layer) == 0 { give back -sp_fail(SE_NOT_A_TILEMAP, layer, 0) }
+    pilot tc = sprite_tile_context(s)
+    pilot before = sprite_frame_state(s)
+    pilot after = fs_clone(before)
+    fs_set_tiles(after, tc, layer, frame, cells)
+    tc_free(tc)
+    tx_frames(d, before, after)
+    give back 0
+}
+
+task check_slice(sl: int) -> int {
+    if slice_name(sl).trim() == "" or rect_is_empty(slice_rect(sl)) { give back -sp_fail(SE_INVALID_SLICE, 0, 0) }
+    give back 0
+}
+
+-- Records a change of the slices: `after` (taken over) is what they become.
+task tx_slices(d: int, after: int) -> void {
+    pilot before = sprite_slices(doc_sprite(d))
+    if vec_equal_with(before, after, 1) {
+        vec_free_with(after, 1)
+        give back
+    }
+    tx_push(d, op_new(OP_SLICES, slices_clone(before), after))
+}
+
+-- Adds a slice, taking it over. Gives back its position among the slices.
+task tx_add_slice(d: int, sl: int) -> int {
+    pilot code = check_slice(sl)
+    if code < 0 {
+        slice_free(sl)
+        give back code
+    }
+    pilot slices = sprite_slices(doc_sprite(d))
+    if hp_len(slices) >= MAX_SLICES {
+        slice_free(sl)
+        give back -sp_fail(SE_TOO_MANY, TOO_MANY_SLICES, MAX_SLICES)
+    }
+    pilot after = slices_clone(slices)
+    hp_push(after, sl)
+    tx_slices(d, after)
+    give back hp_len(sprite_slices(doc_sprite(d))) - 1
+}
+
+-- Replaces the slice at `index`, taking the new one over.
+task tx_set_slice(d: int, index: int, sl: int) -> int {
+    pilot slices = sprite_slices(doc_sprite(d))
+    if index < 0 or index >= hp_len(slices) {
+        slice_free(sl)
+        give back -sp_fail(SE_UNKNOWN_SLICE, index, 0)
+    }
+    pilot code = check_slice(sl)
+    if code < 0 {
+        slice_free(sl)
+        give back code
+    }
+    pilot after = slices_clone(slices)
+    slice_free(hp_get(after, index))
+    hp_set(after, index, sl)
+    tx_slices(d, after)
+    give back 0
+}
+
+task tx_remove_slice(d: int, index: int) -> int {
+    pilot slices = sprite_slices(doc_sprite(d))
+    if index < 0 or index >= hp_len(slices) { give back -sp_fail(SE_UNKNOWN_SLICE, index, 0) }
+    pilot after = slices_clone(slices)
+    slice_free(hp_remove(after, index))
+    tx_slices(d, after)
+    give back 0
+}
+
+-- Tilemaps are laid out on the canvas as it is; resizing would have to re-cut them.
+task tx_check_no_tilemaps(d: int) -> int {
+    pilot tc = sprite_tile_context(doc_sprite(d))
+    pilot any = hp_len(hp_get(tc, 2)) > 0
+    tc_free(tc)
+    if any { give back -sp_fail(SE_HAS_TILEMAPS, 0, 0) }
+    give back 0
+}
+
+task tx_check_frame(d: int, frame: int) -> int {
+    if frame < 0 or frame >= sprite_frame_count(doc_sprite(d)) { give back -sp_fail(SE_UNKNOWN_FRAME, frame, 0) }
+    give back 0
+}
+
+-- Adds a frame so that it ends up at position `at`. With copy_of (-1 for none), the new
+-- frame gets that frame's duration and a copy of its cels; otherwise it is empty.
+task tx_add_frame(d: int, at: int, copy_of: int) -> int {
+    pilot s = doc_sprite(d)
+    pilot count = sprite_frame_count(s)
+    if at < 0 or at > count { give back -sp_fail(SE_UNKNOWN_FRAME, at, 0) }
+    if count >= MAX_FRAMES { give back -sp_fail(SE_TOO_MANY, TOO_MANY_FRAMES, MAX_FRAMES) }
+    if copy_of >= 0 {
+        pilot code = tx_check_frame(d, copy_of)
+        if code < 0 { give back code }
+    }
+    pilot before = sprite_frame_state(s)
+    pilot after = fs_clone(before)
+    -- The copied cels as [layer, cel] pairs, a share of each.
+    pilot copied = hp_with_capacity(8)
+    pilot cels = hp_get(after, FS_CELS)
+    for each i in 0..im_cap(cels) {
+        if im_slot_used(cels, i) and key_frame(im_slot_key(cels, i)) == copy_of {
+            hp_push(copied, key_layer(im_slot_key(cels, i)))
+            hp_push(copied, cel_retain(im_slot_val(cels, i)))
+        }
+    }
+    pilot frames = hp_get(after, FS_FRAMES)
+    pilot mut duration = DEFAULT_FRAME_MS
+    if copy_of >= 0 { duration = hp_get(frames, copy_of) }
+    pilot place = hp_with_capacity(count + 1)
+    for each f in 0..count {
+        if f >= at { hp_push(place, f + 1) } else { hp_push(place, f) }
+    }
+    fs_remap(after, place)
+    hp_free(place)
+    hp_insert(frames, at, duration)
+    pilot moved = hp_get(after, FS_CELS)
+    pilot mut i = 0
+    while i + 1 < hp_len(copied) {
+        cels_put(moved, cel_key(hp_get(copied, i), at), hp_get(copied, i + 1))
+        i = i + 2
+    }
+    hp_free(copied)
+    -- A frame put inside a tag makes the tag longer; one put before it moves it.
+    pilot tags = hp_get(after, FS_TAGS)
+    for each t in 0..hp_len(tags) {
+        pilot tag = hp_get(tags, t)
+        if at <= tag_from(tag) {
+            tag_set_range(tag, tag_from(tag) + 1, tag_to(tag) + 1)
+        } else if at <= tag_to(tag) {
+            tag_set_range(tag, tag_from(tag), tag_to(tag) + 1)
+        }
+    }
+    tx_frames(d, before, after)
+    give back 0
+}
+
+-- Deletes a frame and its cels. The sprite keeps at least one frame.
+task tx_remove_frame(d: int, frame: int) -> int {
+    pilot code = tx_check_frame(d, frame)
+    if code < 0 { give back code }
+    pilot s = doc_sprite(d)
+    pilot count = sprite_frame_count(s)
+    if count == 1 { give back -sp_fail(SE_LAST_FRAME, 0, 0) }
+    pilot before = sprite_frame_state(s)
+    pilot after = fs_clone(before)
+    pilot place = hp_with_capacity(count)
+    for each f in 0..count {
+        if f < frame {
+            hp_push(place, f)
+        } else if f == frame {
+            hp_push(place, -1)
+        } else {
+            hp_push(place, f - 1)
+        }
+    }
+    fs_remap(after, place)
+    hp_free(place)
+    hp_remove(hp_get(after, FS_FRAMES), frame)
+    -- A tag loses the frame; a tag that was only this frame goes with it.
+    pilot tags = hp_get(after, FS_TAGS)
+    pilot kept = hp_with_capacity(hp_len(tags) + 1)
+    for each t in 0..hp_len(tags) {
+        pilot tag = hp_get(tags, t)
+        if tag_from(tag) == frame and tag_to(tag) == frame {
+            tag_free(tag)
+        } else {
+            pilot mut from = tag_from(tag)
+            pilot mut to = tag_to(tag)
+            if frame < from { from = from - 1 }
+            if frame <= to { to = to - 1 }
+            tag_set_range(tag, from, to)
+            hp_push(kept, tag)
+        }
+    }
+    hp_free(tags)
+    hp_set(after, FS_TAGS, kept)
+    tx_frames(d, before, after)
+    give back 0
+}
+
+-- Moves a frame so that it ends up at position `to`. Tags stay where they are on the time
+-- axis.
+task tx_move_frame(d: int, from: int, to: int) -> int {
+    pilot mut code = tx_check_frame(d, from)
+    if code < 0 { give back code }
+    code = tx_check_frame(d, to)
+    if code < 0 { give back code }
+    pilot s = doc_sprite(d)
+    pilot count = sprite_frame_count(s)
+    pilot before = sprite_frame_state(s)
+    pilot after = fs_clone(before)
+    pilot frames = hp_get(after, FS_FRAMES)
+    pilot moved = hp_remove(frames, from)
+    hp_insert(frames, to, moved)
+    pilot place = hp_with_capacity(count)
+    for each old in 0..count {
+        if old == from {
+            hp_push(place, to)
+        } else if from < old and old <= to {
+            hp_push(place, old - 1)
+        } else if to <= old and old < from {
+            hp_push(place, old + 1)
+        } else {
+            hp_push(place, old)
+        }
+    }
+    fs_remap(after, place)
+    hp_free(place)
+    tx_frames(d, before, after)
+    give back 0
+}
+
+-- Sets how long a frame is shown, clamped to 1..=MAX_FRAME_MS milliseconds.
+task tx_set_frame_duration(d: int, frame: int, ms: int) -> int {
+    pilot code = tx_check_frame(d, frame)
+    if code < 0 { give back code }
+    pilot mut clamped = ms
+    if clamped < 1 { clamped = 1 }
+    if clamped > MAX_FRAME_MS { clamped = MAX_FRAME_MS }
+    pilot before = sprite_frame_state(doc_sprite(d))
+    pilot after = fs_clone(before)
+    hp_set(hp_get(after, FS_FRAMES), frame, clamped)
+    tx_frames(d, before, after)
+    give back 0
+}
+
+-- Puts what one cel holds into another cel, replacing what was there. With `keep` the
+-- source keeps its pixels; otherwise it is left empty. Both must be on image layers that
+-- are not locked.
+task tx_move_cel(d: int, from_layer: int, from_frame: int, to_layer: int, to_frame: int, keep: bool) -> int {
+    pilot s = doc_sprite(d)
+    pilot mut code = sprite_check_cel(s, from_layer, from_frame)
+    if code != 0 { give back -code }
+    code = sprite_check_cel(s, to_layer, to_frame)
+    if code != 0 { give back -code }
+    if sprite_tileset_of(s, from_layer) != 0 or sprite_tileset_of(s, to_layer) != 0 { give back -sp_fail(SE_TILEMAP_CEL, 0, 0) }
+    if from_layer == to_layer and from_frame == to_frame { give back 0 }
+    pilot canvas = sprite_bounds(s)
+    pilot pixels = sprite_read_region(s, from_layer, from_frame, canvas)
+    pilot mut r = tx_set_pixels(d, to_layer, to_frame, canvas, pixels)
+    img_free(pixels)
+    if r < 0 { give back r }
+    if not keep {
+        -- Linked with the target, the source is the target and has just been written.
+        pilot linked = sprite_linked_frames(s, from_layer, from_frame)
+        pilot same = from_layer == to_layer and hp_find_int(linked, to_frame)
+        hp_free(linked)
+        if not same {
+            pilot blank = img_new(canvas.w, canvas.h)
+            r = tx_set_pixels(d, from_layer, from_frame, canvas, blank)
+            img_free(blank)
+            if r < 0 { give back r }
+        }
+    }
+    give back 0
+}
+
+task hp_find_int(v: int, x: int) -> bool {
+    for each i in 0..hp_len(v) {
+        if hp_get(v, i) == x { give back true }
+    }
+    give back false
+}
+
+-- Makes the cels of one layer in `frames` (a vector the caller keeps) one and the same
+-- cel, holding what the cel in `source` holds: from then on, drawing on any of them
+-- changes all of them.
+task tx_link_cels(d: int, layer: int, source: int, frames: int) -> int {
+    pilot s = doc_sprite(d)
+    pilot code = sprite_check_cel(s, layer, source)
+    if code != 0 { give back -code }
+    if layer_locked(sprite_layer(s, layer)) { give back -sp_fail(SE_LAYER_LOCKED, layer, 0) }
+    if sprite_tileset_of(s, layer) != 0 { give back -sp_fail(SE_TILEMAP_CEL, 0, 0) }
+    for each i in 0..hp_len(frames) {
+        pilot c = tx_check_frame(d, hp_get(frames, i))
+        if c < 0 { give back c }
+    }
+    pilot before = sprite_frame_state(s)
+    pilot after = fs_clone(before)
+    pilot links = hp_get(after, FS_LINKS)
+    pilot cels = hp_get(after, FS_CELS)
+    pilot mut link = im_get(links, cel_key(layer, source), 0)
+    if link == 0 { link = fs_new_link(after, layer) }
+    pilot cel = im_get(cels, cel_key(layer, source), 0)
+    for each i in 0..(hp_len(frames) + 1) {
+        pilot mut f = source
+        if i < hp_len(frames) { f = hp_get(frames, i) }
+        pilot k = cel_key(layer, f)
+        im_put(links, k, link)
+        if im_get(cels, k, 0) != cel {
+            if cel > 0 { cels_put(cels, k, cel_retain(cel)) } else { cels_put(cels, k, 0) }
+        }
+    }
+    fs_drop_single_links(after)
+    tx_frames(d, before, after)
+    give back 0
+}
+
+-- Makes a linked cel a cel of its own again. It keeps its pixels.
+task tx_unlink_cel(d: int, layer: int, frame: int) -> int {
+    pilot s = doc_sprite(d)
+    pilot code = sprite_check_cel(s, layer, frame)
+    if code != 0 { give back -code }
+    pilot before = sprite_frame_state(s)
+    pilot after = fs_clone(before)
+    im_remove(hp_get(after, FS_LINKS), cel_key(layer, frame))
+    fs_drop_single_links(after)
+    tx_frames(d, before, after)
+    give back 0
+}
+
+task check_tag(d: int, tag: int) -> int {
+    if tag_from(tag) < 0 or tag_from(tag) > tag_to(tag) or tag_to(tag) >= sprite_frame_count(doc_sprite(d)) { give back -sp_fail(SE_INVALID_TAG, 0, 0) }
+    give back 0
+}
+
+-- Adds a tag, taking it over. Gives back its position among the tags.
+task tx_add_tag(d: int, tag: int) -> int {
+    pilot code = check_tag(d, tag)
+    if code < 0 {
+        tag_free(tag)
+        give back code
+    }
+    if hp_len(sprite_tags(doc_sprite(d))) >= MAX_TAGS {
+        tag_free(tag)
+        give back -sp_fail(SE_TOO_MANY, TOO_MANY_TAGS, MAX_TAGS)
+    }
+    pilot before = sprite_frame_state(doc_sprite(d))
+    pilot after = fs_clone(before)
+    hp_push(hp_get(after, FS_TAGS), tag)
+    tx_frames(d, before, after)
+    give back hp_len(sprite_tags(doc_sprite(d))) - 1
+}
+
+-- Replaces the tag at `index`, taking the new one over.
+task tx_set_tag(d: int, index: int, tag: int) -> int {
+    if index < 0 or index >= hp_len(sprite_tags(doc_sprite(d))) {
+        tag_free(tag)
+        give back -sp_fail(SE_UNKNOWN_TAG, index, 0)
+    }
+    pilot code = check_tag(d, tag)
+    if code < 0 {
+        tag_free(tag)
+        give back code
+    }
+    pilot before = sprite_frame_state(doc_sprite(d))
+    pilot after = fs_clone(before)
+    pilot tags = hp_get(after, FS_TAGS)
+    tag_free(hp_get(tags, index))
+    hp_set(tags, index, tag)
+    tx_frames(d, before, after)
+    give back 0
+}
+
+task tx_remove_tag(d: int, index: int) -> int {
+    if index < 0 or index >= hp_len(sprite_tags(doc_sprite(d))) { give back -sp_fail(SE_UNKNOWN_TAG, index, 0) }
+    pilot before = sprite_frame_state(doc_sprite(d))
+    pilot after = fs_clone(before)
+    tag_free(hp_remove(hp_get(after, FS_TAGS), index))
+    tx_frames(d, before, after)
+    give back 0
+}
+
+-- Replaces the palette, colours and ramps, taking the new one over.
+task tx_set_palette(d: int, palette: int) -> int {
+    pilot now = sprite_palette(doc_sprite(d))
+    if pal_equal(now, palette) {
+        pal_free(palette)
+        give back 0
+    }
+    tx_push(d, op_new(OP_PALETTE, pal_clone(now), palette))
+    give back 0
+}
+
+-- Gives the sprite a new canvas built from `cels` (shared cels, taken over), dropping the
+-- selection. place_kind and a..d say where reference pictures go (see place_rect).
+task tx_rebuild_canvas(d: int, width: int, height: int, cels: int, place_kind: int, a: int, b: int, c: int, e: int) -> int {
+    if width < 1 or width > MAX_SPRITE_SIZE or height < 1 or height > MAX_SPRITE_SIZE {
+        shared_cels_free(cels)
+        give back -sp_fail(SE_INVALID_SIZE, width, height)
+    }
+    pilot s = doc_sprite(d)
+    pilot before = sprite_canvas_state(s)
+    pilot resized = sprite_clone(s)
+    sprite_rebuild_canvas(resized, width, height, cels, place_kind, a, b, c, e)
+    pilot after = sprite_canvas_state(resized)
+    sprite_free(resized)
+    if cs_equal(before, after) {
+        cs_free(before)
+        cs_free(after)
+        give back 0
+    }
+    tx_push(d, op_new(OP_CANVAS, before, after))
+    give back 0
+}
+
+-- Changes the canvas size without scaling: what is drawn moves by (dx, dy) and anything
+-- that ends up outside the new canvas is cut off.
+task tx_resize_canvas(d: int, width: int, height: int, dx: int, dy: int) -> int {
+    pilot code = tx_check_no_tilemaps(d)
+    if code < 0 { give back code }
+    pilot cels = sprite_shared_cels(doc_sprite(d))
+    -- Each picture is cut to the new canvas once, however many cels share it; what that
+    -- makes is no more than the pictures themselves.
+    pilot seen = im_new()
+    pilot mut kept = 0
+    pilot mut at = 0
+    while at + SC_STRIDE <= hp_len(cels) {
+        pilot px = hp_get(cels, at + 6)
+        if not im_has(seen, px) {
+            im_put(seen, px, 1)
+            kept = kept + hp_get(cels, at + 4) * hp_get(cels, at + 5) * 4
+            pilot budget = tx_check_budget(d, kept)
+            if budget < 0 {
+                im_free(seen)
+                shared_cels_free(cels)
+                give back budget
+            }
+        }
+        hp_set(cels, at + 2, hp_get(cels, at + 2) + dx)
+        hp_set(cels, at + 3, hp_get(cels, at + 3) + dy)
+        at = at + SC_STRIDE
+    }
+    im_free(seen)
+    give back tx_rebuild_canvas(d, width, height, cels, PLACE_TRANSLATE, dx, dy, 0, 0)
+}
+
+-- Scales the whole sprite to a new size with nearest-neighbour sampling.
+task tx_scale_sprite(d: int, width: int, height: int) -> int {
+    pilot code = tx_check_no_tilemaps(d)
+    if code < 0 { give back code }
+    -- Checked before any cel is scaled to the new size.
+    if width < 1 or width > MAX_SPRITE_SIZE or height < 1 or height > MAX_SPRITE_SIZE { give back -sp_fail(SE_INVALID_SIZE, width, height) }
+    pilot s = doc_sprite(d)
+    pilot bounds = sprite_bounds(s)
+    pilot old = sprite_shared_cels(s)
+    pilot cels = hp_with_capacity(hp_len(old) + 1)
+    -- One cel at a time, each cut down to what is in it before the next is made. A picture
+    -- shared by several cels at the same place is scaled once, and the result shared
+    -- again: `made` maps a picture to the first of a chain of [x, y, new x, new y, w, h,
+    -- px, next] entries in `chain`, each holding one share of its px.
+    pilot made = im_new()
+    pilot chain = hp_with_capacity(16)
+    pilot mut kept = 0
+    pilot mut failed = 0
+    pilot mut at = 0
+    while failed == 0 and at + SC_STRIDE <= hp_len(old) {
+        pilot x = hp_get(old, at + 2)
+        pilot y = hp_get(old, at + 3)
+        pilot px = hp_get(old, at + 6)
+        pilot mut e = im_get(made, px, -1)
+        pilot mut found = -1
+        while e >= 0 and found < 0 {
+            if hp_get(chain, e) == x and hp_get(chain, e + 1) == y { found = e }
+            e = hp_get(chain, e + 7)
+        }
+        if found < 0 {
+            -- Scale the cel as it sits on the canvas, so its position scales with it.
+            pilot canvas = img_new(bounds.w, bounds.h)
+            img_blit(canvas, Image { w: hp_get(old, at + 4), h: hp_get(old, at + 5), px: px }, x, y)
+            pilot scaled = img_scaled_to(canvas, width, height)
+            img_free(canvas)
+            pilot content = img_content_bounds(scaled)
+            pilot image = img_crop(scaled, content)
+            img_free(scaled)
+            kept = kept + img_byte_size(image)
+            found = hp_len(chain)
+            hp_push(chain, x)
+            hp_push(chain, y)
+            hp_push(chain, content.x)
+            hp_push(chain, content.y)
+            hp_push(chain, image.w)
+            hp_push(chain, image.h)
+            hp_push(chain, image.px)
+            hp_push(chain, im_get(made, px, -1))
+            im_put(made, px, found)
+            failed = tx_check_budget(d, kept)
+        }
+        if failed == 0 {
+            hp_push(cels, hp_get(old, at))
+            hp_push(cels, hp_get(old, at + 1))
+            for each k in 2..6 { hp_push(cels, hp_get(chain, found + k)) }
+            hp_push(cels, hp_retain(hp_get(chain, found + 6)))
+        }
+        at = at + SC_STRIDE
+    }
+    pilot mut i = 0
+    while i + 7 < hp_len(chain) {
+        hp_release(hp_get(chain, i + 6))
+        i = i + 8
+    }
+    hp_free(chain)
+    im_free(made)
+    shared_cels_free(old)
+    if failed < 0 {
+        shared_cels_free(cels)
+        give back failed
+    }
+    -- A reference picture keeps covering the same part of the sprite.
+    give back tx_rebuild_canvas(d, width, height, cels, PLACE_SCALE, bounds.w, bounds.h, width, height)
+}
+
+-- Puts a new layer (taken over) with its placed cels (taken over) into the tree as one
+-- step.
+task tx_insert(d: int, at: Slot, layer: int, placed: int) -> void {
+    pilot op = op_new(OP_INSERT, at.parent, at.index)
+    hp_set(op, O_C, layer)
+    hp_set(op, O_D, placed)
+    tx_push(d, op)
+}
+
+-- Adds a reference layer showing `img` (taken over), as large as fits on the canvas.
+-- Gives back its id.
+task tx_add_reference_layer(d: int, at: Slot, name: word, img: Image) -> int {
+    pilot mut code = tx_check_slot(d, at, false)
+    if code >= 0 { code = tx_check_layer_count(d, 1) }
+    if code >= 0 and (img.w == 0 or img.h == 0) { code = -sp_fail(SE_EMPTY_IMAGE, 0, 0) }
+    if code < 0 {
+        hp_release(img.px)
+        give back code
+    }
+    pilot r = sprite_fitted(doc_sprite(d), img.w, img.h)
+    pilot id = tx_new_layer_id(d)
+    pilot layer = layer_reference(id, name, img, r)
+    hp_release(img.px)
+    tx_insert(d, at, layer, hp_with_capacity(1))
+    give back id
+}
+
+-- Adds an empty image layer, or an empty group, at `at`. Gives back its id.
+task tx_add_layer(d: int, at: Slot, name: word, group: bool) -> int {
+    pilot mut code = tx_check_slot(d, at, false)
+    if code < 0 { give back code }
+    code = tx_check_layer_count(d, 1)
+    if code < 0 { give back code }
+    pilot id = tx_new_layer_id(d)
+    pilot mut layer = 0
+    if group { layer = layer_empty_group(id, name) } else { layer = layer_image(id, name) }
+    tx_insert(d, at, layer, hp_with_capacity(1))
+    give back id
+}
+
+-- Deletes a layer and, for a group, everything inside it. The sprite keeps at least one
+-- layer.
+task tx_remove_layer(d: int, id: int) -> int {
+    pilot s = doc_sprite(d)
+    pilot at = sprite_slot_of(s, id)
+    if at.index < 0 { give back -sp_fail(SE_UNKNOWN_LAYER, id, 0) }
+    if at.parent == 0 and hp_len(sprite_layers(s)) == 1 { give back -sp_fail(SE_LAST_LAYER, 0, 0) }
+    -- Taking it out and putting it back is the simplest way to collect its cels.
+    pilot r = sprite_remove_layer(s, id)
+    if r == 0 { give back -sp_fail(SE_UNKNOWN_LAYER, id, 0) }
+    pilot op = op_new(OP_REMOVE, hp_get(r, 0), hp_get(r, 1))
+    hp_set(op, O_C, hp_get(r, 2))
+    hp_set(op, O_D, hp_get(r, 3))
+    hp_free(r)
+    placement_insert(s, op)
+    tx_push(d, op)
+    give back 0
+}
+
+-- Copies a layer (with everything inside it) and puts the copy directly above the
+-- original. Gives back the id of the copy.
+task tx_duplicate_layer(d: int, id: int) -> int {
+    pilot s = doc_sprite(d)
+    pilot at = sprite_slot_of(s, id)
+    if at.index < 0 { give back -sp_fail(SE_UNKNOWN_LAYER, id, 0) }
+    pilot original = sprite_layer(s, id)
+    -- Counted before anything is copied.
+    pilot one = hp_with_capacity(1)
+    hp_push(one, original)
+    pilot count = tree_count(one)
+    hp_free(one)
+    pilot code = tx_check_layer_count(d, count)
+    if code < 0 { give back code }
+    pilot twin = layer_clone(original)
+
+    -- Every layer in the copy needs an id of its own, given in the order the original
+    -- gives them: a layer before what is inside it.
+    pilot renamed = im_new()
+    pilot stack = hp_with_capacity(16)
+    hp_push(stack, twin)
+    while hp_len(stack) > 0 {
+        pilot l = hp_pop(stack)
+        pilot fresh = tx_new_layer_id(d)
+        im_put(renamed, layer_id(l), fresh)
+        hp_set(l, LY_ID, fresh)
+        pilot children = hp_get(l, LY_CHILDREN)
+        if children > 0 {
+            pilot mut i = hp_len(children) - 1
+            while i >= 0 {
+                hp_push(stack, hp_get(children, i))
+                i = i - 1
+            }
+        }
+    }
+    hp_free(stack)
+    layer_set_name(twin, layer_name(twin) + " copy")
+
+    pilot keys = sprite_cel_keys(s)
+    pilot placed = hp_with_capacity(8)
+    for each i in 0..hp_len(keys) {
+        pilot k = hp_get(keys, i)
+        pilot fresh = im_get(renamed, key_layer(k), 0)
+        if fresh > 0 {
+            hp_push(placed, fresh)
+            hp_push(placed, key_frame(k))
+            hp_push(placed, cel_retain(sprite_cel(s, key_layer(k), key_frame(k))))
+        }
+    }
+    hp_free(keys)
+    pilot copy_id = layer_id(twin)
+    tx_insert(d, slot(at.parent, at.index + 1), twin, placed)
+
+    -- A copied tilemap needs its tiles as well as the picture they make.
+    pilot before = sprite_frame_state(s)
+    pilot after = fs_clone(before)
+    pilot grids = hp_get(after, FS_GRIDS)
+    pilot copies = hp_with_capacity(8)
+    for each i in 0..im_cap(grids) {
+        if im_slot_used(grids, i) {
+            pilot k = im_slot_key(grids, i)
+            pilot fresh = im_get(renamed, key_layer(k), 0)
+            if fresh > 0 {
+                hp_push(copies, cel_key(fresh, key_frame(k)))
+                hp_push(copies, hp_retain(im_slot_val(grids, i)))
+            }
+        }
+    }
+    pilot mut i = 0
+    while i + 1 < hp_len(copies) {
+        grids_put(grids, hp_get(copies, i), hp_get(copies, i + 1))
+        i = i + 2
+    }
+    hp_free(copies)
+    im_free(renamed)
+    tx_frames(d, before, after)
+    give back copy_id
+}
+
+-- Moves a layer to another place in the tree. to.index is the position the layer ends up
+-- at among its new siblings.
+task tx_move_layer(d: int, id: int, to: Slot) -> int {
+    pilot s = doc_sprite(d)
+    pilot from = sprite_slot_of(s, id)
+    if from.index < 0 { give back -sp_fail(SE_UNKNOWN_LAYER, id, 0) }
+    if to.parent != 0 and sprite_is_within(s, to.parent, id) { give back -sp_fail(SE_INTO_ITSELF, 0, 0) }
+    pilot one = hp_with_capacity(1)
+    hp_push(one, sprite_layer(s, id))
+    pilot below = tree_depth(one)
+    hp_free(one)
+    pilot mut code = tx_check_depth(d, to.parent, below)
+    if code < 0 { give back code }
+    code = tx_check_slot(d, to, from.parent == to.parent)
+    if code < 0 { give back code }
+    if not slot_eq(from, to) {
+        pilot op = op_new(OP_MOVE, id, from.parent)
+        hp_set(op, O_C, from.index)
+        hp_set(op, O_D, to.parent)
+        hp_set(op, O_E, to.index)
+        tx_push(d, op)
+    }
+    give back 0
+}
+
+-- A copy of a layer's properties to edit and hand to tx_update_layer; 0 if there is no
+-- such layer.
+task doc_layer_props(d: int, id: int) -> int {
+    pilot l = sprite_layer(doc_sprite(d), id)
+    if l == 0 { give back 0 }
+    give back layer_props(l)
+}
+
+-- Changes a layer's name, visibility or image properties to `after` (taken over). For a
+-- group the image part is absent and stays absent; an image part left out of `after` stays
+-- as it was.
+task tx_update_layer(d: int, id: int, after: int) -> int {
+    pilot l = tx_known(d, id)
+    if l < 0 {
+        props_free(after)
+        give back l
+    }
+    pilot before = layer_props(l)
+    if not props_has_image(before) {
+        props_clear_image(after)
+    } else if not props_has_image(after) {
+        props_set_image(after, props_opacity(before), props_blend(before), props_locked(before), props_alpha_lock(before))
+    }
+    if not props_has_ref(before) {
+        for each i in 7..13 { hp_set(after, i, 0) }
+    } else if not props_has_ref(after) {
+        props_set_ref(after, props_ref_opacity(before), props_ref_rect(before))
+    }
+    if props_equal(before, after) {
+        props_free(before)
+        props_free(after)
+        give back 0
+    }
+    pilot op = op_new(OP_PROPS, id, before)
+    hp_set(op, O_C, after)
+    tx_push(d, op)
+    give back 0
+}
+
+-- Paints an image layer onto the image layer directly below it (with its opacity and
+-- blend mode, in every frame) and deletes it. Gives back the id of the layer below.
+task tx_merge_down(d: int, id: int) -> int {
+    pilot s = doc_sprite(d)
+    pilot at = sprite_slot_of(s, id)
+    if at.index < 0 { give back -sp_fail(SE_UNKNOWN_LAYER, id, 0) }
+    pilot upper = sprite_layer(s, id)
+    if not layer_has_pixels(upper) { give back -sp_fail(SE_NOT_AN_IMAGE_LAYER, id, 0) }
+    pilot siblings = sprite_siblings(s, at.parent)
+    pilot mut below = 0
+    if at.index > 0 and siblings > 0 {
+        pilot l = hp_get(siblings, at.index - 1)
+        if layer_has_pixels(l) and not layer_is_tilemap(l) { below = layer_id(l) }
+    }
+    if below == 0 { give back -sp_fail(SE_NOTHING_BELOW, 0, 0) }
+    pilot opacity = layer_opacity(upper)
+    pilot mode = layer_blend(upper)
+
+    for each frame in 0..sprite_frame_count(s) {
+        pilot cel = sprite_cel(s, id, frame)
+        if cel > 0 {
+            pilot r = cel_rect(cel)
+            pilot img = cel_image(cel)
+            pilot merged = sprite_read_region(s, below, frame, r)
+            for each y in 0..r.h {
+                for each x in 0..r.w {
+                    pilot top = with_opacity(img_get(img, x, y), opacity)
+                    img_set(merged, x, y, blend(mode, top, img_get(merged, x, y)))
+                }
+            }
+            pilot mut code = tx_set_pixels(d, below, frame, r, merged)
+            img_free(merged)
+            if code < 0 { give back code }
+            code = tx_check_budget(d, 0)
+            if code < 0 { give back code }
+        }
+    }
+    pilot removed = tx_remove_layer(d, id)
+    if removed < 0 { give back removed }
+    give back below
+}
+
+-- Replaces all layers with a single image layer that looks like the sprite does now.
+-- Hidden layers are not part of what the sprite looks like, so they are dropped.
+-- Reference layers at the top level are not part of the picture at all and stay. Gives
+-- back the id of the new layer.
+task tx_flatten(d: int) -> int {
+    pilot s = doc_sprite(d)
+    pilot id = tx_new_layer_id(d)
+    pilot placed = hp_with_capacity(8)
+    pilot mut kept = 0
+    for each frame in 0..sprite_frame_count(s) {
+        pilot flat = compose(s, frame)
+        pilot cel = cel_cropped(flat, 0, 0)
+        img_free(flat)
+        if cel > 0 {
+            kept = kept + hp_get(cel, CL_W) * hp_get(cel, CL_H) * 4
+            hp_push(placed, id)
+            hp_push(placed, frame)
+            hp_push(placed, cel)
+            pilot budget = tx_check_budget(d, kept)
+            if budget < 0 {
+                placed_free(placed)
+                give back budget
+            }
+        }
+    }
+    -- The new layer goes in first, so the sprite is never without a layer.
+    tx_insert(d, slot(0, 0), layer_image(id, "Flattened"), placed)
+    pilot layers = sprite_layers(s)
+    pilot old = hp_with_capacity(hp_len(layers))
+    for each i in 1..hp_len(layers) {
+        pilot l = hp_get(layers, i)
+        if not layer_is_reference(l) { hp_push(old, layer_id(l)) }
+    }
+    for each i in 0..hp_len(old) {
+        pilot code = tx_remove_layer(d, hp_get(old, i))
+        if code < 0 {
+            hp_free(old)
+            give back code
+        }
+    }
+    hp_free(old)
+    give back id
+}
+
+-- Undo groups.
+
+-- Starts an undo group: every step made until doc_end_group becomes part of one step.
+-- Undo and redo wait until the group is closed. false, changing nothing, if a group is
+-- already open.
+task doc_begin_group(d: int) -> bool {
+    if hp_get(d, D_GROUP) >= 0 { give back false }
+    hp_set(d, D_GROUP, hp_get(d, D_CURSOR))
+    give back true
+}
+
+task doc_in_group(d: int) -> bool {
+    give back hp_get(d, D_GROUP) >= 0
+}
+
+-- Closes the undo group, leaving everything done in it as one step called `name`, or no
+-- step if nothing was done.
+task doc_end_group(d: int, name: word) -> void {
+    pilot start = hp_get(d, D_GROUP)
+    if start < 0 { give back }
+    hp_set(d, D_GROUP, -1)
+    pilot entries = hp_get(d, D_ENTRIES)
+    -- Steps made in the group are the applied ones after `start`; nothing can have been
+    -- undone meanwhile.
+    if hp_get(d, D_CURSOR) > start {
+        pilot ops = hp_with_capacity(8)
+        for each i in start..hp_len(entries) {
+            pilot e = hp_get(entries, i)
+            pilot mine = hp_get(e, E_OPS)
+            for each j in 0..hp_len(mine) { hp_push(ops, hp_get(mine, j)) }
+            hp_free(mine)
+            entry_free(e, false)
+        }
+        hp_truncate(entries, start)
+        hp_push(entries, entry_new(hp_get(d, D_LAST_REV), name, ops, -1))
+        hp_set(d, D_CURSOR, hp_len(entries))
+    }
+    doc_enforce_history_limit(d)
+}
+
+-- Closes the undo group and takes back everything done in it.
+task doc_abort_group(d: int) -> void {
+    pilot start = hp_get(d, D_GROUP)
+    if start < 0 { give back }
+    hp_set(d, D_GROUP, -1)
+    if hp_get(d, D_CURSOR) > start {
+        doc_jump_to(d, start)
+        doc_drop_redo(d)
+    }
+}
+
+-- Undo and redo.
+
+task doc_can_undo(d: int) -> bool {
+    give back hp_get(d, D_CURSOR) > 0 and hp_get(d, D_GROUP) < 0
+}
+
+task doc_can_redo(d: int) -> bool {
+    give back hp_get(d, D_CURSOR) < hp_len(hp_get(d, D_ENTRIES)) and hp_get(d, D_GROUP) < 0
+}
+
+-- Reverts the most recent applied step. false if there was none.
+task doc_undo(d: int) -> bool {
+    if not doc_can_undo(d) { give back false }
+    pilot s = doc_sprite(d)
+    pilot cursor = hp_get(d, D_CURSOR) - 1
+    hp_set(d, D_CURSOR, cursor)
+    pilot ops = hp_get(hp_get(hp_get(d, D_ENTRIES), cursor), E_OPS)
+    pilot mut i = hp_len(ops) - 1
+    while i >= 0 {
+        pilot op = hp_get(ops, i)
+        -- Measured on both sides: a layer that is about to vanish has no bounds after.
+        doc_add_damage(d, op_damage(s, op))
+        op_run(s, op, false)
+        doc_add_damage(d, op_damage(s, op))
+        i = i - 1
+    }
+    doc_repair_active(d)
+    give back true
+}
+
+-- Re-applies the step that was undone last. false if there was none.
+task doc_redo(d: int) -> bool {
+    if not doc_can_redo(d) { give back false }
+    pilot s = doc_sprite(d)
+    pilot cursor = hp_get(d, D_CURSOR)
+    pilot ops = hp_get(hp_get(hp_get(d, D_ENTRIES), cursor), E_OPS)
+    for each i in 0..hp_len(ops) {
+        pilot op = hp_get(ops, i)
+        doc_add_damage(d, op_damage(s, op))
+        op_run(s, op, true)
+        doc_add_damage(d, op_damage(s, op))
+    }
+    hp_set(d, D_CURSOR, cursor + 1)
+    doc_repair_active(d)
+    give back true
+}
+
+-- How many undo steps there are, applied or not.
+task doc_history_len(d: int) -> int {
+    give back hp_len(hp_get(d, D_ENTRIES))
+}
+
+-- The name of an undo step, oldest first.
+task doc_history_name(d: int, i: int) -> word {
+    give back wt_get(hp_get(hp_get(hp_get(d, D_ENTRIES), i), E_NAME))
+}
+
+-- How many of the steps are currently applied.
+task doc_history_cursor(d: int) -> int {
+    give back hp_get(d, D_CURSOR)
+}
+
+-- Undoes or redoes until exactly `cursor` steps are applied.
+task doc_jump_to(d: int, cursor: int) -> void {
+    pilot mut target = cursor
+    if target > doc_history_len(d) { target = doc_history_len(d) }
+    if target < 0 { target = 0 }
+    pilot mut going = true
+    while going and hp_get(d, D_CURSOR) > target { going = doc_undo(d) }
+    going = true
+    while going and hp_get(d, D_CURSOR) < target { going = doc_redo(d) }
+}
+
+-- Replaying how a sprite was made. doc_replay_begin remembers where things are (0 while
+-- an undo group is open, when replaying does nothing); doc_replay_show shows the sprite as
+-- it was after that many undo steps (0 is the oldest state the history still knows); and
+-- doc_replay_end puts everything back as it was. Going back and forth changes nothing, so
+-- nothing needs to be redrawn either.
+task doc_replay_begin(d: int) -> int {
+    if hp_get(d, D_GROUP) >= 0 { give back 0 }
+    pilot saved = hp_new(8, 0)
+    hp_set(saved, 0, hp_get(d, D_CURSOR))
+    for each i in 0..4 { hp_set(saved, 1 + i, hp_get(d, D_DX + i)) }
+    hp_set(saved, 5, hp_get(d, D_LAYER))
+    hp_set(saved, 6, hp_get(d, D_FRAME))
+    hp_set(saved, 7, hp_get(d, D_SLICE))
+    give back saved
+}
+
+task doc_replay_show(d: int, saved: int, step: int) -> void {
+    if saved > 0 { doc_jump_to(d, step) }
+}
+
+task doc_replay_end(d: int, saved: int) -> void {
+    if saved <= 0 { give back }
+    doc_jump_to(d, hp_get(saved, 0))
+    for each i in 0..4 { hp_set(d, D_DX + i, hp_get(saved, 1 + i)) }
+    hp_set(d, D_LAYER, hp_get(saved, 5))
+    hp_set(d, D_FRAME, hp_get(saved, 6))
+    hp_set(d, D_SLICE, hp_get(saved, 7))
+    hp_free(saved)
+    doc_repair_active(d)
+}
+
+-- A number that identifies the current state of the sprite: it changes with every edit,
+-- and undoing back to an earlier state brings the earlier number back.
+task doc_revision(d: int) -> int {
+    pilot cursor = hp_get(d, D_CURSOR)
+    if cursor == 0 { give back hp_get(d, D_BASE_REV) }
+    give back hp_get(hp_get(hp_get(d, D_ENTRIES), cursor - 1), E_REV)
+}
+
+-- Bytes held by the undo history.
+task doc_history_bytes(d: int) -> int {
+    pilot entries = hp_get(d, D_ENTRIES)
+    pilot mut bytes = 0
+    for each i in 0..hp_len(entries) { bytes = bytes + entry_bytes(hp_get(entries, i)) }
+    give back bytes
+}
+
+-- The memory the steps of the open undo group use; 0 if no group is open. While a group is
+-- open nothing of it can be forgotten, so whoever keeps one open should keep an eye on
+-- this.
+task doc_open_group_bytes(d: int) -> int {
+    pilot start = hp_get(d, D_GROUP)
+    if start < 0 { give back 0 }
+    pilot entries = hp_get(d, D_ENTRIES)
+    pilot mut bytes = 0
+    for each i in start..hp_len(entries) { bytes = bytes + entry_bytes(hp_get(entries, i)) }
+    give back bytes
+}
+
+-- How much memory the history may use, in bytes.
+task doc_history_limit(d: int) -> int {
+    give back hp_get(d, D_LIMIT)
+}
+
+-- Changes how much memory the history may use. Oldest steps are dropped first.
+task doc_set_history_limit(d: int, bytes: int) -> void {
+    hp_set(d, D_LIMIT, bytes)
+    doc_enforce_history_limit(d)
+}
+
+task doc_enforce_history_limit(d: int) -> void {
+    -- The steps of an open group are counted from the front of the list.
+    if hp_get(d, D_GROUP) >= 0 { give back }
+    pilot entries = hp_get(d, D_ENTRIES)
+    -- The newest step always stays, and only steps that are applied can be forgotten.
+    while doc_history_bytes(d) > hp_get(d, D_LIMIT) and hp_len(entries) > 1 and hp_get(d, D_CURSOR) > 0 {
+        pilot dropped = hp_remove(entries, 0)
+        hp_set(d, D_BASE_REV, hp_get(dropped, E_REV))
+        hp_set(d, D_CURSOR, hp_get(d, D_CURSOR) - 1)
+        entry_free(dropped, true)
+    }
+}
+
+-- Marks a canvas area as needing to be redrawn without changing the sprite, e.g. because
+-- a tool preview over it changed.
+task doc_add_damage(d: int, r: Rect) -> void {
+    pilot now = rect_union(rect(hp_get(d, D_DX), hp_get(d, D_DY), hp_get(d, D_DW), hp_get(d, D_DH)), r)
+    hp_set(d, D_DX, now.x)
+    hp_set(d, D_DY, now.y)
+    hp_set(d, D_DW, now.w)
+    hp_set(d, D_DH, now.h)
+}
+
+-- The canvas area that changed since the last call; empty if nothing did.
+task doc_take_damage(d: int) -> Rect {
+    pilot r = rect(hp_get(d, D_DX), hp_get(d, D_DY), hp_get(d, D_DW), hp_get(d, D_DH))
+    for each i in 0..4 { hp_set(d, D_DX + i, 0) }
+    give back rect_intersect(r, sprite_bounds(doc_sprite(d)))
+}

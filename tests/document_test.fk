@@ -1,0 +1,393 @@
+-- Port of the tests in acms-core/src/document.rs.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_free, hp_with_capacity}
+use self::geom::{Rect, rect, rect_text, rect_is_empty}
+use self::image::{Image, img_new, img_filled, img_free, img_get, img_set}
+use self::layer::{Slot, slot, slot_eq, layer_id, layer_name, layer_opacity, layer_is_group, layer_visible, walk_len, walk_layer, props_set_image, props_blend, props_locked, props_alpha_lock, props_set_visible}
+use self::sprite::{SE_UNKNOWN_LAYER, SE_SIZE_MISMATCH, sp_err_a, sprite_new, sprite_clone, sprite_free, sprite_equal, sprite_layer, sprite_slot_of, sprite_walk, sprite_cel, sprite_cel_count, sprite_read_region, cel_rect}
+use self::document::{OP_OVERHEAD, doc_new, doc_sprite, doc_begin, doc_end, doc_end_merging, doc_undo, doc_redo, doc_can_undo, doc_can_redo, doc_history_len, doc_history_name, doc_history_cursor, doc_jump_to, doc_revision, doc_history_bytes, doc_set_history_limit, doc_take_damage, doc_add_damage, doc_active_layer, doc_active_frame, doc_set_active_layer, doc_set_active_frame, doc_begin_group, doc_end_group, doc_abort_group, doc_in_group, doc_replay_begin, doc_replay_show, doc_replay_end, doc_layer_props, tx_set_pixels, tx_add_layer, tx_add_frame, tx_update_layer}
+
+pilot RED = 0xFF0000FF
+pilot BLUE = 0x0000FFFF
+pilot BLACK = 0x000000FF
+pilot WHITE = 0xFFFFFFFF
+pilot L1 = 1
+
+task check_rect(label: word, want: Rect, actual: Rect) -> void {
+    test_assert_word(label, rect_text(want), rect_text(actual))
+}
+
+task document() -> int {
+    give back doc_new(sprite_new(16, 16))
+}
+
+task paint_on(d: int, layer: int, name: word, r: Rect, color: int) -> void {
+    pilot pixels = img_filled(r.w, r.h, color)
+    doc_begin(d)
+    pilot outcome = doc_end(d, name, tx_set_pixels(d, layer, 0, r, pixels))
+    img_free(pixels)
+    test_assert("paint {name}", outcome >= 0)
+}
+
+task paint(d: int, name: word, r: Rect, color: int) -> void {
+    paint_on(d, L1, name, r, color)
+}
+
+task top(index: int) -> Slot {
+    give back slot(0, index)
+}
+
+-- The layer ids in the order they are painted, as text.
+task order(d: int) -> word {
+    pilot walk = sprite_walk(doc_sprite(d))
+    pilot mut text = ""
+    for each i in 0..walk_len(walk) {
+        if i > 0 { text = text + "," }
+        text = text + word_from_int(layer_id(walk_layer(walk, i)))
+    }
+    hp_free(walk)
+    give back text
+}
+
+-- The undo step names, joined with "|".
+task history(d: int) -> word {
+    pilot mut text = ""
+    for each i in 0..doc_history_len(d) {
+        if i > 0 { text = text + "|" }
+        text = text + doc_history_name(d, i)
+    }
+    give back text
+}
+
+task same(label: word, d: int, s: int) -> void {
+    test_assert(label, sprite_equal(doc_sprite(d), s))
+}
+
+task opacity_of(d: int) -> int {
+    give back layer_opacity(sprite_layer(doc_sprite(d), L1))
+}
+
+-- One opacity change with merge token 7.
+task set_opacity(d: int, opacity: int) -> void {
+    doc_begin(d)
+    pilot props = doc_layer_props(d, L1)
+    props_set_image(props, opacity, props_blend(props), props_locked(props), props_alpha_lock(props))
+    doc_end_merging(d, "Layer Opacity", 7, tx_update_layer(d, L1, props))
+}
+
+task replaying_shows_every_state_and_puts_everything_back() -> void {
+    pilot d = document()
+    pilot states = hp_with_capacity(4)
+    hp_push(states, sprite_clone(doc_sprite(d)))
+    paint(d, "One", rect(0, 0, 2, 2), BLACK)
+    hp_push(states, sprite_clone(doc_sprite(d)))
+    doc_begin(d)
+    pilot upper = doc_end(d, "Layer", tx_add_layer(d, top(1), "Upper", false))
+    hp_push(states, sprite_clone(doc_sprite(d)))
+    doc_begin(d)
+    doc_end(d, "Frame", tx_add_frame(d, 1, -1))
+    hp_push(states, sprite_clone(doc_sprite(d)))
+    paint_on(d, upper, "Two", rect(4, 4, 2, 2), WHITE)
+    -- One step that was undone: it is not part of how the sprite got here.
+    doc_undo(d)
+    doc_set_active_layer(d, upper)
+    doc_set_active_frame(d, 1)
+    doc_take_damage(d)
+    pilot revision = doc_revision(d)
+    pilot steps = doc_history_len(d)
+
+    pilot saved = doc_replay_begin(d)
+    for each step in 0..4 {
+        doc_replay_show(d, saved, step)
+        same("replay {step}", d, hp_get(states, step))
+    }
+    doc_replay_end(d, saved)
+    -- Any order and any choice of steps, also ones that do not exist.
+    pilot again = doc_replay_begin(d)
+    doc_replay_show(d, again, 3)
+    same("replay 3 first", d, hp_get(states, 3))
+    doc_replay_show(d, again, 0)
+    same("replay 0 then", d, hp_get(states, 0))
+    doc_replay_show(d, again, 99)
+    doc_replay_end(d, again)
+
+    same("put back", d, hp_get(states, 3))
+    test_assert_int("revision kept", revision, doc_revision(d))
+    test_assert_int("history kept", steps, doc_history_len(d))
+    test_assert_int("active layer kept", upper, doc_active_layer(d))
+    test_assert_int("active frame kept", 1, doc_active_frame(d))
+    test_assert("can still redo", doc_can_redo(d))
+    test_assert("no damage", rect_is_empty(doc_take_damage(d)))
+}
+
+task a_group_folds_its_steps_into_one() -> void {
+    pilot d = document()
+    paint(d, "Before", rect(0, 0, 1, 1), BLACK)
+    pilot before = sprite_clone(doc_sprite(d))
+    test_assert("begin group", doc_begin_group(d))
+    test_assert("groups do not nest", not doc_begin_group(d))
+    paint(d, "One", rect(2, 2, 2, 2), WHITE)
+    paint(d, "Two", rect(3, 3, 4, 4), BLACK)
+    doc_begin(d)
+    doc_end(d, "Layer", tx_add_layer(d, top(1), "Above", false))
+    -- Undo waits for the group to close.
+    test_assert("no undo in group", not doc_can_undo(d) and not doc_undo(d))
+    doc_end_group(d, "Script")
+    test_assert("group closed", not doc_in_group(d))
+    pilot after = sprite_clone(doc_sprite(d))
+    test_assert_word("group history", "Before|Script", history(d))
+    test_assert("undo group", doc_undo(d))
+    same("group undone", d, before)
+    test_assert("redo group", doc_redo(d))
+    same("group redone", d, after)
+    test_assert_int("group revision", 4, doc_revision(d))
+}
+
+task a_group_does_not_merge_into_the_step_before_it() -> void {
+    pilot d = document()
+    set_opacity(d, 200)
+    -- The same kind of change, with the same token, made inside a group.
+    doc_begin_group(d)
+    set_opacity(d, 100)
+    set_opacity(d, 50)
+    doc_abort_group(d)
+    test_assert_int("aborted opacity", 200, opacity_of(d))
+    test_assert_int("one step", 1, doc_history_len(d))
+    doc_begin_group(d)
+    set_opacity(d, 100)
+    doc_end_group(d, "Script")
+    test_assert_word("not merged", "Layer Opacity|Script", history(d))
+    doc_undo(d)
+    test_assert_int("undone opacity", 200, opacity_of(d))
+}
+
+task an_empty_group_is_no_step_and_keeps_what_could_be_redone() -> void {
+    pilot d = document()
+    paint(d, "One", rect(0, 0, 1, 1), BLACK)
+    doc_undo(d)
+    doc_begin_group(d)
+    doc_end_group(d, "Nothing")
+    test_assert_int("empty group", 1, doc_history_len(d))
+    test_assert("redo kept", doc_redo(d))
+}
+
+task an_aborted_group_leaves_no_trace() -> void {
+    pilot d = document()
+    paint(d, "Before", rect(0, 0, 1, 1), BLACK)
+    pilot before = sprite_clone(doc_sprite(d))
+    pilot revision = doc_revision(d)
+    doc_begin_group(d)
+    paint(d, "One", rect(2, 2, 2, 2), WHITE)
+    paint(d, "Two", rect(3, 3, 4, 4), BLACK)
+    doc_abort_group(d)
+    same("aborted", d, before)
+    test_assert_int("aborted revision", revision, doc_revision(d))
+    test_assert_word("aborted history", "Before", history(d))
+    test_assert("nothing to redo", not doc_can_redo(d))
+    -- Closing again does nothing.
+    doc_end_group(d, "Late")
+    doc_abort_group(d)
+    test_assert_int("still one", 1, doc_history_len(d))
+}
+
+task the_history_limit_waits_for_a_group_to_close() -> void {
+    pilot d = document()
+    paint(d, "Before", rect(0, 0, 16, 16), BLACK)
+    doc_set_history_limit(d, 16)
+    doc_begin_group(d)
+    paint(d, "One", rect(0, 0, 16, 16), WHITE)
+    paint(d, "Two", rect(0, 0, 16, 16), BLACK)
+    test_assert_int("three in group", 3, doc_history_len(d))
+    doc_end_group(d, "Script")
+    test_assert_word("only script", "Script", history(d))
+    test_assert("undo script", doc_undo(d))
+    pilot pixel = sprite_read_region(doc_sprite(d), L1, 0, rect(0, 0, 1, 1))
+    test_assert_int("black under", BLACK, img_get(pixel, 0, 0))
+}
+
+task do_undo_redo_returns_identical_data() -> void {
+    pilot d = document()
+    pilot blank = sprite_clone(doc_sprite(d))
+    paint(d, "Red", rect(2, 2, 4, 4), RED)
+    pilot red = sprite_clone(doc_sprite(d))
+    paint(d, "Blue", rect(4, 4, 6, 2), BLUE)
+    pilot blue = sprite_clone(doc_sprite(d))
+    paint(d, "Erase", rect(0, 0, 16, 5), 0)
+    pilot erased = sprite_clone(doc_sprite(d))
+    test_assert("erase changed", not sprite_equal(blue, erased))
+    test_assert("undo 1", doc_undo(d))
+    same("blue", d, blue)
+    test_assert("undo 2", doc_undo(d))
+    same("red", d, red)
+    test_assert("undo 3", doc_undo(d))
+    same("blank", d, blank)
+    test_assert("undo 4", not doc_undo(d))
+    test_assert("redo 1", doc_redo(d))
+    same("red again", d, red)
+    test_assert("redo 2", doc_redo(d))
+    same("blue again", d, blue)
+    test_assert("redo 3", doc_redo(d))
+    same("erased again", d, erased)
+    test_assert("redo 4", not doc_redo(d))
+}
+
+task only_the_changed_area_is_stored() -> void {
+    pilot d = document()
+    paint(d, "Red", rect(0, 0, 16, 16), RED)
+    pilot full = doc_history_bytes(d)
+    test_assert_int("full", 16 * 16 * 4 * 2 + OP_OVERHEAD, full)
+    -- Repainting everything red again changes nothing.
+    paint(d, "Same", rect(0, 0, 16, 16), RED)
+    test_assert_int("same", 1, doc_history_len(d))
+    -- One blue pixel in a full-canvas write stores one pixel before and after.
+    pilot pixels = img_filled(16, 16, RED)
+    img_set(pixels, 5, 7, BLUE)
+    doc_begin(d)
+    doc_end(d, "Dot", tx_set_pixels(d, L1, 0, rect(0, 0, 16, 16), pixels))
+    img_free(pixels)
+    test_assert_int("dot bytes", full + 4 * 2 + OP_OVERHEAD, doc_history_bytes(d))
+    check_rect("dot damage", rect(0, 0, 16, 16), doc_take_damage(d))
+    doc_undo(d)
+    check_rect("undo damage", rect(5, 7, 1, 1), doc_take_damage(d))
+}
+
+task a_transaction_is_one_undo_step_however_many_writes_it_makes() -> void {
+    pilot d = document()
+    pilot red = img_filled(1, 1, RED)
+    pilot blue = img_filled(1, 1, BLUE)
+    doc_begin(d)
+    pilot mut r = tx_set_pixels(d, L1, 0, rect(1, 1, 1, 1), red)
+    if r >= 0 { r = tx_set_pixels(d, L1, 0, rect(9, 9, 1, 1), blue) }
+    doc_end(d, "Two dots", r)
+    test_assert_word("two dots", "Two dots", history(d))
+    doc_undo(d)
+    test_assert_int("no cels", 0, sprite_cel_count(doc_sprite(d)))
+}
+
+task a_failed_transaction_is_rolled_back() -> void {
+    pilot d = document()
+    paint(d, "Red", rect(0, 0, 2, 2), RED)
+    pilot before = sprite_clone(doc_sprite(d))
+    pilot blue = img_filled(1, 1, BLUE)
+    pilot red = img_filled(1, 1, RED)
+    doc_begin(d)
+    pilot mut r = tx_set_pixels(d, L1, 0, rect(1, 1, 1, 1), blue)
+    if r >= 0 { r = tx_add_layer(d, top(1), "New", false) }
+    if r >= 0 {
+        pilot props = doc_layer_props(d, L1)
+        props_set_visible(props, false)
+        r = tx_update_layer(d, L1, props)
+    }
+    if r >= 0 { r = tx_set_pixels(d, 99, 0, rect(1, 1, 1, 1), red) }
+    pilot outcome = doc_end(d, "Broken", r)
+    test_assert_int("unknown layer", -SE_UNKNOWN_LAYER, outcome)
+    test_assert_int("layer 99", 99, sp_err_a)
+    same("rolled back", d, before)
+    test_assert_int("one step", 1, doc_history_len(d))
+}
+
+task wrongly_sized_pixel_data_is_an_error() -> void {
+    pilot d = document()
+    pilot pixels = img_filled(3, 2, RED)
+    doc_begin(d)
+    pilot outcome = doc_end(d, "Bad", tx_set_pixels(d, L1, 0, rect(0, 0, 2, 2), pixels))
+    test_assert_int("size mismatch", -SE_SIZE_MISMATCH, outcome)
+}
+
+task a_new_edit_discards_the_redo_steps() -> void {
+    pilot d = document()
+    paint(d, "A", rect(0, 0, 1, 1), RED)
+    paint(d, "B", rect(1, 0, 1, 1), RED)
+    doc_undo(d)
+    paint(d, "C", rect(2, 0, 1, 1), RED)
+    test_assert_word("A C", "A|C", history(d))
+    test_assert("no redo", not doc_can_redo(d))
+}
+
+task jumping_moves_the_cursor_both_ways() -> void {
+    pilot d = document()
+    pilot states = hp_with_capacity(5)
+    hp_push(states, sprite_clone(doc_sprite(d)))
+    for each x in 0..4 {
+        paint(d, "Dot", rect(x, 0, 1, 1), RED)
+        hp_push(states, sprite_clone(doc_sprite(d)))
+    }
+    for each target in [1, 4, 0, 3, 99] {
+        doc_jump_to(d, target)
+        pilot mut expected = target
+        if expected > 4 { expected = 4 }
+        test_assert_int("cursor {target}", expected, doc_history_cursor(d))
+        same("state {target}", d, hp_get(states, expected))
+    }
+}
+
+task revision_follows_the_state() -> void {
+    pilot d = document()
+    pilot start = doc_revision(d)
+    paint(d, "A", rect(0, 0, 1, 1), RED)
+    pilot after_a = doc_revision(d)
+    test_assert("revision moved", start != after_a)
+    doc_undo(d)
+    test_assert_int("back to start", start, doc_revision(d))
+    doc_redo(d)
+    test_assert_int("back to a", after_a, doc_revision(d))
+    -- A different edit from the same starting point is a different state.
+    doc_undo(d)
+    paint(d, "B", rect(1, 0, 1, 1), RED)
+    test_assert("not a", doc_revision(d) != after_a)
+    test_assert("not start", doc_revision(d) != start)
+}
+
+task the_history_limit_drops_the_oldest_steps() -> void {
+    pilot d = document()
+    for each x in 0..8 { paint(d, "Dot {x}", rect(x, 0, 1, 1), RED) }
+    pilot final_state = sprite_clone(doc_sprite(d))
+    pilot revision = doc_revision(d)
+    -- Each step holds one pixel before and after, 8 bytes, and its bookkeeping. Keep room
+    -- for three.
+    doc_set_history_limit(d, 3 * (8 + OP_OVERHEAD))
+    test_assert_word("last three", "Dot 5|Dot 6|Dot 7", history(d))
+    test_assert_int("cursor 3", 3, doc_history_cursor(d))
+    same("final", d, final_state)
+    test_assert_int("revision kept", revision, doc_revision(d))
+    -- Undoing as far as possible lands on the state after the dropped steps.
+    pilot mut undoing = true
+    while undoing { undoing = doc_undo(d) }
+    check_rect("five dots", rect(0, 0, 5, 1), cel_rect(sprite_cel(doc_sprite(d), L1, 0)))
+    test_assert("revision not 0", doc_revision(d) != 0)
+    -- Even a tiny limit keeps the newest step.
+    doc_jump_to(d, 3)
+    doc_set_history_limit(d, 0)
+    test_assert_word("newest kept", "Dot 7", history(d))
+    test_assert("can undo", doc_can_undo(d))
+}
+
+task damage_accumulates_until_taken() -> void {
+    pilot d = document()
+    test_assert("no damage", rect_is_empty(doc_take_damage(d)))
+    paint(d, "A", rect(1, 1, 1, 1), RED)
+    paint(d, "B", rect(4, 3, 1, 1), RED)
+    check_rect("both", rect(1, 1, 4, 3), doc_take_damage(d))
+    test_assert("taken", rect_is_empty(doc_take_damage(d)))
+    doc_add_damage(d, rect(-5, -5, 100, 100))
+    check_rect("clipped", rect(0, 0, 16, 16), doc_take_damage(d))
+}
+
+task main() {
+    replaying_shows_every_state_and_puts_everything_back()
+    a_group_folds_its_steps_into_one()
+    a_group_does_not_merge_into_the_step_before_it()
+    an_empty_group_is_no_step_and_keeps_what_could_be_redone()
+    an_aborted_group_leaves_no_trace()
+    the_history_limit_waits_for_a_group_to_close()
+    do_undo_redo_returns_identical_data()
+    only_the_changed_area_is_stored()
+    a_transaction_is_one_undo_step_however_many_writes_it_makes()
+    a_failed_transaction_is_rolled_back()
+    wrongly_sized_pixel_data_is_an_error()
+    a_new_edit_discards_the_redo_steps()
+    jumping_moves_the_cursor_both_ways()
+    revision_follows_the_state()
+    the_history_limit_drops_the_oldest_steps()
+    damage_accumulates_until_taken()
+}
