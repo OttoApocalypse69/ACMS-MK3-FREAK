@@ -17,6 +17,7 @@ pilot mut rt_id: List<int> = [0]
 pilot mut rt_w: List<int> = [0]
 pilot mut rt_h: List<int> = [0]
 pilot mut rt_linear: List<bool> = [false]
+pilot mut rt_repeat: List<bool> = [false]
 pilot mut rt_off: List<int> = [0]
 pilot mut rt_px: List<int> = [0]
 pilot mut rt_ready = false
@@ -32,6 +33,7 @@ task rt_init() -> void {
     rt_w.clear()
     rt_h.clear()
     rt_linear.clear()
+    rt_repeat.clear()
     rt_off.clear()
     rt_px.clear()
     rt_ready = true
@@ -54,6 +56,7 @@ task rt_texture(id: int, w: int, h: int, linear: bool) -> int {
         rt_w.push(0)
         rt_h.push(0)
         rt_linear.push(linear)
+        rt_repeat.push(false)
         rt_off.push(0)
         k = rt_id.length() - 1
     }
@@ -63,6 +66,11 @@ task rt_texture(id: int, w: int, h: int, linear: bool) -> int {
     rt_off[k] = rt_px.length()
     for each i in 0..w * h { rt_px.push(0) }
     give back k
+}
+
+-- TextureWrapMode::Repeat for texture slot k: uvs outside 0..1 wrap around.
+task rt_set_repeat(k: int, wrap: bool) -> void {
+    rt_repeat[k] = wrap
 }
 
 task rt_set(k: int, x: int, y: int, c: int) -> void {
@@ -91,6 +99,12 @@ task texel(k: int, x0: int, y0: int) -> int {
     pilot h = rt_h[k]
     pilot mut x = x0
     pilot mut y = y0
+    if rt_repeat[k] {
+        x = x % w
+        if x < 0 { x = x + w }
+        y = y % h
+        if y < 0 { y = y + h }
+    }
     if x < 0 { x = 0 }
     if y < 0 { y = 0 }
     if x > w - 1 { x = w - 1 }
