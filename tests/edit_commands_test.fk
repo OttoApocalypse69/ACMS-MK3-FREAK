@@ -1,0 +1,238 @@
+-- The clipboard, selection, transform, sprite size, tool setting and open-sprite
+-- commands (acms-app edit_commands.rs tests), run through the registry.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::command::{params_new, params_with_int, params_with_bool, params_with_text}
+use self::geom::{Rect, rect}
+use self::image::{img_none}
+use self::selection::{Mask, mask_from_rect, mask_bounds, mask_is_none}
+use self::edit::{clip_none}
+use self::sprite::{sprite_width, sprite_height, sprite_selection, sprite_cel, sprite_cel_count, cel_rect}
+use self::document::{tx_set_selection}
+use self::tool::{OPT_SHAPE_FILLED, OPT_FILL_CONTIGUOUS, OPT_GRADIENT_DITHER, OPT_TOLERANCE, opt_flag, opt_get}
+use self::editor::{ed_clipboard, ed_set_clipboard, ed_options, ed_document, ed_document_count, ed_active_document}
+use self::appstate::{AppState, DLG_NONE, DLG_SIZE, DLG_MESSAGE, DLG_CONFIRM_DISCARD, SIZE_CANVAS, SIZE_SCALE_SELECTION, view_zoom, view_zoom_by, st_has_unsaved_changes, st_any_unsaved_changes, st_title_of, st_document_title}
+use self::cmdkit::{tx_open, tx_close}
+use self::cmdfixture::{FX_RED, FX_L1, fixture_new, fixture_with_sprite, run, run_with, is_enabled, int_param, text_param, size_params, sprite_of, draw_line, pixel, confirm_pending, history_len, history_at, history_tail}
+
+task rect_text(r: Rect) -> word {
+    pilot x = r.x
+    pilot y = r.y
+    pilot w = r.w
+    pilot h = r.h
+    give back "{x} {y} {w} {h}"
+}
+
+-- Selects this rectangle of a w x h sprite as a step called "Select".
+task select_rect(st: AppState, w: int, h: int, r: Rect) -> void {
+    pilot d = tx_open(st)
+    tx_close(d, "Select", tx_set_selection(d, mask_from_rect(w, h, r)))
+}
+
+-- The selection's bounds as "x y w h", or "none".
+task selection(st: AppState) -> word {
+    pilot m = sprite_selection(sprite_of(st))
+    if mask_is_none(m) { give back "none" }
+    give back rect_text(mask_bounds(m))
+}
+
+task size(st: AppState) -> word {
+    pilot w = sprite_width(sprite_of(st))
+    pilot h = sprite_height(sprite_of(st))
+    give back "{w} {h}"
+}
+
+-- Takes down a message dialog; whether one was up.
+task took_message(st: AppState) -> bool {
+    if st.dlg_kind != DLG_MESSAGE { give back false }
+    st.dlg_kind = DLG_NONE
+    give back true
+}
+
+task cut_copy_paste_and_delete() -> void {
+    pilot st = fixture_with_sprite()
+    draw_line(st, 3)
+    select_rect(st, 16, 16, rect(2, 3, 4, 1))
+
+    run(st, "edit.copy")
+    test_assert_int("clip x", 2, ed_clipboard(st.ed).x)
+    test_assert_int("clip y", 3, ed_clipboard(st.ed).y)
+    run(st, "edit.cut")
+    test_assert_int("cut away", 0, pixel(st, 3, 3))
+    test_assert_int("outside the cut", FX_RED, pixel(st, 7, 3))
+    run(st, "edit.paste")
+    test_assert_int("pasted", FX_RED, pixel(st, 3, 3))
+    test_assert_word("paste selects", "2 3 4 1", selection(st))
+
+    run(st, "select.none")
+    run(st, "edit.clear")
+    test_assert_int("cleared", 0, sprite_cel_count(sprite_of(st)))
+    test_assert_word("history", "Cut | Paste | Deselect | Clear", history_tail(st, 4))
+    test_assert_int("six steps", 6, history_len(st))
+
+    -- Nothing visible to copy, and an empty clipboard, are said out loud.
+    run(st, "edit.copy")
+    test_assert("nothing to copy", took_message(st))
+    ed_set_clipboard(st.ed, clip_none())
+    run(st, "edit.paste")
+    test_assert("nothing to paste", took_message(st))
+}
+
+task the_clipboard_is_shared_between_open_sprites() -> void {
+    pilot st = fixture_with_sprite()
+    draw_line(st, 3)
+    run(st, "edit.copy")
+    run_with(st, "file.new", size_params(16, 16))
+    run(st, "edit.paste")
+    test_assert_int("pasted into the other sprite", FX_RED, pixel(st, 5, 3))
+}
+
+task select_all_none_and_invert() -> void {
+    pilot st = fixture_with_sprite()
+    test_assert("nothing to deselect", not is_enabled(st, "select.none"))
+    run(st, "select.all")
+    test_assert_word("all", "0 0 16 16", selection(st))
+    run(st, "select.none")
+    test_assert_word("none", "none", selection(st))
+
+    select_rect(st, 16, 16, rect(0, 0, 16, 4))
+    run(st, "select.invert")
+    test_assert_word("inverted", "0 4 16 12", selection(st))
+    -- Inverting "nothing selected" selects everything.
+    run(st, "select.none")
+    run(st, "select.invert")
+    test_assert_word("invert nothing", "0 0 16 16", selection(st))
+    run(st, "edit.undo")
+    test_assert_word("undo", "none", selection(st))
+}
+
+task cel_rect_text(st: AppState) -> word {
+    give back rect_text(cel_rect(sprite_cel(sprite_of(st), FX_L1, 0)))
+}
+
+task flip_rotate_and_scale() -> void {
+    pilot st = fixture_with_sprite()
+    draw_line(st, 3)
+    test_assert_word("the line", "2 3 9 1", cel_rect_text(st))
+
+    run(st, "selection.rotate_cw")
+    test_assert_word("rotated", "6 0 1 8", cel_rect_text(st))
+    run(st, "edit.undo")
+    run(st, "selection.flip_horizontal")
+    run(st, "selection.flip_vertical")
+    test_assert_word("flipped both ways", "2 3 9 1", cel_rect_text(st))
+
+    run(st, "selection.scale")
+    test_assert_int("size dialog", DLG_SIZE, st.dlg_kind)
+    test_assert_int("for scaling", SIZE_SCALE_SELECTION, st.dlg_c)
+    test_assert_int("dialog width", 9, st.dlg_a)
+    test_assert_int("dialog height", 1, st.dlg_b)
+    test_assert_int("top-left anchor", 0, st.dlg_d)
+    st.dlg_kind = DLG_NONE
+    run_with(st, "selection.scale", size_params(3, 2))
+    test_assert_word("scaled", "2 3 3 2", cel_rect_text(st))
+    test_assert_word("last step", "Scale Selection", history_at(st, history_len(st) - 1))
+    run_with(st, "selection.scale", size_params(0, 2))
+    test_assert("bad size", took_message(st))
+}
+
+task canvas_size_crop_and_sprite_size() -> void {
+    pilot st = fixture_with_sprite()
+    draw_line(st, 3)
+    run(st, "sprite.canvas_size")
+    test_assert_int("size dialog", DLG_SIZE, st.dlg_kind)
+    test_assert_int("for the canvas", SIZE_CANVAS, st.dlg_c)
+    test_assert_int("dialog width", 16, st.dlg_a)
+    test_assert_int("dialog height", 16, st.dlg_b)
+    st.dlg_kind = DLG_NONE
+
+    -- Growing around the centre moves the picture by half the growth.
+    st.fit_pending = false
+    run_with(st, "sprite.canvas_size", params_with_text(size_params(20, 24), "anchor", "center"))
+    test_assert_word("grown", "20 24", size(st))
+    test_assert_int("moved by half", FX_RED, pixel(st, 4, 7))
+    test_assert("zooms to fit", st.fit_pending)
+    run_with(st, "sprite.canvas_size", params_with_text(size_params(20, 24), "anchor", "middle"))
+    test_assert("bad anchor", took_message(st))
+
+    test_assert("nothing to crop to", not is_enabled(st, "sprite.crop"))
+    select_rect(st, 20, 24, rect(4, 6, 8, 4))
+    run(st, "sprite.crop")
+    test_assert_word("cropped", "8 4", size(st))
+    test_assert_int("cropped line", FX_RED, pixel(st, 0, 1))
+
+    run_with(st, "sprite.size", size_params(16, 8))
+    test_assert_word("resized", "16 8", size(st))
+    test_assert_int("resized line a", FX_RED, pixel(st, 0, 2))
+    test_assert_int("resized line b", FX_RED, pixel(st, 1, 3))
+    run_with(st, "sprite.size", size_params(0, 8))
+    test_assert("bad sprite size", took_message(st))
+
+    run(st, "edit.undo")
+    run(st, "edit.undo")
+    run(st, "edit.undo")
+    run(st, "edit.undo")
+    test_assert_word("all undone", "16 16", size(st))
+}
+
+task tool_settings() -> void {
+    pilot st = fixture_new()
+    run(st, "tool.set_filled")
+    run(st, "tool.set_contiguous")
+    run(st, "tool.set_dither")
+    run_with(st, "tool.set_tolerance", int_param("tolerance", 300))
+    pilot o = ed_options(st.ed)
+    test_assert("filled", opt_flag(o, OPT_SHAPE_FILLED))
+    test_assert("not contiguous", not opt_flag(o, OPT_FILL_CONTIGUOUS))
+    test_assert("no dither", not opt_flag(o, OPT_GRADIENT_DITHER))
+    test_assert_int("tolerance capped", 255, opt_get(o, OPT_TOLERANCE))
+    run_with(st, "tool.set_filled", params_with_bool(params_new(), "filled", false))
+    test_assert("not filled", not opt_flag(ed_options(st.ed), OPT_SHAPE_FILLED))
+}
+
+task several_sprites_each_keep_their_file_view_and_unsaved_state() -> void {
+    pilot st = fixture_with_sprite()
+    pilot first = ed_active_document(st.ed)
+    draw_line(st, 3)
+    view_zoom_by(st, 2, 0.0, 0.0)
+    pilot zoom = view_zoom(st)
+    test_assert("first unsaved", st_has_unsaved_changes(st))
+
+    run_with(st, "file.new", size_params(8, 8))
+    pilot second = ed_active_document(st.ed)
+    test_assert_int("two sprites", 2, ed_document_count(st.ed))
+    test_assert("second saved", not st_has_unsaved_changes(st))
+    test_assert("something unsaved", st_any_unsaved_changes(st))
+    test_assert("own view", view_zoom(st) != zoom)
+    test_assert_word("first title", "Untitled •", st_title_of(st, first))
+    test_assert_word("second title", "Untitled", st_title_of(st, second))
+
+    run(st, "doc.next")
+    test_assert_int("next", first, ed_active_document(st.ed))
+    test_assert("view comes back", view_zoom(st) == zoom)
+    test_assert("unsaved comes back", st_has_unsaved_changes(st))
+    run(st, "doc.previous")
+    test_assert_int("previous", second, ed_active_document(st.ed))
+    run_with(st, "doc.activate", int_param("doc", first))
+    test_assert_int("activated", first, ed_active_document(st.ed))
+
+    -- Closing a changed sprite asks; an unchanged one just closes.
+    run(st, "file.close")
+    test_assert_int("close asks", DLG_CONFIRM_DISCARD, st.dlg_kind)
+    test_assert_int("still two", 2, ed_document_count(st.ed))
+    test_assert("confirmed", confirm_pending(st))
+    test_assert_int("second left", second, ed_active_document(st.ed))
+    test_assert("nothing unsaved", not st_any_unsaved_changes(st))
+    run(st, "file.close")
+    test_assert("no sprite", ed_document(st.ed) == 0)
+    test_assert_word("canvas title", "Canvas", st_document_title(st))
+}
+
+task main() {
+    cut_copy_paste_and_delete()
+    the_clipboard_is_shared_between_open_sprites()
+    select_all_none_and_invert()
+    flip_rotate_and_scale()
+    canvas_size_crop_and_sprite_size()
+    tool_settings()
+    several_sprites_each_keep_their_file_view_and_unsaved_state()
+}
