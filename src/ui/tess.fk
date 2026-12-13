@@ -1,0 +1,953 @@
+-- acms::tess: turns shapes into triangles. Port of epaint 0.36.2 tessellator.rs.
+--
+-- Every value egui keeps in an f32 is rounded with f32r (acms::fmath) at the same steps,
+-- so the vertices come out the same as the Rust build's. Options are epaint's defaults:
+-- feathering 1 physical pixel, coarse culling, prerasterized discs, text/line/rect
+-- rounding to pixels.
+use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fsqrt, fround, fmax, fmin, fabs, ffract, round_to_pixels, round_to_pixel_center, gamma_multiply, fremap}
+use self::circle_table::{ct_x, ct_y, ct_load, ct_offset}
+use self::mesh::{TEX_FONT, ms_reset, pr_open, pr_count, pr_x0, pr_y0, pr_x1, pr_y1, pr_tex, ms_len, ms_is_empty, ms_tex, ms_set_tex, ms_vertex, ms_colored, ms_tri, ms_rect_uv, ms_append_sub, sm_x, sm_y, sm_u, sm_v, sm_c, sm_i, ms_i}
+use self::shapes::{sh_d, SH_RECT, SH_SEG, SH_CIRCLE, SH_PATH, SH_MESH, SH_TEXT, SH_HEAD, SH_TEXT_ROW, SK_INSIDE, SK_MIDDLE, SK_OUTSIDE, sh_kind, sh_len, sh_f, sh_i, sh_clip}
+
+pilot TRANSPARENT = 0
+
+-- Tessellator state.
+pilot mut ts_ppp = 1.0
+pilot mut ts_feather = 1.0
+pilot mut ts_cx0 = 0.0
+pilot mut ts_cy0 = 0.0
+pilot mut ts_cx1 = 0.0
+pilot mut ts_cy1 = 0.0
+pilot mut ts_font_w = 1
+pilot mut ts_font_h = 1
+
+-- Prepared discs from the font atlas: radius and width in texels, uv rect.
+pilot mut pd_r: List<num> = [0.0]
+pilot mut pd_w: List<num> = [0.0]
+pilot mut pd_u0: List<num> = [0.0]
+pilot mut pd_v0: List<num> = [0.0]
+pilot mut pd_u1: List<num> = [0.0]
+pilot mut pd_v1: List<num> = [0.0]
+
+-- The scratch path: points and normals.
+pilot mut tp_x: List<num> = [0.0]
+pilot mut tp_y: List<num> = [0.0]
+pilot mut tp_nx: List<num> = [0.0]
+pilot mut tp_ny: List<num> = [0.0]
+
+-- Scratch points (path::rounded_rectangle, open/closed point lists).
+pilot mut tq_x: List<num> = [0.0]
+pilot mut tq_y: List<num> = [0.0]
+
+-- Results of the small vector helpers (no tuples in V3.5).
+pilot mut vx = 0.0
+pilot mut vy = 0.0
+
+-- Tessellator::new: pixels per point and the font texture size.
+task ts_begin(ppp: num, font_w: int, font_h: int) -> void {
+    ct_load()
+    ts_ppp = f32r(ppp)
+    ts_feather = fmul(1.0, fdiv(1.0, ts_ppp))
+    ts_font_w = font_w
+    ts_font_h = font_h
+    pd_r.clear()
+    pd_w.clear()
+    pd_u0.clear()
+    pd_v0.clear()
+    pd_u1.clear()
+    pd_v1.clear()
+}
+
+task ts_add_disc(r: num, w: num, u0: num, v0: num, u1: num, v1: num) -> void {
+    pd_r.push(r)
+    pd_w.push(w)
+    pd_u0.push(u0)
+    pd_v0.push(v0)
+    pd_u1.push(u1)
+    pd_v1.push(v1)
+}
+
+-- Vec2::normalized (sets vx, vy). length = hypot, done in f64 like hypotf.
+task v_normalized(x: num, y: num) -> void {
+    pilot len = fsqrt(x * x + y * y)
+    if len <= 0.0 {
+        vx = x
+        vy = y
+    } else {
+        vx = fdiv(x, len)
+        vy = fdiv(y, len)
+    }
+}
+
+task v_length_sq(x: num, y: num) -> num {
+    give back fadd(fmul(x, x), fmul(y, y))
+}
+
+-- (b - a).normalized().rot90() into vx, vy.
+task v_edge_normal(ax: num, ay: num, bx: num, by: num) -> void {
+    v_normalized(fsub(bx, ax), fsub(by, ay))
+    pilot x = vx
+    vx = vy
+    vy = 0.0 - x
+}
+
+task tp_clear() -> void {
+    tp_x.clear()
+    tp_y.clear()
+    tp_nx.clear()
+    tp_ny.clear()
+}
+
+task tp_add(x: num, y: num, nx: num, ny: num) -> void {
+    tp_x.push(x)
+    tp_y.push(y)
+    tp_nx.push(nx)
+    tp_ny.push(ny)
+}
+
+-- Path::add_circle.
+task tp_add_circle(cx: num, cy: num, r: num) -> void {
+    pilot mut n = 128
+    if r <= 2.0 { n = 8 } else {
+        if r <= 5.0 { n = 16 } else {
+            if r < 18.0 { n = 32 } else {
+                if r < 50.0 { n = 64 }
+            }
+        }
+    }
+    pilot off = ct_offset(n)
+    for each k in 0..n + 1 {
+        pilot nx = ct_x[off + k]
+        pilot ny = ct_y[off + k]
+        tp_add(fadd(cx, fmul(r, nx)), fadd(cy, fmul(r, ny)), nx, ny)
+    }
+}
+
+-- Path::add_line_segment.
+task tp_add_line_segment(ax: num, ay: num, bx: num, by: num) -> void {
+    v_edge_normal(ax, ay, bx, by)
+    pilot nx = vx
+    pilot ny = vy
+    tp_add(ax, ay, nx, ny)
+    tp_add(bx, by, nx, ny)
+}
+
+-- Path::add_open_points over tq_x / tq_y.
+task tp_add_open_points() -> void {
+    pilot n = tq_x.length()
+    if n == 2 {
+        tp_add_line_segment(tq_x[0], tq_y[0], tq_x[1], tq_y[1])
+        give back
+    }
+    v_edge_normal(tq_x[0], tq_y[0], tq_x[1], tq_y[1])
+    tp_add(tq_x[0], tq_y[0], vx, vy)
+    pilot mut n0x = vx
+    pilot mut n0y = vy
+    for each i in 1..n - 1 {
+        v_edge_normal(tq_x[i], tq_y[i], tq_x[i + 1], tq_y[i + 1])
+        pilot mut n1x = vx
+        pilot mut n1y = vy
+        if n0x == 0.0 and n0y == 0.0 {
+            n0x = n1x
+            n0y = n1y
+        } else {
+            if n1x == 0.0 and n1y == 0.0 {
+                n1x = n0x
+                n1y = n0y
+            }
+        }
+        pilot nmx = fdiv(fadd(n0x, n1x), 2.0)
+        pilot nmy = fdiv(fadd(n0y, n1y), 2.0)
+        pilot length_sq = v_length_sq(nmx, nmy)
+        if length_sq < 0.5 {
+            v_normalized(nmx, nmy)
+            pilot cnx = vx
+            pilot cny = vy
+            pilot n0cx = fdiv(fadd(n0x, cnx), 2.0)
+            pilot n0cy = fdiv(fadd(n0y, cny), 2.0)
+            pilot n1cx = fdiv(fadd(n1x, cnx), 2.0)
+            pilot n1cy = fdiv(fadd(n1y, cny), 2.0)
+            pilot l0 = v_length_sq(n0cx, n0cy)
+            pilot l1 = v_length_sq(n1cx, n1cy)
+            tp_add(tq_x[i], tq_y[i], fdiv(n0cx, l0), fdiv(n0cy, l0))
+            tp_add(tq_x[i], tq_y[i], fdiv(n1cx, l1), fdiv(n1cy, l1))
+        } else {
+            tp_add(tq_x[i], tq_y[i], fdiv(nmx, length_sq), fdiv(nmy, length_sq))
+        }
+        n0x = n1x
+        n0y = n1y
+    }
+    v_edge_normal(tq_x[n - 2], tq_y[n - 2], tq_x[n - 1], tq_y[n - 1])
+    tp_add(tq_x[n - 1], tq_y[n - 1], vx, vy)
+}
+
+-- Path::add_line_loop over tq_x / tq_y (miter joins only, as epaint).
+task tp_add_line_loop() -> void {
+    pilot n = tq_x.length()
+    v_edge_normal(tq_x[n - 1], tq_y[n - 1], tq_x[0], tq_y[0])
+    pilot mut n0x = vx
+    pilot mut n0y = vy
+    for each i in 0..n {
+        pilot mut next = i + 1
+        if next == n { next = 0 }
+        v_edge_normal(tq_x[i], tq_y[i], tq_x[next], tq_y[next])
+        pilot mut n1x = vx
+        pilot mut n1y = vy
+        if n0x == 0.0 and n0y == 0.0 {
+            n0x = n1x
+            n0y = n1y
+        } else {
+            if n1x == 0.0 and n1y == 0.0 {
+                n1x = n0x
+                n1y = n0y
+            }
+        }
+        pilot nmx = fdiv(fadd(n0x, n1x), 2.0)
+        pilot nmy = fdiv(fadd(n0y, n1y), 2.0)
+        pilot length_sq = v_length_sq(nmx, nmy)
+        tp_add(tq_x[i], tq_y[i], fdiv(nmx, length_sq), fdiv(nmy, length_sq))
+        n0x = n1x
+        n0y = n1y
+    }
+}
+
+-- cw_signed_area, accumulated in f64 from f32 terms.
+task tp_cw_signed_area() -> num {
+    pilot n = tp_x.length()
+    if n == 0 { give back 0.0 }
+    pilot mut px = tp_x[n - 1]
+    pilot mut py = tp_y[n - 1]
+    pilot mut area = 0.0
+    for each i in 0..n {
+        area = area + fsub(fmul(px, tp_y[i]), fmul(tp_x[i], py))
+        px = tp_x[i]
+        py = tp_y[i]
+    }
+    give back area
+}
+
+-- Reverses the path and flips its normals (wrong winding order).
+task tp_reverse() -> void {
+    pilot n = tp_x.length()
+    pilot mut a = 0
+    pilot mut b = n - 1
+    while a < b {
+        pilot x = tp_x[a]
+        tp_x[a] = tp_x[b]
+        tp_x[b] = x
+        pilot y = tp_y[a]
+        tp_y[a] = tp_y[b]
+        tp_y[b] = y
+        pilot nx = tp_nx[a]
+        tp_nx[a] = tp_nx[b]
+        tp_nx[b] = nx
+        pilot ny = tp_ny[a]
+        tp_ny[a] = tp_ny[b]
+        tp_ny[b] = ny
+        a = a + 1
+        b = b - 1
+    }
+    for each i in 0..n {
+        tp_nx[i] = 0.0 - tp_nx[i]
+        tp_ny[i] = 0.0 - tp_ny[i]
+    }
+}
+
+-- Moves every path point by k * normal (k = 0 - w for `pos -= w * normal`).
+task tp_shift(k: num) -> void {
+    for each i in 0..tp_x.length() {
+        tp_x[i] = fadd(tp_x[i], fmul(k, tp_nx[i]))
+        tp_y[i] = fadd(tp_y[i], fmul(k, tp_ny[i]))
+    }
+}
+
+task tp_unshift(k: num) -> void {
+    for each i in 0..tp_x.length() {
+        tp_x[i] = fsub(tp_x[i], fmul(k, tp_nx[i]))
+        tp_y[i] = fsub(tp_y[i], fmul(k, tp_ny[i]))
+    }
+}
+
+-- fill_closed_path.
+task fill_closed_path(feathering: num, fill: int) -> void {
+    if fill == TRANSPARENT { give back }
+    pilot n = tp_x.length()
+    if n < 3 { give back }
+    if 0.0 < feathering {
+        if tp_cw_signed_area() < 0.0 { tp_reverse() }
+        pilot idx_inner = ms_len()
+        pilot idx_outer = idx_inner + 1
+        for each i in 2..n { ms_tri(idx_inner + 2 * (i - 1), idx_inner, idx_inner + 2 * i) }
+        pilot half = fmul(0.5, feathering)
+        pilot mut i0 = n - 1
+        for each i1 in 0..n {
+            pilot dmx = fmul(half, tp_nx[i1])
+            pilot dmy = fmul(half, tp_ny[i1])
+            ms_colored(fsub(tp_x[i1], dmx), fsub(tp_y[i1], dmy), fill)
+            ms_colored(fadd(tp_x[i1], dmx), fadd(tp_y[i1], dmy), TRANSPARENT)
+            ms_tri(idx_inner + i1 * 2, idx_inner + i0 * 2, idx_outer + 2 * i0)
+            ms_tri(idx_outer + i0 * 2, idx_outer + i1 * 2, idx_inner + 2 * i1)
+            i0 = i1
+        }
+    } else {
+        pilot idx = ms_len()
+        for each i in 0..n { ms_colored(tp_x[i], tp_y[i], fill) }
+        for each i in 2..n { ms_tri(idx, idx + i - 1, idx + i) }
+    }
+}
+
+-- Brush uv: remap of a position in rect r to uv rect u (fill_closed_path_with_uv).
+pilot mut uvr_x0 = 0.0
+pilot mut uvr_y0 = 0.0
+pilot mut uvr_x1 = 0.0
+pilot mut uvr_y1 = 0.0
+pilot mut uvu_x0 = 0.0
+pilot mut uvu_y0 = 0.0
+pilot mut uvu_x1 = 0.0
+pilot mut uvu_y1 = 0.0
+
+task uv_vertex(x: num, y: num, c: int) -> void {
+    ms_vertex(x, y, fremap(x, uvr_x0, uvr_x1, uvu_x0, uvu_x1), fremap(y, uvr_y0, uvr_y1, uvu_y0, uvu_y1), c)
+}
+
+task fill_closed_path_with_uv(feathering: num, color: int, tex: int) -> void {
+    if color == TRANSPARENT { give back }
+    if ms_is_empty() { ms_set_tex(tex) }
+    pilot n = tp_x.length()
+    if 0.0 < feathering {
+        if tp_cw_signed_area() < 0.0 { tp_reverse() }
+        pilot idx_inner = ms_len()
+        pilot idx_outer = idx_inner + 1
+        for each i in 2..n { ms_tri(idx_inner + 2 * (i - 1), idx_inner, idx_inner + 2 * i) }
+        pilot half = fmul(0.5, feathering)
+        pilot mut i0 = n - 1
+        for each i1 in 0..n {
+            pilot dmx = fmul(half, tp_nx[i1])
+            pilot dmy = fmul(half, tp_ny[i1])
+            uv_vertex(fsub(tp_x[i1], dmx), fsub(tp_y[i1], dmy), color)
+            uv_vertex(fadd(tp_x[i1], dmx), fadd(tp_y[i1], dmy), TRANSPARENT)
+            ms_tri(idx_inner + i1 * 2, idx_inner + i0 * 2, idx_outer + 2 * i0)
+            ms_tri(idx_outer + i0 * 2, idx_outer + i1 * 2, idx_inner + 2 * i1)
+            i0 = i1
+        }
+    } else {
+        pilot idx = ms_len()
+        for each i in 0..n { uv_vertex(tp_x[i], tp_y[i], color) }
+        for each i in 2..n { ms_tri(idx, idx + i - 1, idx + i) }
+    }
+}
+
+-- stroke_and_fill_path. closed: PathType::Closed. Strokes are solid colours here.
+task stroke_and_fill_path(feathering: num, closed: bool, stroke_w: num, stroke_c: int, kind: int, fill: int) -> void {
+    pilot n = tp_x.length()
+    if n < 2 { give back }
+    if stroke_w == 0.0 {
+        fill_closed_path(feathering, fill)
+        give back
+    }
+    if fill != TRANSPARENT and tp_cw_signed_area() < 0.0 { tp_reverse() }
+    if stroke_c == TRANSPARENT {
+        if kind == SK_INSIDE { tp_unshift(stroke_w) }
+        if kind == SK_MIDDLE { tp_unshift(fmul(0.5, stroke_w)) }
+        fill_closed_path(feathering, fill)
+        give back
+    }
+    pilot idx = ms_len()
+    if kind == SK_INSIDE { tp_unshift(fmul(0.5, stroke_w)) }
+    if kind == SK_OUTSIDE { tp_shift(fmul(0.5, stroke_w)) }
+
+    if 0.0 < feathering {
+        pilot thin_line = stroke_w <= fmul(0.9, feathering)
+        if thin_line {
+            if fill != TRANSPARENT and stroke_w < feathering {
+                tp_shift(fmul(0.5, fsub(feathering, stroke_w)))
+            }
+            pilot opacity = fdiv(stroke_w, feathering)
+            pilot mid = gamma_multiply(stroke_c, opacity)
+            pilot mut i0 = n - 1
+            for each i1 in 0..n {
+                pilot connect = closed or i1 > 0
+                pilot px = tp_x[i1]
+                pilot py = tp_y[i1]
+                pilot nx = tp_nx[i1]
+                pilot ny = tp_ny[i1]
+                ms_colored(fadd(px, fmul(nx, feathering)), fadd(py, fmul(ny, feathering)), TRANSPARENT)
+                ms_colored(px, py, mid)
+                ms_colored(fsub(px, fmul(nx, feathering)), fsub(py, fmul(ny, feathering)), fill)
+                if connect {
+                    ms_tri(idx + 3 * i0 + 0, idx + 3 * i0 + 1, idx + 3 * i1 + 0)
+                    ms_tri(idx + 3 * i0 + 1, idx + 3 * i1 + 0, idx + 3 * i1 + 1)
+                    ms_tri(idx + 3 * i0 + 1, idx + 3 * i0 + 2, idx + 3 * i1 + 1)
+                    ms_tri(idx + 3 * i0 + 2, idx + 3 * i1 + 1, idx + 3 * i1 + 2)
+                }
+                i0 = i1
+            }
+            if fill != TRANSPARENT {
+                pilot idx_fill = idx + 2
+                for each i in 2..n { ms_tri(idx_fill + 3 * (i - 1), idx_fill, idx_fill + 3 * i) }
+            }
+        } else {
+            pilot inner_rad = fmul(0.5, fsub(stroke_w, feathering))
+            pilot outer_rad = fdiv(fadd(stroke_w, feathering), 2.0)
+            if closed {
+                pilot mut i0 = n - 1
+                for each i1 in 0..n {
+                    pilot px = tp_x[i1]
+                    pilot py = tp_y[i1]
+                    pilot nx = tp_nx[i1]
+                    pilot ny = tp_ny[i1]
+                    ms_colored(fadd(px, fmul(nx, outer_rad)), fadd(py, fmul(ny, outer_rad)), TRANSPARENT)
+                    ms_colored(fadd(px, fmul(nx, inner_rad)), fadd(py, fmul(ny, inner_rad)), stroke_c)
+                    ms_colored(fsub(px, fmul(nx, inner_rad)), fsub(py, fmul(ny, inner_rad)), stroke_c)
+                    ms_colored(fsub(px, fmul(nx, outer_rad)), fsub(py, fmul(ny, outer_rad)), fill)
+                    stroke_quads(idx, i0, i1)
+                    i0 = i1
+                }
+                if fill != TRANSPARENT {
+                    pilot idx_fill = idx + 3
+                    for each i in 2..n { ms_tri(idx_fill + 4 * (i - 1), idx_fill, idx_fill + 4 * i) }
+                }
+            } else {
+                -- Start cap, extruded back by one feathering.
+                pilot sx = tp_x[0]
+                pilot sy = tp_y[0]
+                pilot snx = tp_nx[0]
+                pilot sny = tp_ny[0]
+                -- n.rot90() * feathering = (ny, -nx) * f
+                pilot bex = fmul(sny, feathering)
+                pilot bey = fmul(0.0 - snx, feathering)
+                ms_colored(fadd(fadd(sx, fmul(snx, outer_rad)), bex), fadd(fadd(sy, fmul(sny, outer_rad)), bey), TRANSPARENT)
+                ms_colored(fadd(sx, fmul(snx, inner_rad)), fadd(sy, fmul(sny, inner_rad)), stroke_c)
+                ms_colored(fsub(sx, fmul(snx, inner_rad)), fsub(sy, fmul(sny, inner_rad)), stroke_c)
+                ms_colored(fadd(fsub(sx, fmul(snx, outer_rad)), bex), fadd(fsub(sy, fmul(sny, outer_rad)), bey), TRANSPARENT)
+                ms_tri(idx + 0, idx + 1, idx + 2)
+                ms_tri(idx + 0, idx + 2, idx + 3)
+                pilot mut i0 = 0
+                for each i1 in 1..n - 1 {
+                    pilot px = tp_x[i1]
+                    pilot py = tp_y[i1]
+                    pilot nx = tp_nx[i1]
+                    pilot ny = tp_ny[i1]
+                    ms_colored(fadd(px, fmul(nx, outer_rad)), fadd(py, fmul(ny, outer_rad)), TRANSPARENT)
+                    ms_colored(fadd(px, fmul(nx, inner_rad)), fadd(py, fmul(ny, inner_rad)), stroke_c)
+                    ms_colored(fsub(px, fmul(nx, inner_rad)), fsub(py, fmul(ny, inner_rad)), stroke_c)
+                    ms_colored(fsub(px, fmul(nx, outer_rad)), fsub(py, fmul(ny, outer_rad)), TRANSPARENT)
+                    stroke_quads(idx, i0, i1)
+                    i0 = i1
+                }
+                pilot i1 = n - 1
+                pilot ex = tp_x[i1]
+                pilot ey = tp_y[i1]
+                pilot enx = tp_nx[i1]
+                pilot eny = tp_ny[i1]
+                -- -n.rot90() * feathering = (-ny, nx) * f
+                pilot fex = fmul(0.0 - eny, feathering)
+                pilot fey = fmul(enx, feathering)
+                ms_colored(fadd(fadd(ex, fmul(enx, outer_rad)), fex), fadd(fadd(ey, fmul(eny, outer_rad)), fey), TRANSPARENT)
+                ms_colored(fadd(ex, fmul(enx, inner_rad)), fadd(ey, fmul(eny, inner_rad)), stroke_c)
+                ms_colored(fsub(ex, fmul(enx, inner_rad)), fsub(ey, fmul(eny, inner_rad)), stroke_c)
+                ms_colored(fadd(fsub(ex, fmul(enx, outer_rad)), fex), fadd(fsub(ey, fmul(eny, outer_rad)), fey), TRANSPARENT)
+                stroke_quads(idx, i0, i1)
+                ms_tri(idx + 4 * i1 + 0, idx + 4 * i1 + 1, idx + 4 * i1 + 2)
+                ms_tri(idx + 4 * i1 + 0, idx + 4 * i1 + 2, idx + 4 * i1 + 3)
+            }
+        }
+    } else {
+        pilot mut last_index = n - 1
+        if closed { last_index = n }
+        for each i in 0..last_index {
+            ms_tri(idx + (2 * i + 0) % (2 * n), idx + (2 * i + 1) % (2 * n), idx + (2 * i + 2) % (2 * n))
+            ms_tri(idx + (2 * i + 2) % (2 * n), idx + (2 * i + 1) % (2 * n), idx + (2 * i + 3) % (2 * n))
+        }
+        pilot mut radius = fdiv(stroke_w, 2.0)
+        pilot mut col = stroke_c
+        if stroke_w <= feathering {
+            col = gamma_multiply(stroke_c, fdiv(stroke_w, feathering))
+            radius = fdiv(feathering, 2.0)
+        }
+        for each i in 0..n {
+            ms_colored(fadd(tp_x[i], fmul(radius, tp_nx[i])), fadd(tp_y[i], fmul(radius, tp_ny[i])), col)
+            ms_colored(fsub(tp_x[i], fmul(radius, tp_nx[i])), fsub(tp_y[i], fmul(radius, tp_ny[i])), col)
+        }
+        if fill != TRANSPARENT {
+            tp_unshift(fmul(0.5, stroke_w))
+            fill_closed_path(feathering, fill)
+        }
+    }
+}
+
+-- The six triangles between point i0 and i1 of a thick feathered stroke.
+task stroke_quads(idx: int, i0: int, i1: int) -> void {
+    ms_tri(idx + 4 * i0 + 0, idx + 4 * i0 + 1, idx + 4 * i1 + 0)
+    ms_tri(idx + 4 * i0 + 1, idx + 4 * i1 + 0, idx + 4 * i1 + 1)
+    ms_tri(idx + 4 * i0 + 1, idx + 4 * i0 + 2, idx + 4 * i1 + 1)
+    ms_tri(idx + 4 * i0 + 2, idx + 4 * i1 + 1, idx + 4 * i1 + 2)
+    ms_tri(idx + 4 * i0 + 2, idx + 4 * i0 + 3, idx + 4 * i1 + 2)
+    ms_tri(idx + 4 * i0 + 3, idx + 4 * i1 + 2, idx + 4 * i1 + 3)
+}
+
+-- ---------------------------------------------------------------------------
+-- path::rounded_rectangle into tq_x / tq_y.
+
+task tq_clear() -> void {
+    tq_x.clear()
+    tq_y.clear()
+}
+
+task tq_push(x: num, y: num) -> void {
+    tq_x.push(x)
+    tq_y.push(y)
+}
+
+task tq_pop() -> void {
+    tq_x.pop()
+    tq_y.pop()
+}
+
+task add_circle_quadrant(cx: num, cy: num, r: num, quadrant: int) -> void {
+    if r <= 0.0 {
+        tq_push(cx, cy)
+        give back
+    }
+    pilot mut n = 128
+    if r <= 2.0 { n = 8 } else {
+        if r <= 5.0 { n = 16 } else {
+            if r < 18.0 { n = 32 } else {
+                if r < 50.0 { n = 64 }
+            }
+        }
+    }
+    pilot step = n / 4
+    pilot off = ct_offset(n) + quadrant * step
+    for each k in 0..step + 1 {
+        tq_push(fadd(cx, fmul(r, ct_x[off + k])), fadd(cy, fmul(r, ct_y[off + k])))
+    }
+}
+
+pilot F32_EPSILON = 0.00000011920928955078125
+
+task rounded_rectangle(x0: num, y0: num, x1: num, y1: num, nw0: num, ne0: num, sw0: num, se0: num) -> void {
+    tq_clear()
+    -- clamp_corner_radius: at_most(min(w, h) / 2), at_least(0)
+    pilot w = fsub(x1, x0)
+    pilot h = fsub(y1, y0)
+    pilot max_cr = fmin(fmul(w, 0.5), fmul(h, 0.5))
+    pilot nw = fmax(fmin(nw0, max_cr), 0.0)
+    pilot ne = fmax(fmin(ne0, max_cr), 0.0)
+    pilot sw = fmax(fmin(sw0, max_cr), 0.0)
+    pilot se = fmax(fmin(se0, max_cr), 0.0)
+    if nw == 0.0 and ne == 0.0 and sw == 0.0 and se == 0.0 {
+        tq_push(x0, y0)
+        tq_push(x1, y0)
+        tq_push(x1, y1)
+        tq_push(x0, y1)
+        give back
+    }
+    pilot eps = fmul(F32_EPSILON, fmax(w, h))
+    add_circle_quadrant(fsub(x1, se), fsub(y1, se), se, 0)
+    if w <= fadd(fadd(se, sw), eps) { tq_pop() }
+    add_circle_quadrant(fadd(x0, sw), fsub(y1, sw), sw, 1)
+    if h <= fadd(fadd(sw, nw), eps) { tq_pop() }
+    add_circle_quadrant(fadd(x0, nw), fadd(y0, nw), nw, 2)
+    if w <= fadd(fadd(nw, ne), eps) { tq_pop() }
+    add_circle_quadrant(fsub(x1, ne), fadd(y0, ne), ne, 3)
+    if h <= fadd(fadd(ne, se), eps) { tq_pop() }
+}
+
+-- ---------------------------------------------------------------------------
+-- Shapes.
+
+task clip_intersects(x0: num, y0: num, x1: num, y1: num) -> bool {
+    give back ts_cx0 <= x1 and x0 <= ts_cx1 and ts_cy0 <= y1 and y0 <= ts_cy1
+}
+
+-- is_nearest_integer_odd (stroke.rs).
+task nearest_integer_odd(x: num) -> bool {
+    give back ffract(fadd(fmul(x, 0.5), 0.25)) > 0.5
+}
+
+-- Stroke::round_center_to_pixel.
+task round_center(w: num, coord: num) -> num {
+    pilot pixel_size = fdiv(1.0, ts_ppp)
+    if w <= pixel_size or nearest_integer_odd(fmul(ts_ppp, w)) { give back round_to_pixel_center(coord, ts_ppp) }
+    give back round_to_pixels(coord, ts_ppp)
+}
+
+task tess_line_segment(ax0: num, ay0: num, bx0: num, by0: num, w: num, c: int) -> void {
+    -- Stroke::is_empty: width <= 0 or colour transparent
+    if w <= 0.0 or c == TRANSPARENT { give back }
+    pilot rx0 = fsub(fmin(ax0, bx0), w)
+    pilot ry0 = fsub(fmin(ay0, by0), w)
+    pilot rx1 = fadd(fmax(ax0, bx0), w)
+    pilot ry1 = fadd(fmax(ay0, by0), w)
+    if not clip_intersects(rx0, ry0, rx1, ry1) { give back }
+    pilot mut ax = ax0
+    pilot mut ay = ay0
+    pilot mut bx = bx0
+    pilot mut by = by0
+    pilot quarter_pixel = fmul(0.25, ts_feather)
+    if ax == bx {
+        pilot x = round_center(w, ax)
+        ax = x
+        bx = x
+        if ay < by {
+            ay = round_to_pixel_center(fadd(ay, quarter_pixel), ts_ppp)
+            by = round_to_pixel_center(fsub(by, quarter_pixel), ts_ppp)
+        } else {
+            ay = round_to_pixel_center(fsub(ay, quarter_pixel), ts_ppp)
+            by = round_to_pixel_center(fadd(by, quarter_pixel), ts_ppp)
+        }
+    }
+    if ay == by {
+        pilot y = round_center(w, ay)
+        ay = y
+        by = y
+        if ax < bx {
+            ax = round_to_pixel_center(fadd(ax, quarter_pixel), ts_ppp)
+            bx = round_to_pixel_center(fsub(bx, quarter_pixel), ts_ppp)
+        } else {
+            ax = round_to_pixel_center(fsub(ax, quarter_pixel), ts_ppp)
+            bx = round_to_pixel_center(fadd(bx, quarter_pixel), ts_ppp)
+        }
+    }
+    tp_clear()
+    tp_add_line_segment(ax, ay, bx, by)
+    stroke_and_fill_path(ts_feather, false, w, c, SK_MIDDLE, TRANSPARENT)
+}
+
+task tess_circle(cx: num, cy: num, r: num, fill0: int, w: num, c: int) -> void {
+    if r <= 0.0 { give back }
+    pilot e = fadd(r, w)
+    if not (fsub(ts_cx0, e) <= cx and cx <= fadd(ts_cx1, e) and fsub(ts_cy0, e) <= cy and cy <= fadd(ts_cy1, e)) { give back }
+    pilot mut fill = fill0
+    if fill != TRANSPARENT {
+        pilot radius_px = fmul(r, ts_ppp)
+        -- 2.0_f32.powf(0.25)
+        pilot cutoff_radius = fmul(radius_px, 1.1892070770263672)
+        pilot mut found = false
+        for each k in 0..pd_r.length() {
+            if not found and cutoff_radius <= pd_r[k] {
+                found = true
+                pilot side = fdiv(fmul(radius_px, pd_w[k]), fmul(ts_ppp, pd_r[k]))
+                pilot half = fmul(side, 0.5)
+                ms_rect_uv(fsub(cx, half), fsub(cy, half), fadd(cx, half), fadd(cy, half), pd_u0[k], pd_v0[k], pd_u1[k], pd_v1[k], fill)
+                if w <= 0.0 or c == TRANSPARENT { give back }
+                fill = TRANSPARENT
+            }
+        }
+    }
+    tp_clear()
+    tp_add_circle(cx, cy, r)
+    stroke_and_fill_path(ts_feather, true, w, c, SK_OUTSIDE, fill)
+}
+
+-- tessellate_path over tq_x / tq_y.
+task tess_path(closed: bool, fill: int, w: num, c: int, kind: int) -> void {
+    pilot n = tq_x.length()
+    if n < 2 { give back }
+    if fill == TRANSPARENT and (w <= 0.0 or c == TRANSPARENT) { give back }
+    pilot mut bx0 = tq_x[0]
+    pilot mut by0 = tq_y[0]
+    pilot mut bx1 = tq_x[0]
+    pilot mut by1 = tq_y[0]
+    for each i in 1..n {
+        bx0 = fmin(bx0, tq_x[i])
+        by0 = fmin(by0, tq_y[i])
+        bx1 = fmax(bx1, tq_x[i])
+        by1 = fmax(by1, tq_y[i])
+    }
+    pilot e = fdiv(w, 2.0)
+    if not clip_intersects(fsub(bx0, e), fsub(by0, e), fadd(bx1, e), fadd(by1, e)) { give back }
+    tp_clear()
+    if closed {
+        tp_add_line_loop()
+        stroke_and_fill_path(ts_feather, true, w, c, kind, fill)
+    } else {
+        tp_add_open_points()
+        stroke_and_fill_path(ts_feather, false, w, c, kind, TRANSPARENT)
+    }
+}
+
+-- tessellate_rect (angle 0; the app never rotates rects).
+task tess_rect(at: int) -> void {
+    pilot mut x0 = sh_f(at, 0)
+    pilot mut y0 = sh_f(at, 1)
+    pilot mut x1 = sh_f(at, 2)
+    pilot mut y1 = sh_f(at, 3)
+    pilot mut nw = sh_f(at, 4)
+    pilot mut ne = sh_f(at, 5)
+    pilot mut sw = sh_f(at, 6)
+    pilot mut se = sh_f(at, 7)
+    pilot mut fill = sh_i(at, 8)
+    pilot mut sw_ = sh_f(at, 9)
+    pilot mut sc = sh_i(at, 10)
+    pilot kind0 = sh_i(at, 11)
+    pilot rp = sh_i(at, 12)
+    pilot mut blur = sh_f(at, 13)
+    pilot brush = sh_i(at, 14)
+    -- visual_bounding_rect culling
+    if fill == TRANSPARENT and (sw_ <= 0.0 or sc == TRANSPARENT) { give back }
+    pilot mut ex = 0.0
+    if kind0 == SK_MIDDLE { ex = fdiv(sw_, 2.0) }
+    if kind0 == SK_OUTSIDE { ex = sw_ }
+    pilot vb = fadd(ex, fdiv(blur, 2.0))
+    if not clip_intersects(fsub(x0, vb), fsub(y0, vb), fadd(x1, vb), fadd(y1, vb)) { give back }
+
+    if sw_ == 0.0 { sc = TRANSPARENT }
+    x0 = fmax(x0, -10000000.0)
+    y0 = fmax(y0, -10000000.0)
+    x1 = fmin(x1, 10000000.0)
+    y1 = fmin(y1, 10000000.0)
+    pilot mut stroke_empty = sw_ <= 0.0 or sc == TRANSPARENT
+    if not stroke_empty {
+        pilot mut gx0 = x0
+        pilot mut gy0 = y0
+        pilot mut gx1 = x1
+        pilot mut gy1 = y1
+        pilot mut g = 0.0
+        if kind0 == SK_MIDDLE { g = fdiv(sw_, 2.0) }
+        if kind0 == SK_OUTSIDE { g = sw_ }
+        if g != 0.0 {
+            gx0 = fsub(x0, g)
+            gy0 = fsub(y0, g)
+            gx1 = fadd(x1, g)
+            gy1 = fadd(y1, g)
+        }
+        if fmin(fsub(gx1, gx0), fsub(gy1, gy0)) <= fadd(fmul(2.0, sw_), fmul(0.5, ts_feather)) {
+            x0 = gx0
+            y0 = gy0
+            x1 = gx1
+            y1 = gy1
+            fill = sc
+            sw_ = 0.0
+            sc = TRANSPARENT
+            stroke_empty = true
+        }
+    }
+    if stroke_empty and ms_tex() == TEX_FONT {
+        pilot w = fsub(x1, x0)
+        pilot h = fsub(y1, y0)
+        if w <= fmul(2.0, ts_feather) {
+            pilot cx = fdiv(fadd(x0, x1), 2.0)
+            tess_line_segment(cx, y0, cx, y1, w, fill)
+            give back
+        }
+        if h <= fmul(2.0, ts_feather) {
+            pilot cy = fdiv(fadd(y0, y1), 2.0)
+            tess_line_segment(x0, cy, x1, cy, h, fill)
+            give back
+        }
+    }
+    pilot mut round = rp == 1
+    if rp == -1 { round = true }
+    if round {
+        if kind0 == SK_MIDDLE {
+            -- Stroke::round_rect_to_pixel
+            pilot pixel_size = fdiv(1.0, ts_ppp)
+            if sw_ > 0.0 and (sw_ <= pixel_size or nearest_integer_odd(fmul(ts_ppp, sw_))) {
+                x0 = round_to_pixel_center(x0, ts_ppp)
+                y0 = round_to_pixel_center(y0, ts_ppp)
+                x1 = round_to_pixel_center(x1, ts_ppp)
+                y1 = round_to_pixel_center(y1, ts_ppp)
+            } else {
+                x0 = round_to_pixels(x0, ts_ppp)
+                y0 = round_to_pixels(y0, ts_ppp)
+                x1 = round_to_pixels(x1, ts_ppp)
+                y1 = round_to_pixels(y1, ts_ppp)
+            }
+        } else {
+            x0 = round_to_pixels(x0, ts_ppp)
+            y0 = round_to_pixels(y0, ts_ppp)
+            x1 = round_to_pixels(x1, ts_ppp)
+            y1 = round_to_pixels(y1, ts_ppp)
+        }
+    }
+    pilot old_feather = ts_feather
+    if ts_feather < blur {
+        blur = fmax(fmin(blur, fsub(fsub(fmin(fsub(x1, x0), fsub(y1, y0)), 0.1), fmul(2.0, sw_))), 0.0)
+        pilot hb = fmul(0.5, blur)
+        nw = fadd(nw, hb)
+        ne = fadd(ne, hb)
+        sw = fadd(sw, hb)
+        se = fadd(se, hb)
+        ts_feather = fmax(ts_feather, blur)
+    }
+    pilot onw = nw
+    pilot one = ne
+    pilot osw = sw
+    pilot ose = se
+    if kind0 == SK_MIDDLE {
+        pilot h = fdiv(sw_, 2.0)
+        x0 = fsub(x0, h)
+        y0 = fsub(y0, h)
+        x1 = fadd(x1, h)
+        y1 = fadd(y1, h)
+        nw = fadd(nw, h)
+        ne = fadd(ne, h)
+        sw = fadd(sw, h)
+        se = fadd(se, h)
+    }
+    if kind0 == SK_OUTSIDE {
+        x0 = fsub(x0, sw_)
+        y0 = fsub(y0, sw_)
+        x1 = fadd(x1, sw_)
+        y1 = fadd(y1, sw_)
+        nw = fadd(nw, sw_)
+        ne = fadd(ne, sw_)
+        sw = fadd(sw, sw_)
+        se = fadd(se, sw_)
+    }
+    pilot min_outside = fadd(sw_, 0.1)
+    if onw == 0.0 { nw = 0.0 } else { nw = fmax(fadd(nw, 0.4), min_outside) }
+    if one == 0.0 { ne = 0.0 } else { ne = fmax(fadd(ne, 0.4), min_outside) }
+    if osw == 0.0 { sw = 0.0 } else { sw = fmax(fadd(sw, 0.4), min_outside) }
+    if ose == 0.0 { se = 0.0 } else { se = fmax(fadd(se, 0.4), min_outside) }
+    rounded_rectangle(x0, y0, x1, y1, nw, ne, sw, se)
+    tp_clear()
+    tp_add_line_loop()
+    if brush >= 0 {
+        pilot fx0 = fadd(x0, sw_)
+        pilot fy0 = fadd(y0, sw_)
+        pilot fx1 = fsub(x1, sw_)
+        pilot fy1 = fsub(y1, sw_)
+        if fx0 < fx1 and fy0 < fy1 {
+            uvr_x0 = x0
+            uvr_y0 = y0
+            uvr_x1 = x1
+            uvr_y1 = y1
+            uvu_x0 = sh_f(at, 15)
+            uvu_y0 = sh_f(at, 16)
+            uvu_x1 = sh_f(at, 17)
+            uvu_y1 = sh_f(at, 18)
+            fill_closed_path_with_uv(ts_feather, fill, brush)
+        }
+        if sw_ > 0.0 and sc != TRANSPARENT {
+            stroke_and_fill_path(ts_feather, true, sw_, sc, SK_INSIDE, TRANSPARENT)
+        }
+    } else {
+        stroke_and_fill_path(ts_feather, true, sw_, sc, SK_INSIDE, fill)
+    }
+    ts_feather = old_feather
+}
+
+-- tessellate_text (angle 0, the app never rotates text).
+task tess_text(at: int) -> void {
+    pilot nrows = sh_i(at, 8)
+    if nrows == 0 { give back }
+    pilot opacity = sh_f(at, 4)
+    if opacity <= 0.0 { give back }
+    pilot gx = round_to_pixels(sh_f(at, 0), ts_ppp)
+    pilot gy = round_to_pixels(sh_f(at, 1), ts_ppp)
+    pilot override = sh_i(at, 2)
+    pilot fallback = sh_i(at, 3)
+    pilot uw = sh_f(at, 6)
+    pilot uc = sh_i(at, 7)
+    pilot inv_w = fdiv(1.0, ts_font_w.to_num())
+    pilot inv_h = fdiv(1.0, ts_font_h.to_num())
+    for each r in 0..nrows {
+        pilot b = at + SH_HEAD + 9 + r * SH_TEXT_ROW
+        pilot nv = sh_d[b + 9].to_int()
+        if nv > 0 {
+            pilot fx = fadd(gx, sh_d[b])
+            pilot fy = fadd(gy, sh_d[b + 1])
+            pilot rx0 = fadd(sh_d[b + 2], fx)
+            pilot ry0 = fadd(sh_d[b + 3], fy)
+            pilot rx1 = fadd(sh_d[b + 4], fx)
+            pilot ry1 = fadd(sh_d[b + 5], fy)
+            if clip_intersects(rx0, ry0, rx1, ry1) {
+                pilot g0 = sh_d[b + 6].to_int()
+                pilot g1 = sh_d[b + 7].to_int()
+                pilot v0 = sh_d[b + 8].to_int()
+                pilot i0 = sh_d[b + 10].to_int()
+                pilot ni = sh_d[b + 11].to_int()
+                pilot base = ms_len()
+                for each k in 0..ni { ms_i.push(sm_i[i0 + k] + base) }
+                for each k in 0..nv {
+                    pilot j = v0 + k
+                    pilot mut col = sm_c[j]
+                    if override != -1 {
+                        if k >= g0 and k < g1 { col = override }
+                    } else {
+                        if col == 0x40FE0080 { col = fallback }
+                    }
+                    if opacity < 1.0 { col = gamma_multiply(col, opacity) }
+                    ms_vertex(fadd(fx, sm_x[j]), fadd(fy, sm_y[j]), fmul(sm_u[j], inv_w), fmul(sm_v[j], inv_h), col)
+                }
+                if not (uw <= 0.0 and uc == TRANSPARENT) {
+                    tess_line_segment(rx0, ry1, rx1, ry1, uw, uc)
+                }
+            }
+        }
+    }
+}
+
+-- The texture a shape paints with (Shape::texture_id).
+task shape_texture(at: int) -> int {
+    pilot k = sh_kind(at)
+    if k == SH_MESH { give back sh_i(at, 0) }
+    if k == SH_RECT {
+        if sh_i(at, 14) >= 0 { give back sh_i(at, 14) }
+    }
+    give back TEX_FONT
+}
+
+-- Tessellator::tessellate_shapes over the whole shape list: fills pr_* / ms_*.
+task tessellate_shapes() -> void {
+    ms_reset()
+    pilot mut at = 0
+    while at < sh_d.length() {
+        pilot x0 = sh_clip(at, 0)
+        pilot y0 = sh_clip(at, 1)
+        pilot x1 = sh_clip(at, 2)
+        pilot y1 = sh_clip(at, 3)
+        if x0 < x1 and y0 < y1 {
+            pilot tex = shape_texture(at)
+            pilot mut start_new = pr_count == 0
+            if not start_new {
+                pilot p = pr_count - 1
+                start_new = pr_x0[p] != x0 or pr_y0[p] != y0 or pr_x1[p] != x1 or pr_y1[p] != y1 or pr_tex[p] != tex
+            }
+            if start_new { pr_open(x0, y0, x1, y1, TEX_FONT) }
+            ts_cx0 = x0
+            ts_cy0 = y0
+            ts_cx1 = x1
+            ts_cy1 = y1
+            tess_one(at)
+        }
+        at = at + sh_len(at)
+    }
+}
+
+task tess_one(at: int) -> void {
+    pilot k = sh_kind(at)
+    if k == SH_RECT { tess_rect(at) }
+    if k == SH_SEG { tess_line_segment(sh_f(at, 0), sh_f(at, 1), sh_f(at, 2), sh_f(at, 3), sh_f(at, 4), sh_i(at, 5)) }
+    if k == SH_CIRCLE { tess_circle(sh_f(at, 0), sh_f(at, 1), sh_f(at, 2), sh_i(at, 3), sh_f(at, 4), sh_i(at, 5)) }
+    if k == SH_PATH {
+        pilot n = sh_i(at, 5)
+        tq_clear()
+        for each i in 0..n { tq_push(sh_f(at, 6 + 2 * i), sh_f(at, 7 + 2 * i)) }
+        tess_path(sh_i(at, 0) == 1, sh_i(at, 1), sh_f(at, 2), sh_i(at, 3), sh_i(at, 4))
+    }
+    if k == SH_MESH {
+        pilot v0 = sh_i(at, 1)
+        pilot nv = sh_i(at, 2)
+        if nv > 0 {
+            pilot mut bx0 = sm_x[v0]
+            pilot mut by0 = sm_y[v0]
+            pilot mut bx1 = sm_x[v0]
+            pilot mut by1 = sm_y[v0]
+            for each j in v0..v0 + nv {
+                bx0 = fmin(bx0, sm_x[j])
+                by0 = fmin(by0, sm_y[j])
+                bx1 = fmax(bx1, sm_x[j])
+                by1 = fmax(by1, sm_y[j])
+            }
+            if clip_intersects(bx0, by0, bx1, by1) {
+                if ms_is_empty() { ms_set_tex(sh_i(at, 0)) }
+                ms_append_sub(v0, nv, sh_i(at, 3), sh_i(at, 4), 0.0, 0.0)
+            }
+        }
+    }
+    if k == SH_TEXT { tess_text(at) }
+}
