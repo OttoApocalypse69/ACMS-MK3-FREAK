@@ -4,30 +4,35 @@
 --
 -- The sprite tabs, then the sprite on its checkerboard at the view's zoom and pan, framed by
 -- a border, with the pixel grid when zoomed in far enough and the mirror lines of a
--- symmetry. The sprite and the checkerboard are user textures (acms::textures). Not ported
--- yet: tool input and the wheel and drag that zoom and pan (they come with input), tiled
--- mode, reference layers, onion skin, the tilemap grid, slices, radial symmetry spokes, the
--- selection's marching ants and the brush outline under the pointer.
+-- symmetry. The sprite and the checkerboard are user textures (acms::textures). The wheel
+-- zooms around the pointer, a middle drag (or Space + drag) pans, and the other pointer
+-- events go to the active tool; the brush outline follows the pointer. Not ported yet:
+-- tiled mode, reference layers, onion skin, the tilemap grid, slices, radial symmetry
+-- spokes and the selection's marching ants.
 use self::heap::{hp_len}
-use self::fmath::{fadd, fsub, fmul, fdiv, fround, gamma_multiply}
+use self::fmath::{fadd, fsub, fmul, fdiv, fround, fabs, gamma_multiply}
 use self::emath::{ERect, rect_from_min_size, intersect, width, height, center_x, center_y}
-use self::image::{Image, img_new, img_set, img_free}
-use self::geom::{rect_empty}
+use self::image::{Image, img_new, img_set, img_get, img_free}
+use self::geom::{Rect, rect, rect_empty}
 use self::sprite::{sprite_width, sprite_height, sprite_symmetry}
 use self::layer::{SYM_HORIZONTAL, SYM_VERTICAL, SYM_BOTH}
-use self::stroke::{stroke_layer, stroke_frame, stroke_buffer}
+use self::stroke::{stroke_layer, stroke_frame, stroke_buffer, brush_bounds_at}
 use self::compositor::{frame_cache_new, frame_cache_invalidate, frame_cache_refresh, frame_cache_image, frame_cache_note_revision}
 use self::document::{doc_sprite, doc_active_frame, doc_revision}
-use self::editor::{ed_document, ed_document_count, ed_document_id_at, ed_active_document, ed_generation, ed_take_damage, ed_overlay}
+use self::editor::{ed_brush, ed_cursor_hint, ed_draw_block, ed_pointer_down, ed_pointer_move, ed_pointer_up, ed_cancel_interaction, ed_is_interacting, ed_document, ed_document_count, ed_document_id_at, ed_active_document, ed_generation, ed_take_damage, ed_overlay}
 use self::style::{tokens, WHITE}
-use self::context::{SENSE_CLICK, SENSE_DRAG, in_ppp}
-use self::shapes::{SK_OUTSIDE}
-use self::ui::{Ui, ui_horizontal_wrapped_begin, ui_scope_end, ui_style_mut, ui_add_space, ui_available_rect_before_wrap, ui_allocate_rect, painter_with_clip, painter_rect_filled, painter_rect_stroke, painter_image, painter_hline, painter_vline}
+use self::context::{SENSE_CLICK, SENSE_DRAG, in_ppp, in_dx, in_dy}
+use self::shapes::{SK_OUTSIDE, SK_INSIDE}
+use self::ui::{Ui, Response, ui_horizontal_wrapped_begin, ui_scope_end, ui_style_mut, ui_add_space, ui_available_rect_before_wrap, ui_allocate_rect, painter_with_clip, painter_rect_filled, painter_rect_stroke, painter_image, painter_hline, painter_vline}
 use self::widgets::{wt, button_new, button_small, button_ui}
 use self::containers::{frame_new, frame_inner_margin, frame_begin, frame_end}
 use self::textures::{tx_load, tx_set}
 use self::ecolor::{color32_from_rgba_unmultiplied}
-use self::appstate::{AppState, view_zoom, view_fit}
+use self::appstate::{AppState, view_zoom}
+use self::commands::{cmd_run, cmd_run0}
+use self::command::{params_new, params_free, params_with_float}
+use self::input::{ie_kind, ie_a, ie_b, ie_c, ie_d, EV_WHEEL, EV_BUTTON, EV_MOVED, WHEEL_LINE, WHEEL_PAGE, WHEEL_POINT, ps_has_latest, ps_latest_x, ps_latest_y, ps_button_down, ps_any_down, is_mods, MOD_SHIFT, MOD_COMMAND, MOD_ALT, key_is_down, key_pressed, KEY_SPACE, KEY_ESCAPE}
+use self::tool::{PointerEvent, pointer_event_with, BUTTON_PRIMARY, BUTTON_SECONDARY, CURSOR_BRUSH}
 use self::panels::{selectable_label}
 
 -- Side of one checkerboard square, in screen pixels.
@@ -40,6 +45,18 @@ pilot GRID_MIN_ZOOM = 8.0
 -- (a compositor frame cache) and where the sprite was drawn (Geometry: the screen position
 -- of its top-left corner and the points per sprite pixel).
 shape CanvasView {
+    -- Wheel movement not yet turned into a whole zoom step.
+    wheel: num
+    -- The pointer button of the tool interaction in progress (-1: none) and the last pixel
+    -- reported to the tool.
+    drawing: int
+    last_px: int
+    last_py: int
+    -- The sprite pixel under the pointer and the colour seen there.
+    has_hover: bool
+    hover_x: int
+    hover_y: int
+    hover_color: int
     checker: int
     checker_theme: int
     sprite_tex: int
@@ -54,7 +71,7 @@ shape CanvasView {
 }
 
 task canvas_view_new() -> CanvasView {
-    give back CanvasView { checker: -1, checker_theme: -1, sprite_tex: -1, sprite_gen: -1, sprite_w: 0, sprite_h: 0, cache: frame_cache_new(), has_geometry: false, origin_x: 0.0, origin_y: 0.0, scale: 1.0 }
+    give back CanvasView { wheel: 0.0, drawing: -1, last_px: 0, last_py: 0, has_hover: false, hover_x: 0, hover_y: 0, hover_color: 0, checker: -1, checker_theme: -1, sprite_tex: -1, sprite_gen: -1, sprite_w: 0, sprite_h: 0, cache: frame_cache_new(), has_geometry: false, origin_x: 0.0, origin_y: 0.0, scale: 1.0 }
 }
 
 -- The sprite tabs above the canvas: one selectable label and close button per open sprite.
@@ -125,7 +142,7 @@ task sprite_texture(cv: CanvasView, ed: int) -> int {
 }
 
 -- CanvasView::show with a sprite open (the empty state is panels.fk canvas_empty).
-task canvas(u: Ui, ed: int, st: AppState, theme: int, cv: CanvasView, titles: List<word>) -> void {
+task canvas(u: Ui, reg: int, ed: int, st: AppState, theme: int, cv: CanvasView, titles: List<word>) -> void {
     pilot t = tokens(theme)
     pilot ppp = in_ppp
     sprite_tabs(u, ed, titles)
@@ -137,11 +154,15 @@ task canvas(u: Ui, ed: int, st: AppState, theme: int, cv: CanvasView, titles: Li
     pilot s = doc_sprite(d)
     pilot sw = sprite_width(s).to_num()
     pilot sh = sprite_height(s).to_num()
-    ui_allocate_rect(u, viewport, SENSE_CLICK | SENSE_DRAG)
+    pilot response = ui_allocate_rect(u, viewport, SENSE_CLICK | SENSE_DRAG)
     if st.fit_pending {
         st.fit_pending = false
-        view_fit(st, sprite_width(s), sprite_height(s))
+        cmd_run0(reg, st, "view.zoom_fit")
     }
+    -- Space + drag pans, unless text is being typed (no text focus in this port yet).
+    pilot space_held = key_is_down(KEY_SPACE)
+    pilot panning = (response.dragged and ps_button_down(2)) or (space_held and cv.drawing < 0 and response.dragged and ps_button_down(0))
+    zoom_and_pan(reg, st, cv, response, viewport, panning, ppp)
     -- Geometry::new: the sprite's top-left corner starts on a whole screen pixel.
     pilot scale = fdiv(view_zoom(st), ppp)
     pilot cx = fadd(center_x(viewport), fdiv(st.pan_x, ppp))
@@ -152,6 +173,7 @@ task canvas(u: Ui, ed: int, st: AppState, theme: int, cv: CanvasView, titles: Li
     cv.origin_x = ox
     cv.origin_y = oy
     cv.scale = scale
+    tool_input(cv, ed, response, space_held)
     -- Painting.
     pilot p = painter_with_clip(u.painter, intersect(u.painter.clip, viewport))
     pilot sr = rect_from_min_size(ox, oy, fmul(sw, scale), fmul(sh, scale))
@@ -192,4 +214,146 @@ task canvas(u: Ui, ed: int, st: AppState, theme: int, cv: CanvasView, titles: Li
     pilot clipped = painter_with_clip(p, intersect(p.clip, intersect(sr, viewport)))
     if sym == SYM_HORIZONTAL or sym == SYM_BOTH { painter_vline(clipped, center_x(sr), sr.y0, sr.y1, 1.0, axis) }
     if sym == SYM_VERTICAL or sym == SYM_BOTH { painter_hline(clipped, sr.x0, sr.x1, center_y(sr), 1.0, axis) }
+    -- The pixel under the pointer, and what the tool would touch there.
+    cv.has_hover = false
+    if response.hovered and ps_has_latest {
+        pilot hx = pixel_at(ox, scale, ps_latest_x)
+        pilot hy = pixel_at(oy, scale, ps_latest_y)
+        cv.has_hover = true
+        cv.hover_x = hx
+        cv.hover_y = hy
+        cv.hover_color = img_get(frame_cache_image(cv.cache), hx, hy)
+        pilot brush_tool = ed_cursor_hint(ed) == CURSOR_BRUSH
+        if not panning and not space_held and not (brush_tool and ed_draw_block(ed) != 0) {
+            pilot mut covered = rect(hx, hy, 1, 1)
+            if brush_tool { covered = brush_bounds_at(ed_brush(ed), hx, hy) }
+            pilot outline = rect_from_min_size(fadd(ox, fmul(covered.x.to_num(), scale)), fadd(oy, fmul(covered.y.to_num(), scale)), fmul(covered.w.to_num(), scale), fmul(covered.h.to_num(), scale))
+            -- Color32::from_black_alpha(170) and from_white_alpha(210), premultiplied.
+            painter_rect_stroke(p, outline, 0, 1.0, 0x000000AA, SK_OUTSIDE)
+            painter_rect_stroke(p, outline, 0, 1.0, 0xD2D2D2D2, SK_INSIDE)
+        }
+    }
+}
+
+-- Geometry::pixel_at along one axis: the sprite pixel under screen coordinate v.
+task pixel_at(origin: num, scale: num, v: num) -> int {
+    give back math::floor(fdiv(fsub(v, origin), scale)).to_int()
+}
+
+-- How far a touchpad has to scroll, in points, to count as one notch of a mouse wheel.
+pilot POINTS_PER_WHEEL_STEP = 50.0
+
+-- CanvasView::zoom_and_pan: wheel steps into zoom commands around the pointer, a pan drag
+-- into view.pan.
+task zoom_and_pan(reg: int, st: AppState, cv: CanvasView, response: Response, viewport: ERect, panning: bool, ppp: num) -> void {
+    if response.contains_pointer {
+        pilot mut scrolled = 0.0
+        for each i in 0..ie_kind.length() {
+            if ie_kind[i] == EV_WHEEL {
+                pilot unit = ie_a[i].to_int()
+                pilot dy = ie_c[i]
+                if unit == WHEEL_LINE { scrolled = fadd(scrolled, dy) }
+                if unit == WHEEL_PAGE { scrolled = fadd(scrolled, fmul(dy, 4.0)) }
+                if unit == WHEEL_POINT { scrolled = fadd(scrolled, fdiv(dy, POINTS_PER_WHEEL_STEP)) }
+            }
+        }
+        cv.wheel = fadd(cv.wheel, scrolled)
+        pilot mut steps = math::floor(fabs(cv.wheel))
+        if cv.wheel < 0.0 { steps = 0.0 - steps }
+        cv.wheel = fsub(cv.wheel, steps)
+        -- Zoom around the pointer, so what is under it stays under it.
+        pilot mut ax = 0.0
+        pilot mut ay = 0.0
+        if response.hovered and ps_has_latest {
+            ax = fmul(fsub(ps_latest_x, center_x(viewport)), ppp)
+            ay = fmul(fsub(ps_latest_y, center_y(viewport)), ppp)
+        }
+        pilot mut command = "view.zoom_out"
+        if steps > 0.0 { command = "view.zoom_in" }
+        pilot n = fabs(steps).to_int()
+        for each k in 0..n {
+            pilot params = params_with_float(params_with_float(params_new(), "anchor_x", ax), "anchor_y", ay)
+            cmd_run(reg, st, command, params)
+            params_free(params)
+        }
+    } else {
+        cv.wheel = 0.0
+    }
+    if panning {
+        pilot mut dx = 0.0
+        pilot mut dy = 0.0
+        if response.dragged {
+            dx = fmul(in_dx, ppp)
+            dy = fmul(in_dy, ppp)
+        }
+        if dx != 0.0 or dy != 0.0 {
+            pilot params = params_with_float(params_with_float(params_new(), "dx", dx), "dy", dy)
+            cmd_run(reg, st, "view.pan", params)
+            params_free(params)
+        }
+    }
+}
+
+-- egui's pointer button as the tool's (primary, secondary); -1 for the others.
+task tool_button(button: int) -> int {
+    if button == 0 { give back BUTTON_PRIMARY }
+    if button == 1 { give back BUTTON_SECONDARY }
+    give back -1
+}
+
+-- CanvasView::tool_input: this pass's pointer events to the active tool, in order.
+task tool_input(cv: CanvasView, ed: int, response: Response, space_held: bool) -> void {
+    pilot shift = (is_mods & MOD_SHIFT) != 0
+    pilot ctrl = (is_mods & MOD_COMMAND) != 0
+    pilot alt = (is_mods & MOD_ALT) != 0
+    -- A press only starts a stroke if it landed on the canvas itself.
+    pilot pressed_on_canvas = response.pointer_down_on
+    for each i in 0..ie_kind.length() {
+        pilot kind = ie_kind[i]
+        if kind == EV_BUTTON or kind == EV_MOVED {
+            pilot px = pixel_at(cv.origin_x, cv.scale, ie_a[i])
+            pilot py = pixel_at(cv.origin_y, cv.scale, ie_b[i])
+            if kind == EV_MOVED {
+                if cv.drawing >= 0 and tool_button(cv.drawing) >= 0 {
+                    cv.last_px = px
+                    cv.last_py = py
+                    ed_pointer_move(ed, pointer_event_with(px, py, tool_button(cv.drawing), shift, ctrl, alt))
+                }
+            } else {
+                pilot button = ie_c[i].to_int() % 8
+                pilot pressed = ie_d[i] > 0.5
+                if pressed {
+                    pilot tb = tool_button(button)
+                    pilot starts_pan = space_held and button == 0
+                    if tb >= 0 and cv.drawing < 0 and pressed_on_canvas and not starts_pan {
+                        cv.drawing = button
+                        cv.last_px = px
+                        cv.last_py = py
+                        ed_pointer_down(ed, pointer_event_with(px, py, tb, shift, ctrl, alt))
+                    }
+                } else {
+                    if cv.drawing == button {
+                        cv.drawing = -1
+                        pilot tb = tool_button(button)
+                        if tb >= 0 { ed_pointer_up(ed, pointer_event_with(px, py, tb, shift, ctrl, alt)) }
+                    }
+                }
+            }
+        }
+    }
+    if cv.drawing >= 0 and tool_button(cv.drawing) >= 0 {
+        if key_pressed(KEY_ESCAPE) and is_mods == 0 {
+            cv.drawing = -1
+            ed_cancel_interaction(ed)
+        } else {
+            if not ps_any_down() {
+                -- The release never arrived, e.g. it happened outside the window.
+                pilot tb = tool_button(cv.drawing)
+                cv.drawing = -1
+                ed_pointer_up(ed, pointer_event_with(cv.last_px, cv.last_py, tb, shift, ctrl, alt))
+            }
+        }
+    }
+    -- Something else ended the stroke, such as an undo or a tool change.
+    if not ed_is_interacting(ed) { cv.drawing = -1 }
 }
