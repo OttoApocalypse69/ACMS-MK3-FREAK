@@ -8,11 +8,11 @@
 --     ... widgets on top.content ...
 --     panel_end(root, top)
 use self::fmath::{fadd, fsub, fmul, ffloor}
-use self::emath::{ERect, ALIGN_MIN, ALIGN_CENTER, rect, width, height, inf, intersect, at_least, at_most, eclamp, emax, round_ui, rect_round_ui, sub_margin, add_margin, size_along}
+use self::emath::{ERect, ALIGN_MIN, ALIGN_CENTER, rect, expand, translate, width, height, inf, intersect, at_least, at_most, eclamp, emax, round_ui, rect_round_ui, sub_margin, add_margin, size_along}
 use self::style::{Style, TRANSPARENT, style_clone, apply_menu_style}
-use self::context::{SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, id_with, id_with_word, id_word, mem_find, mem_get_or_insert, md_d, in_down, in_released, in_px, in_py}
-use self::shapes::{SK_INSIDE}
-use self::ui::{Ui, Response, UK_FRAME, UK_TOP_PANEL, UK_BOTTOM_PANEL, UK_LEFT_PANEL, UK_RIGHT_PANEL, UK_CENTRAL_PANEL, UK_MENU, MENU_TAG_NONE, MENU_TAG_BAR, MENU_TAG_MENU, ui_stk, ui_stk_set, ui_child, ui_end, ui_scope_begin, ui_scope_end, ui_horizontal_begin, ub_new, ub_max_rect, ub_layout, ub_id_salt, ub_kind, ub_menu_tag, ub_frame_fill, layout_top_down, layout_left_to_right, ui_available_rect_before_wrap, ui_available_width, ui_expand_to_include_rect, ui_set_clip_rect, ui_set_min_width, ui_set_min_height, ui_set_min_size, ui_set_cursor, ui_allocate_rect, ui_advance_cursor_after_rect, ui_interact, ui_is_rect_visible, ui_style_mut, read_response, rr_found, painter_noop, painter_rect_at, painter_hline, painter_vline}
+use self::context::{en_set_n, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, id_with, id_with_word, id_word, mem_find, mem_get_or_insert, md_d, in_down, in_released, in_px, in_py}
+use self::shapes::{sh_d, sh_rect, SH_HEAD, SK_INSIDE, SK_OUTSIDE}
+use self::ui::{Ui, Painter, pc, painter_skip, Response, UK_FRAME, UK_TOP_PANEL, UK_BOTTOM_PANEL, UK_LEFT_PANEL, UK_RIGHT_PANEL, UK_CENTRAL_PANEL, UK_MENU, MENU_TAG_NONE, MENU_TAG_BAR, MENU_TAG_MENU, ui_stk, ui_stk_set, ui_child, ui_end, ui_scope_begin, ui_scope_end, ui_horizontal_begin, ub_new, ub_max_rect, ub_layout, ub_id_salt, ub_kind, ub_menu_tag, ub_frame_fill, layout_top_down, layout_left_to_right, ui_available_rect_before_wrap, ui_available_width, ui_expand_to_include_rect, ui_set_clip_rect, ui_set_min_width, ui_set_min_height, ui_set_min_size, ui_set_cursor, ui_allocate_rect, ui_advance_cursor_after_rect, ui_interact, ui_is_rect_visible, ui_style_mut, read_response, rr_found, painter_noop, painter_rect_at, painter_hline, painter_vline}
 use self::widgets::{WText, wt, button_new, button_ui}
 
 -- ---------------------------------------------------------------------------
@@ -35,11 +35,54 @@ shape Frame {
     ne: int
     sw: int
     se: int
+    -- Shadow (offset, blur, spread, colour); all 0 / TRANSPARENT = Shadow::NONE.
+    shadow_x: int
+    shadow_y: int
+    shadow_blur: int
+    shadow_spread: int
+    shadow_c: int
 }
 
 -- Frame::new (Frame::NONE).
 task frame_new() -> Frame {
-    give back Frame { in_l: 0.0, in_r: 0.0, in_t: 0.0, in_b: 0.0, out_l: 0.0, out_r: 0.0, out_t: 0.0, out_b: 0.0, fill: TRANSPARENT, stroke_w: 0.0, stroke_c: TRANSPARENT, nw: 0, ne: 0, sw: 0, se: 0 }
+    give back Frame { in_l: 0.0, in_r: 0.0, in_t: 0.0, in_b: 0.0, out_l: 0.0, out_r: 0.0, out_t: 0.0, out_b: 0.0, fill: TRANSPARENT, stroke_w: 0.0, stroke_c: TRANSPARENT, nw: 0, ne: 0, sw: 0, se: 0, shadow_x: 0, shadow_y: 0, shadow_blur: 0, shadow_spread: 0, shadow_c: TRANSPARENT }
+}
+
+-- Frame::popup (and Frame::menu, the same).
+task frame_popup(s: Style) -> Frame {
+    pilot m = s.menu_margin.to_num()
+    pilot f = frame_stroke(frame_fill(frame_radius(frame_inner_margin(frame_new(), m, m), s.menu_corner_radius), s.window_fill), s.window_stroke_w, s.window_stroke_c)
+    f.shadow_x = s.popup_shadow_x
+    f.shadow_y = s.popup_shadow_y
+    f.shadow_blur = s.popup_shadow_blur
+    f.shadow_spread = s.popup_shadow_spread
+    f.shadow_c = s.popup_shadow_color
+    give back f
+}
+
+task frame_has_shadow(f: Frame) -> bool {
+    give back f.shadow_x != 0 or f.shadow_y != 0 or f.shadow_blur != 0 or f.shadow_spread != 0 or f.shadow_c != TRANSPARENT
+}
+
+task sat_u8(x: int) -> int {
+    if x > 255 { give back 255 }
+    give back x
+}
+
+-- Frame::paint into the place `at`: the frame's rect, after its shadow (a Shape::Vec) if any.
+task frame_paint_at(p: Painter, at: int, f: Frame, w: ERect) -> void {
+    if not frame_has_shadow(f) or painter_skip(p) {
+        painter_rect_at(p, at, w, f.nw, f.ne, f.sw, f.se, f.fill, f.stroke_w, f.stroke_c, SK_INSIDE)
+        give back
+    }
+    -- Shadow::as_shape: moved by the offset, grown by the spread, blurred.
+    pilot sp = f.shadow_spread.to_num()
+    pilot r = expand(translate(w, f.shadow_x.to_num(), f.shadow_y.to_num()), sp)
+    pilot start = sh_d.length()
+    sh_rect(p.clip.x0, p.clip.y0, p.clip.x1, p.clip.y1, r.x0, r.y0, r.x1, r.y1, sat_u8(f.nw + f.shadow_spread), sat_u8(f.ne + f.shadow_spread), sat_u8(f.sw + f.shadow_spread), sat_u8(f.se + f.shadow_spread), pc(p, f.shadow_c), 0.0, TRANSPARENT, SK_OUTSIDE)
+    sh_d[start + SH_HEAD + 13] = f.shadow_blur.to_num()
+    sh_rect(p.clip.x0, p.clip.y0, p.clip.x1, p.clip.y1, w.x0, w.y0, w.x1, w.y1, f.nw, f.ne, f.sw, f.se, pc(p, f.fill), f.stroke_w, pc(p, f.stroke_c), SK_INSIDE)
+    en_set_n(at, start, 2)
 }
 
 task frame_inner_margin(f: Frame, x: num, y: num) -> Frame {
@@ -137,9 +180,7 @@ task frame_end(u: Ui, fp: FramePrep) -> Response {
     pilot f = fp.frame
     pilot content = fp.content.min_rect
     pilot w = frame_widget_rect(f, content)
-    if ui_is_rect_visible(u, w) {
-        painter_rect_at(u.painter, fp.bg, w, f.nw, f.ne, f.sw, f.se, f.fill, f.stroke_w, f.stroke_c, SK_INSIDE)
-    }
+    if ui_is_rect_visible(u, w) { frame_paint_at(u.painter, fp.bg, f, w) }
     ui_stk_set(u)
     pilot resp = ui_allocate_rect(u, frame_outer_rect(f, content), SENSE_HOVER)
     ui_end(fp.content)
@@ -257,7 +298,7 @@ task side_kind(side: int) -> int {
 task panel_resolve_frame(pn: Panel, s: Style) -> Frame {
     pilot mut f = frame_side_top_panel(s)
     if pn.has_frame {
-        f = Frame { in_l: pn.frame.in_l, in_r: pn.frame.in_r, in_t: pn.frame.in_t, in_b: pn.frame.in_b, out_l: pn.frame.out_l, out_r: pn.frame.out_r, out_t: pn.frame.out_t, out_b: pn.frame.out_b, fill: pn.frame.fill, stroke_w: pn.frame.stroke_w, stroke_c: pn.frame.stroke_c, nw: pn.frame.nw, ne: pn.frame.ne, sw: pn.frame.sw, se: pn.frame.se }
+        f = Frame { in_l: pn.frame.in_l, in_r: pn.frame.in_r, in_t: pn.frame.in_t, in_b: pn.frame.in_b, out_l: pn.frame.out_l, out_r: pn.frame.out_r, out_t: pn.frame.out_t, out_b: pn.frame.out_b, fill: pn.frame.fill, stroke_w: pn.frame.stroke_w, stroke_c: pn.frame.stroke_c, nw: pn.frame.nw, ne: pn.frame.ne, sw: pn.frame.sw, se: pn.frame.se, shadow_x: pn.frame.shadow_x, shadow_y: pn.frame.shadow_y, shadow_blur: pn.frame.shadow_blur, shadow_spread: pn.frame.shadow_spread, shadow_c: pn.frame.shadow_c }
     }
     if pn.show_separator_line {
         pilot w = round_ui_i8(s.w_noninteractive.bg_stroke_w)
