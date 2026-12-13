@@ -84,6 +84,9 @@ canvas = "src/app/canvas.fk"
 layers = "src/app/layers.fk"
 shapecmp = "src/app/shapecmp.fk"
 app = "src/app/app.fk"
+gl = "src/gpu/gl.fk"
+glx = "src/gpu/glx.fk"
+gpaint = "src/gpu/gpaint.fk"
 
 [tests]
 heap = "tests/heap_test.fk"

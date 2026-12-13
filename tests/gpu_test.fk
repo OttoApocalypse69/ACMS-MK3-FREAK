@@ -1,0 +1,76 @@
+-- The new-sprite screen drawn by the GPU painter (acms::gpaint, OpenGL from FREAK) in a
+-- real X11 window, against the Rust frame the rasterizer test uses (soft8.png).
+--
+-- Needs an X display with GLX (CI and the cloud use Xvfb + Mesa). Without DISPLAY it says
+-- so and checks nothing.
+use std::test::{test_assert, test_assert_int}
+use self::atlas::{TF_TWO_COVERAGE, at_new}
+use self::font::{fn_forget_allocations}
+use self::editor::{ed_add_tool}
+use self::tools::{tool_custom}
+use self::image::{img_get}
+use self::iofile::{io_read_file}
+use self::png::{png_decode}
+use self::app::{app_ed, app_init, app_frame, app_file_new}
+use self::gl::{gl_renderer}
+use self::glx::{gw_open, gw_close, gw_swap, gw_error}
+use self::gpaint::{gp_tessellate, gp_upload_textures, gp_paint, gp_read, gp_pixel, gp_draws}
+
+pilot DOC = "tests/samples/screens/doc/"
+pilot W = 1280
+pilot H = 800
+
+task channel_gap(a: int, b: int, shift: int) -> int {
+    pilot d = ((a >> shift) & 255) - ((b >> shift) & 255)
+    if d < 0 { give back 0 - d }
+    give back d
+}
+
+task the_new_sprite_screen_draws_on_the_gpu() -> void {
+    if process::env("DISPLAY") == "" {
+        say "no DISPLAY: GPU test skipped"
+        give back
+    }
+    at_new(2048, 32, TF_TWO_COVERAGE)
+    fn_forget_allocations()
+    app_init()
+    ed_add_tool(app_ed, tool_custom("spray", "Spray", true))
+    app_file_new(64, 64)
+    for each i in 0..12 { app_frame(i.to_num() / 60.0) }
+
+    test_assert("window: " + gw_error, gw_open(W, H, "ACMS GPU test"))
+    say "renderer: " + gl_renderer()
+    gp_tessellate(1.0)
+    gp_upload_textures()
+    gp_paint(W, H, 1.0, 0x000000FF)
+    gp_read(W, H)
+    gw_swap()
+
+    pilot shot = png_decode(io_read_file(DOC + "soft8.png"))
+    pilot mut same = 0
+    pilot mut close = 0
+    pilot mut worst = 0
+    for each y in 0..H {
+        for each x in 0..W {
+            pilot a = gp_pixel(x, y) | 255
+            pilot b = img_get(shot, x, y) | 255
+            if a == b { same = same + 1 }
+            pilot mut gap = channel_gap(a, b, 24)
+            pilot g2 = channel_gap(a, b, 16)
+            pilot g3 = channel_gap(a, b, 8)
+            if g2 > gap { gap = g2 }
+            if g3 > gap { gap = g3 }
+            if gap <= 2 { close = close + 1 }
+            if gap > worst { worst = gap }
+        }
+    }
+    say "draw calls: {gp_draws}"
+    say "GPU frame vs Rust: {same} identical, {close} within 2 levels, worst gap {worst} (of {W * H})"
+    gw_close()
+    -- Same pixels, give or take the dither noise GL 1.1 cannot add.
+    test_assert("at least 99.5% within 2 levels", close * 1000 >= W * H * 995)
+}
+
+task main() {
+    the_new_sprite_screen_draws_on_the_gpu()
+}
