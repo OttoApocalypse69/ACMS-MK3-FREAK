@@ -1,0 +1,656 @@
+-- acms::popup: egui's Area, Popup and Tooltip (egui 0.36.2 containers/area.rs,
+-- containers/popup.rs, containers/tooltip.rs; emath rect_align.rs), without closures.
+--
+-- Each has a begin call that gives back whether it shows and an end call:
+--
+--     if popup_begin(ui, p) {
+--         pilot c = popup_ui()
+--         ... widgets on c ...
+--         popup_end(ui)
+--     }
+--
+--     on_hover_text(ui, response, "What this does")
+--
+-- The open popups sit on a stack (pp_stack), so a popup may open inside another.
+use self::fmath::{f32r, fadd, fsub, fmul, fdiv, round_to_pixels}
+use self::emath::{ERect, ALIGN_MIN, ALIGN_CENTER, ALIGN_MAX, rect, rect_from_min_size, rect_round_ui, width, height, contains, contains_rect, union, intersect, at_least, at_most, round_ui, anchor_size, align_sign, remap_clamp, inf}
+use self::style::{Style}
+use self::input::{ps_has_latest, ps_latest_x, ps_latest_y, ps_last_click_time, ps_last_move_time, ps_velocity_x, ps_velocity_y, ps_moved_too_much, ps_any_down, ps_any_pressed, ps_has_interact, ps_interact_x, ps_interact_y, ws_last_event, ws_is_scrolling}
+use self::context::{ORDER_MIDDLE, ORDER_FOREGROUND, ORDER_TOOLTIP, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, id_with, id_with_word, layer, layer_find, layer_move_to_top, layer_id_at, area_set, area_visible_last_frame, rect_contains_pointer, screen_rect, in_time, in_ppp, pw_id, pw_layer, pw_sense, pw_enabled, pl_set_tooltip, pl_add_popup, ppl_tooltip_of, ppl_popups_of, wtt_find, wtt_x0, wtt_y0, wtt_x1, wtt_y1, wtt_count, wtt_set}
+use self::ui::{Ui, Layout, Response, UK_POPUP, UK_TOOLTIP, UK_MENU, layout_top_down, ui_new, ui_end, ui_stk_set, ui_set_clip_rect, ui_multiply_opacity, ui_style_mut, ui_set_max_width, ub_new, ub_layer, ub_max_rect, ub_layout, ub_kind, create_widget, read_response, rr_found, sense_interactive, global_style}
+use self::containers::{FramePrep, frame_popup, frame_begin, frame_end}
+use self::widgets::{wt, label}
+
+-- ---------------------------------------------------------------------------
+-- RectAlign: parent and child Align2, packed as px + 3 py + 9 cx + 27 cy.
+
+pilot RA_TOP_START = 54
+pilot RA_TOP = 64
+pilot RA_TOP_END = 74
+pilot RA_RIGHT_START = 2
+pilot RA_RIGHT = 32
+pilot RA_RIGHT_END = 62
+pilot RA_BOTTOM_END = 26
+pilot RA_BOTTOM = 16
+pilot RA_BOTTOM_START = 6
+pilot RA_LEFT_END = 78
+pilot RA_LEFT = 48
+pilot RA_LEFT_START = 18
+
+task ra_px(a: int) -> int {
+    give back a % 3
+}
+
+task ra_py(a: int) -> int {
+    give back a / 3 % 3
+}
+
+task ra_cx(a: int) -> int {
+    give back a / 9 % 3
+}
+
+task ra_cy(a: int) -> int {
+    give back a / 27 % 3
+}
+
+task ra_make(px: int, py: int, cx: int, cy: int) -> int {
+    give back px + 3 * py + 9 * cx + 27 * cy
+}
+
+task flip_align(a: int) -> int {
+    give back 2 - a
+}
+
+task ra_flip_x(a: int) -> int {
+    give back ra_make(flip_align(ra_px(a)), ra_py(a), flip_align(ra_cx(a)), ra_cy(a))
+}
+
+task ra_flip_y(a: int) -> int {
+    give back ra_make(ra_px(a), flip_align(ra_py(a)), ra_cx(a), flip_align(ra_cy(a)))
+}
+
+task ra_flip(a: int) -> int {
+    give back ra_flip_x(ra_flip_y(a))
+}
+
+-- RectAlign::anchor: the point of the parent rect the child hangs from, moved by the gap.
+pilot mut ra_ax = 0.0
+pilot mut ra_ay = 0.0
+
+task align_pos(a: int, lo: num, hi: num) -> num {
+    if a == ALIGN_MIN { give back lo }
+    if a == ALIGN_MAX { give back hi }
+    give back fdiv(fadd(lo, hi), 2.0)
+}
+
+task ra_anchor(a: int, parent: ERect, gap: num) -> void {
+    pilot mut gx = 0.0 - align_sign(ra_cx(a))
+    pilot mut gy = 0.0 - align_sign(ra_cy(a))
+    if a == RA_TOP_START or a == RA_TOP_END or a == RA_BOTTOM_START or a == RA_BOTTOM_END { gx = 0.0 }
+    if a == RA_LEFT_START or a == RA_LEFT_END or a == RA_RIGHT_START or a == RA_RIGHT_END { gy = 0.0 }
+    ra_ax = fadd(align_pos(ra_px(a), parent.x0, parent.x1), fmul(gx, gap))
+    ra_ay = fadd(align_pos(ra_py(a), parent.y0, parent.y1), fmul(gy, gap))
+}
+
+-- RectAlign::align_rect.
+task ra_align_rect(a: int, parent: ERect, w: num, h: num, gap: num) -> ERect {
+    ra_anchor(a, parent, gap)
+    give back anchor_size(ra_cx(a), ra_cy(a), ra_ax, ra_ay, w, h)
+}
+
+-- RectAlign::MENU_ALIGNS.
+task menu_align(i: int) -> int {
+    if i == 0 { give back RA_BOTTOM_START }
+    if i == 1 { give back RA_BOTTOM_END }
+    if i == 2 { give back RA_TOP_START }
+    if i == 3 { give back RA_TOP_END }
+    if i == 4 { give back RA_RIGHT_END }
+    if i == 5 { give back RA_RIGHT_START }
+    if i == 6 { give back RA_LEFT_END }
+    if i == 7 { give back RA_LEFT_START }
+    if i == 8 { give back RA_TOP }
+    if i == 9 { give back RA_RIGHT }
+    if i == 10 { give back RA_BOTTOM }
+    give back RA_LEFT
+}
+
+-- RectAlign::find_best_align over the align, its 3 symmetries and the 12 menu aligns.
+task ra_find_best(first: int, content: ERect, parent: ERect, gap: num, w: num, h: num) -> int {
+    pilot mut tries: List<int> = [first, ra_flip_x(first), ra_flip_y(first), ra_flip(first)]
+    for each i in 0..12 { tries.push(menu_align(i)) }
+    for each k in 0..tries.length() {
+        if contains_rect(content, ra_align_rect(tries[k], parent, w, h, gap)) { give back tries[k] }
+    }
+    give back first
+}
+
+-- ---------------------------------------------------------------------------
+-- AreaState (Memory::areas), by area id.
+
+pilot mut as_id: List<int> = []
+pilot mut as_has_pp: List<bool> = []
+pilot mut as_px: List<num> = []
+pilot mut as_py: List<num> = []
+-- Align2 pivot, packed as x + 3 y.
+pilot mut as_pivot: List<int> = []
+pilot mut as_has_size: List<bool> = []
+pilot mut as_w: List<num> = []
+pilot mut as_h: List<num> = []
+pilot mut as_inter: List<bool> = []
+pilot mut as_has_lbv: List<bool> = []
+pilot mut as_lbv: List<num> = []
+
+task as_find(id: int) -> int {
+    for each i in 0..as_id.length() {
+        if as_id[i] == id { give back i }
+    }
+    give back -1
+}
+
+task factor(a: int) -> num {
+    if a == ALIGN_MIN { give back 0.0 }
+    if a == ALIGN_MAX { give back 1.0 }
+    give back 0.5
+}
+
+-- AreaState::rect for a pivot, pivot position and size.
+task state_rect(pivot: int, px: num, py: num, w: num, h: num) -> ERect {
+    pilot x = round_ui(fsub(px, fmul(factor(pivot % 3), w)))
+    pilot y = round_ui(fsub(py, fmul(factor(pivot / 3), h)))
+    give back rect_round_ui(rect_from_min_size(x, y, w, h))
+}
+
+-- ---------------------------------------------------------------------------
+-- Area.
+
+shape AreaOpts {
+    id: int
+    order: int
+    kind: int
+    -- Sense of the area itself; -1 = from movable/interactable.
+    sense: int
+    movable: bool
+    interactable: bool
+    constrain: bool
+    enabled: bool
+    has_new_pos: bool
+    nx: num
+    ny: num
+    pivot: int
+    -- Default size; -1 = Style::spacing.default_area_size.
+    default_w: num
+    default_h: num
+    fade_in: bool
+    layout: Layout
+    sizing_pass: bool
+}
+
+-- Area::new.
+task area_new(id: int) -> AreaOpts {
+    give back AreaOpts { id: id, order: ORDER_MIDDLE, kind: 0, sense: -1, movable: true, interactable: true, constrain: true, enabled: true, has_new_pos: false, nx: 0.0, ny: 0.0, pivot: 0, default_w: -1.0, default_h: -1.0, fade_in: true, layout: layout_top_down(ALIGN_MIN), sizing_pass: false }
+}
+
+-- Area::fixed_pos.
+task area_fixed_pos(a: AreaOpts, x: num, y: num) -> AreaOpts {
+    a.has_new_pos = true
+    a.nx = x
+    a.ny = y
+    a.movable = false
+    give back a
+}
+
+shape AreaPrep {
+    id: int
+    layer: int
+    pivot: int
+    px: num
+    py: num
+    w: num
+    h: num
+    interactable: bool
+    lbv: num
+    sizing_pass: bool
+    constrain: bool
+    constrain_rect: ERect
+    move_resp: Response
+    content: Ui
+}
+
+-- Context::constrain_window_rect_to_area: where the window's left top goes.
+pilot mut cw_x = 0.0
+pilot mut cw_y = 0.0
+
+task constrain_window(window: ERect, area: ERect) -> void {
+    pilot ww = width(window)
+    pilot wh = height(window)
+    pilot mx = at_least(fsub(ww, width(area)), 0.0)
+    pilot my = at_least(fsub(wh, height(area)), 0.0)
+    pilot mut x = window.x0
+    pilot mut y = window.y0
+    x = at_most(x, fsub(fadd(area.x1, mx), ww))
+    x = at_least(x, fsub(area.x0, mx))
+    y = at_most(y, fsub(fadd(area.y1, my), wh))
+    y = at_least(y, fsub(area.y0, my))
+    cw_x = round_ui(x)
+    cw_y = round_ui(y)
+}
+
+-- pointer_pressed_on_area.
+task pointer_pressed_on_area(l: int) -> bool {
+    if not ps_has_interact { give back false }
+    give back ps_any_pressed() and layer_id_at(ps_interact_x, ps_interact_y) == l
+}
+
+-- Area::begin + Prepared::content_ui. `host` is the Ui being built (the area's Ui sits
+-- above it in ui_stk until area_end).
+task area_begin(host: Ui, a: AreaOpts) -> AreaPrep {
+    pilot cr = screen_rect()
+    pilot l = layer(a.order, a.id)
+    pilot slot = as_find(a.id)
+    pilot mut sizing = slot < 0
+    pilot mut has_pp = false
+    pilot mut px = 0.0
+    pilot mut py = 0.0
+    pilot mut has_size = false
+    pilot mut w = 0.0
+    pilot mut h = 0.0
+    pilot mut has_lbv = false
+    pilot mut lbv = 0.0
+    if slot >= 0 {
+        has_pp = as_has_pp[slot]
+        px = as_px[slot]
+        py = as_py[slot]
+        has_size = as_has_size[slot]
+        w = as_w[slot]
+        h = as_h[slot]
+        has_lbv = as_has_lbv[slot]
+        lbv = as_lbv[slot]
+    }
+    if a.sizing_pass {
+        sizing = true
+        has_size = false
+    }
+    pilot pivot = a.pivot
+    if a.has_new_pos {
+        has_pp = true
+        px = a.nx
+        py = a.ny
+    }
+    if not has_pp {
+        -- automatic_area_position with no other windows open.
+        has_pp = true
+        px = fadd(cr.x0, 16.0)
+        py = fadd(cr.y0, 16.0)
+    }
+    if not has_size {
+        sizing = true
+        pilot gs = global_style[0]
+        w = a.default_w
+        h = a.default_h
+        if w < 0.0 { w = gs.default_area_w }
+        if h < 0.0 { h = gs.default_area_h }
+        if a.constrain {
+            w = at_most(w, width(cr))
+            h = at_most(h, height(cr))
+        }
+        has_size = true
+    }
+    pilot interactable = a.interactable and not sizing
+    pilot vlf = area_visible_last_frame(l)
+    if not vlf or not has_lbv { lbv = in_time }
+    -- The area's own widget.
+    pilot mut sense = a.sense
+    if sense < 0 {
+        sense = SENSE_HOVER
+        if a.interactable { sense = SENSE_CLICK }
+        if a.movable { sense = SENSE_DRAG }
+    }
+    pilot r0 = state_rect(pivot, px, py, w, h)
+    pilot mr = create_widget(id_with_word(a.id, "move"), r0, intersect(r0, cr), sense, l, a.enabled)
+    if mr.dragged or mr.clicked or pointer_pressed_on_area(l) or not vlf { layer_move_to_top(l) }
+    -- Constrain, then round the left top to pixels.
+    pilot mut ltx = round_ui(fsub(px, fmul(factor(pivot % 3), w)))
+    pilot mut lty = round_ui(fsub(py, fmul(factor(pivot / 3), h)))
+    if a.constrain {
+        constrain_window(state_rect(pivot, px, py, w, h), cr)
+        ltx = cw_x
+        lty = cw_y
+    }
+    ltx = round_ui(round_to_pixels(ltx, in_ppp))
+    lty = round_ui(round_to_pixels(lty, in_ppp))
+    px = fadd(ltx, fmul(factor(pivot % 3), w))
+    py = fadd(lty, fmul(factor(pivot / 3), h))
+    pilot sr = state_rect(pivot, px, py, w, h)
+    mr.rect = sr
+    mr.interact_rect = sr
+    -- The content Ui.
+    pilot b = ub_kind(ub_layout(ub_max_rect(ub_layer(ub_new(), l), sr), a.layout), a.kind)
+    if not a.enabled { b.disabled = true }
+    if sizing {
+        b.sizing_pass = true
+        b.invisible = true
+    }
+    pilot content = ui_new(host, a.id, b)
+    ui_set_clip_rect(content, cr)
+    if a.fade_in {
+        pilot age = fadd(f32r(in_time - lbv), fdiv(0.01666666753590107, 2.0))
+        pilot o = remap_clamp(age, 0.0, global_style[0].animation_time, 0.0, 1.0)
+        -- easing::quadratic_out.
+        ui_multiply_opacity(content, 0.0 - fmul(o, fsub(o, 2.0)))
+    }
+    give back AreaPrep { id: a.id, layer: l, pivot: pivot, px: px, py: py, w: w, h: h, interactable: interactable, lbv: lbv, sizing_pass: sizing, constrain: a.constrain, constrain_rect: cr, move_resp: mr, content: content }
+}
+
+-- Prepared::end: the area's size is what its content took.
+task area_end(host: Ui, ap: AreaPrep) -> Response {
+    pilot c = ap.content
+    pilot w = width(c.min_rect)
+    pilot h = height(c.min_rect)
+    pilot fr = state_rect(ap.pivot, ap.px, ap.py, w, h)
+    pilot resp = ap.move_resp
+    resp.rect = fr
+    resp.interact_rect = fr
+    pilot mut slot = as_find(ap.id)
+    if slot < 0 {
+        as_id.push(ap.id)
+        as_has_pp.push(true)
+        as_px.push(0.0)
+        as_py.push(0.0)
+        as_pivot.push(0)
+        as_has_size.push(true)
+        as_w.push(0.0)
+        as_h.push(0.0)
+        as_inter.push(false)
+        as_has_lbv.push(true)
+        as_lbv.push(0.0)
+        slot = as_id.length() - 1
+    }
+    as_px[slot] = ap.px
+    as_py[slot] = ap.py
+    as_pivot[slot] = ap.pivot
+    as_w[slot] = w
+    as_h[slot] = h
+    as_inter[slot] = ap.interactable
+    as_lbv[slot] = ap.lbv
+    area_set(ap.layer, fr, ap.interactable)
+    ui_end(c)
+    ui_stk_set(host)
+    give back resp
+}
+
+-- ---------------------------------------------------------------------------
+-- Popup.
+
+pilot PK_POPUP = 0
+pilot PK_TOOLTIP = 1
+pilot PK_MENU = 2
+
+pilot ANCHOR_RECT = 0
+pilot ANCHOR_POINTER = 1
+
+shape PopupOpts {
+    id: int
+    anchor_kind: int
+    anchor: ERect
+    rect_align: int
+    kind: int
+    -- The parent widget's layer.
+    layer: int
+    gap: num
+    -- -1 = no width.
+    width: num
+    sense: int
+    interactable: bool
+    layout: Layout
+}
+
+-- Popup::from_response: below the widget, by its interact rect.
+task popup_from_response(resp: Response) -> PopupOpts {
+    give back PopupOpts { id: id_with_word(resp.id, "popup"), anchor_kind: ANCHOR_RECT, anchor: resp.interact_rect, rect_align: RA_BOTTOM_START, kind: PK_POPUP, layer: resp.layer, gap: 0.0, width: -1.0, sense: SENSE_CLICK, interactable: true, layout: layout_top_down(ALIGN_MIN) }
+}
+
+-- PopupAnchor::rect; pa_found says whether there is one.
+pilot mut pa_found = false
+
+task popup_anchor_rect(p: PopupOpts) -> ERect {
+    pa_found = true
+    if p.anchor_kind == ANCHOR_POINTER {
+        if not ps_has_latest {
+            pa_found = false
+            give back p.anchor
+        }
+        give back rect(ps_latest_x, ps_latest_y, ps_latest_x, ps_latest_y)
+    }
+    give back p.anchor
+}
+
+-- Popup::get_best_align.
+task popup_best_align(p: PopupOpts) -> int {
+    pilot mut w = p.width
+    if w < 0.0 { w = 0.0 }
+    pilot mut h = 0.0
+    pilot slot = as_find(p.id)
+    if slot >= 0 and as_has_size[slot] {
+        w = as_w[slot]
+        h = as_h[slot]
+    }
+    pilot ar = popup_anchor_rect(p)
+    if not pa_found { give back p.rect_align }
+    give back ra_find_best(p.rect_align, screen_rect(), ar, p.gap, w, h)
+}
+
+shape PopupPrep {
+    opts: PopupOpts
+    area: AreaPrep
+    frame: FramePrep
+}
+
+pilot mut pp_stack: List<PopupPrep> = []
+
+-- Popup::show up to the content: true if it shows (finish with popup_end).
+task popup_begin(host: Ui, p: PopupOpts) -> bool {
+    read_response(p.id)
+    pilot was_open_last_frame = rr_found
+    pilot best = popup_best_align(p)
+    if p.kind != PK_TOOLTIP { pl_add_popup(p.layer) }
+    pilot ar = popup_anchor_rect(p)
+    if not pa_found { give back false }
+    ra_anchor(best, ar, p.gap)
+    pilot mut ao = area_fixed_pos(area_new(p.id), ra_ax, ra_ay)
+    ao.order = ORDER_FOREGROUND
+    ao.kind = UK_POPUP
+    if p.kind == PK_TOOLTIP {
+        ao.order = ORDER_TOOLTIP
+        ao.kind = UK_TOOLTIP
+    }
+    if p.kind == PK_MENU { ao.kind = UK_MENU }
+    ao.pivot = ra_cx(best) + 3 * ra_cy(best)
+    ao.sense = p.sense
+    ao.interactable = p.interactable
+    ao.layout = p.layout
+    ao.sizing_pass = not was_open_last_frame
+    if p.width >= 0.0 { ao.default_w = p.width }
+    pilot ap = area_begin(host, ao)
+    pilot fp = frame_begin(ap.content, frame_popup(ap.content.style))
+    pp_stack.push(PopupPrep { opts: p, area: ap, frame: fp })
+    give back true
+}
+
+-- The Ui the open popup's contents go in.
+task popup_ui() -> Ui {
+    give back pp_stack[pp_stack.length() - 1].frame.content
+}
+
+task popup_end(host: Ui) -> Response {
+    pilot pp = pp_stack.pop()
+    frame_end(pp.area.content, pp.frame)
+    give back area_end(host, pp.area)
+}
+
+-- ---------------------------------------------------------------------------
+-- Tooltip.
+
+-- Memory temp data "when_was_a_toolip_last_shown" (-1 = never).
+pilot mut tt_last_shown = -1.0
+pilot mut tt_has_last_shown = false
+
+-- InputState times since an event, in f32; never = infinity.
+task since(t: num) -> num {
+    if t < -100000000.0 { give back inf() }
+    give back f32r(in_time - t)
+}
+
+task seconds_since_last_tooltip() -> num {
+    if not tt_has_last_shown { give back inf() }
+    give back f32r(in_time - tt_last_shown)
+}
+
+-- Tooltip::tooltip_id.
+task tooltip_id(widget: int, count: int) -> int {
+    give back id_with(widget, count)
+}
+
+task next_tooltip_id(widget: int) -> int {
+    pilot i = wtt_find(widget)
+    if i < 0 { give back tooltip_id(widget, 0) }
+    give back tooltip_id(widget, wtt_count[i])
+}
+
+-- Tooltip::had_interactive_widgets: last pass, in the tooltip's layer.
+task had_interactive_widgets(tid: int) -> bool {
+    pilot l = layer_find(ORDER_TOOLTIP, tid)
+    if l < 0 { give back false }
+    for each i in 0..pw_id.length() {
+        if pw_layer[i] == l and pw_enabled[i] and sense_interactive(pw_sense[i]) { give back true }
+    }
+    give back false
+}
+
+task was_tooltip_open_last_frame(widget: int) -> bool {
+    pilot l = layer_find(ORDER_TOOLTIP, tooltip_id(widget, 0))
+    if l < 0 { give back false }
+    give back area_visible_last_frame(l)
+}
+
+task emin3(a: num, b: num, c: num) -> num {
+    pilot mut m = a
+    if b < m { m = b }
+    if c < m { m = c }
+    give back m
+}
+
+-- Tooltip::should_show_tooltip.
+task should_show_tooltip(resp: Response, allow_interactive: bool) -> bool {
+    if ppl_popups_of(resp.layer) > 0 { give back false }
+    pilot gs = global_style[0]
+    pilot delay = gs.tooltip_delay
+    pilot grace = gs.tooltip_grace_time
+    pilot t_scroll = since(ws_last_event)
+    pilot t_click = since(ps_last_click_time)
+    pilot t_move = since(ps_last_move_time)
+    if t_scroll < delay { give back false }
+    pilot ours = was_tooltip_open_last_frame(resp.id)
+    if ours and allow_interactive {
+        pilot tid = next_tooltip_id(resp.id)
+        if had_interactive_widgets(tid) {
+            pilot slot = as_find(tid)
+            if slot >= 0 and ps_has_latest {
+                pilot ar = state_rect(as_pivot[slot], as_px[slot], as_py[slot], as_w[slot], as_h[slot])
+                if contains(ar, ps_latest_x, ps_latest_y) { give back true }
+            }
+        }
+    }
+    if t_click < fadd(t_move, 0.1) { give back false }
+    if ours and ps_has_latest and contains(resp.rect, ps_latest_x, ps_latest_y) { give back true }
+    pilot other = ppl_tooltip_of(resp.layer)
+    if other != -1 and other != resp.id { give back false }
+    if resp.enabled {
+        if not resp.hovered or not ps_has_latest { give back false }
+    } else {
+        if not rect_contains_pointer(resp.layer, resp.rect) { give back false }
+    }
+    pilot recently = seconds_since_last_tooltip() < grace
+    if not recently and not ours {
+        if gs.show_tooltips_only_when_still {
+            pilot still = ps_velocity_x == 0.0 and ps_velocity_y == 0.0
+            if not (still and not ws_is_scrolling()) { give back false }
+        }
+        pilot til = fsub(delay, emin3(t_scroll, t_move, t_click))
+        if 0.0 < til { give back false }
+    }
+    if ps_any_down() and ps_moved_too_much { give back false }
+    give back true
+}
+
+-- The tooltips being built: their widget, the rect around the widget and its earlier
+-- tooltips, and how many it had shown.
+pilot mut tt_widget: List<int> = []
+pilot mut tt_rect: List<ERect> = []
+pilot mut tt_count: List<int> = []
+
+-- Tooltip::for_enabled / for_disabled + show up to the content; finish with tooltip_end.
+task tooltip_begin(host: Ui, resp: Response, for_disabled: bool) -> bool {
+    pilot mut open = resp.enabled
+    if for_disabled { open = not resp.enabled }
+    if not open { give back false }
+    if not should_show_tooltip(resp, true) { give back false }
+    pl_set_tooltip(resp.layer, resp.id)
+    pilot mut bounding = resp.interact_rect
+    pilot mut count = 0
+    pilot i = wtt_find(resp.id)
+    if i >= 0 {
+        bounding = rect(wtt_x0[i], wtt_y0[i], wtt_x1[i], wtt_y1[i])
+        count = wtt_count[i]
+    }
+    pilot tid = tooltip_id(resp.id, count)
+    pilot p = popup_from_response(resp)
+    p.id = tid
+    p.anchor = bounding
+    p.kind = PK_TOOLTIP
+    p.gap = 4.0
+    p.width = global_style[0].tooltip_width
+    p.sense = SENSE_HOVER
+    p.interactable = had_interactive_widgets(tid)
+    if not popup_begin(host, p) { give back false }
+    tt_widget.push(resp.id)
+    tt_rect.push(bounding)
+    tt_count.push(count)
+    pilot ts = ui_style_mut(popup_ui())
+    ts.selectable_labels = false
+    give back true
+}
+
+task tooltip_ui() -> Ui {
+    give back popup_ui()
+}
+
+task tooltip_end(host: Ui) -> Response {
+    pilot r = popup_end(host)
+    pilot widget = tt_widget.pop()
+    pilot bounding = tt_rect.pop()
+    pilot count = tt_count.pop()
+    wtt_set(widget, union(bounding, r.rect), count + 1)
+    tt_last_shown = in_time
+    tt_has_last_shown = true
+    give back r
+}
+
+-- Response::on_hover_text.
+task on_hover_text(host: Ui, resp: Response, text: word) -> void {
+    if tooltip_begin(host, resp, false) {
+        pilot c = tooltip_ui()
+        ui_set_max_width(c, c.style.tooltip_width)
+        label(c, wt(text))
+        tooltip_end(host)
+    }
+}
+
+-- Response::on_disabled_hover_text.
+task on_disabled_hover_text(host: Ui, resp: Response, text: word) -> void {
+    if tooltip_begin(host, resp, true) {
+        pilot c = tooltip_ui()
+        ui_set_max_width(c, c.style.tooltip_width)
+        label(c, wt(text))
+        tooltip_end(host)
+    }
+}
