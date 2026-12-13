@@ -1,0 +1,305 @@
+-- acms::palfile: palette files. Port of acms-io/src/palette.rs: GIMP .gpl, plain .hex
+-- lists, JASC .pal, and the colours of a PNG.
+--
+-- Text is read byte by byte: a line ends at \n, and spaces, tabs, \r, \v and \f around it
+-- are trimmed (Rust's str::trim also trims other Unicode spaces, which no palette program
+-- writes).
+use self::color::{rgb, color_r, color_g, color_b, color_from_hex}
+use self::palette::{MAX_PALETTE_COLORS, pal_new, pal_push, pal_len, pal_color, pal_has_name, pal_name, pal_free, pal_from_image, pal_last_more}
+use self::table::{wt_new}
+use self::image::{img_free}
+use self::iofile::{io_status, io_invalid, io_unsupported, io_read_file, io_read_file_limited, io_write_atomically, io_file_name}
+use self::png::{png_decode}
+
+-- The text formats a palette can be read from and written to.
+-- GIMP palette: a header, then `R G B name` lines.
+pilot PALETTE_GPL = 0
+-- One `RRGGBB` per line, as Lospec exports them.
+pilot PALETTE_HEX = 1
+-- JASC / Paint Shop Pro: a header with the count, then `R G B` lines.
+pilot PALETTE_PAL = 2
+
+-- Most bytes a palette file in text may have: far more than 256 colours ever take.
+pilot MAX_PALETTE_FILE_BYTES = 1048576
+
+task palette_format_extension(format: int) -> word {
+    if format == PALETTE_HEX { give back "hex" }
+    if format == PALETTE_PAL { give back "pal" }
+    give back "gpl"
+}
+
+-- The extension of a path's file name, in lower case; "" if it has none. Like Rust's
+-- Path::extension, a name that only starts with a dot has none.
+task pf_extension(path: word) -> word {
+    pilot name = io_file_name(path)
+    pilot mut dot = -1
+    for each i in 0..name.byte_length() {
+        if name.byte_at(i) == 46 { dot = i }
+    }
+    if dot <= 0 { give back "" }
+    pilot b = ByteBuffer::new()
+    for each i in (dot + 1)..name.byte_length() {
+        pilot c = name.byte_at(i)
+        if c >= 65 and c <= 90 { b.write_byte(c + 32) } else { b.write_byte(c) }
+    }
+    pilot ext = b.to_word()
+    b.release()
+    give back ext
+}
+
+-- The file name without its extension, like Rust's Path::file_stem.
+task pf_stem(path: word) -> word {
+    pilot name = io_file_name(path)
+    pilot mut dot = -1
+    for each i in 0..name.byte_length() {
+        if name.byte_at(i) == 46 { dot = i }
+    }
+    if dot <= 0 { give back name }
+    pilot b = ByteBuffer::new()
+    b.write_word(name)
+    pilot cut = b.slice(0, dot)
+    pilot stem = cut.to_word()
+    cut.release()
+    b.release()
+    give back stem
+}
+
+-- The format a path's extension names, or -1.
+task palette_format_from_path(path: word) -> int {
+    pilot ext = pf_extension(path)
+    for each format in 0..3 {
+        if palette_format_extension(format) == ext { give back format }
+    }
+    give back -1
+}
+
+task pf_invalid(line: int, what: word) -> int {
+    give back io_invalid("line {line}: {what}")
+}
+
+task pf_too_many() -> int {
+    give back io_unsupported("the palette has more than {MAX_PALETTE_COLORS} colours; at most {MAX_PALETTE_COLORS} can be imported")
+}
+
+task pf_space(c: int) -> bool {
+    give back c == 32 or c == 9 or c == 13 or c == 10 or c == 11 or c == 12
+}
+
+task pf_digit(c: int) -> bool {
+    give back c >= 48 and c <= 57
+}
+
+-- Where the text after the last pf_rgb's three numbers starts.
+pilot mut pf_rest = 0
+
+-- Three whole numbers from 0 to 255 at the start of text[from..to], as an opaque colour;
+-- -1 if they are not there.
+task pf_rgb(text: ByteBuffer, from: int, to: int) -> int {
+    pilot mut p = from
+    while p < to and pf_space(text.byte_at(p)) { p = p + 1 }
+    pilot mut channels = [0, 0, 0]
+    for each ch in 0..3 {
+        pilot start = p
+        pilot mut value = 0
+        while p < to and pf_digit(text.byte_at(p)) {
+            if value <= 255 { value = value * 10 + text.byte_at(p) - 48 }
+            p = p + 1
+        }
+        if p == start or value > 255 { give back -1 }
+        channels[ch] = value
+        while p < to and pf_space(text.byte_at(p)) { p = p + 1 }
+    }
+    pf_rest = p
+    give back rgb(channels[0], channels[1], channels[2])
+}
+
+task pf_word(text: ByteBuffer, from: int, to: int) -> word {
+    pilot part = text.slice(from, to - from)
+    pilot w = part.to_word()
+    part.release()
+    give back w
+}
+
+-- Adds a colour (the name handle is taken over), refusing the first one more than a
+-- palette can hold: 0 or -IOE_UNSUPPORTED.
+task pf_add(p: int, c: int, name: int) -> int {
+    if pal_len(p) >= MAX_PALETTE_COLORS { give back pf_too_many() }
+    pal_push(p, c, name)
+    give back 0
+}
+
+-- Reads a palette from the text of a palette file: the palette, or -IOE_*. More than
+-- MAX_PALETTE_COLORS colours is an error rather than a silent cut.
+task parse_palette(text: ByteBuffer, format: int) -> int {
+    io_status = 0
+    pilot n = text.length()
+    pilot mut pos = 0
+    if n >= 3 and text.byte_at(0) == 239 and text.byte_at(1) == 187 and text.byte_at(2) == 191 { pos = 3 }
+    pilot p = pal_new()
+    pilot mut index = 0
+    pilot mut expected = -1
+    pilot mut code = 0
+    while pos < n and code == 0 {
+        pilot mut end = pos
+        while end < n and text.byte_at(end) != 10 { end = end + 1 }
+        pilot mut a = pos
+        pilot mut b = end
+        while a < b and pf_space(text.byte_at(a)) { a = a + 1 }
+        while b > a and pf_space(text.byte_at(b - 1)) { b = b - 1 }
+        pilot line = pf_word(text, a, b)
+        pilot number = index + 1
+        if format == PALETTE_GPL {
+            if index == 0 {
+                if line != "GIMP Palette" { code = pf_invalid(1, "a GIMP palette starts with `GIMP Palette`") }
+            } else if not (line == "" or line.starts_with("#") or line.starts_with("Name:") or line.starts_with("Columns:") or line.starts_with("Channels:")) {
+                pilot c = pf_rgb(text, a, b)
+                if c < 0 {
+                    code = pf_invalid(number, "expected `R G B name`")
+                } else {
+                    pilot name = pf_word(text, pf_rest, b)
+                    if name != "" and name != "Untitled" { code = pf_add(p, c, wt_new(name)) } else { code = pf_add(p, c, 0) }
+                }
+            }
+        } else if format == PALETTE_HEX {
+            if not (line == "" or line.starts_with(";") or line.starts_with("//")) {
+                pilot c = color_from_hex(line)
+                if c < 0 { code = pf_invalid(number, "expected a colour like `FF8800`") } else { code = pf_add(p, c, 0) }
+            }
+        } else {
+            if index == 0 {
+                if line != "JASC-PAL" { code = pf_invalid(1, "a JASC palette starts with `JASC-PAL`") }
+            } else if index == 2 {
+                pilot mut count = 0
+                pilot mut digits = line.byte_length() > 0
+                for each i in 0..line.byte_length() {
+                    if pf_digit(line.byte_at(i)) {
+                        if count <= MAX_PALETTE_COLORS { count = count * 10 + line.byte_at(i) - 48 }
+                    } else {
+                        digits = false
+                    }
+                }
+                if not digits {
+                    code = pf_invalid(3, "expected the number of colours")
+                } else if count > MAX_PALETTE_COLORS {
+                    code = pf_too_many()
+                } else {
+                    expected = count
+                }
+            } else if index > 2 and line != "" {
+                pilot c = pf_rgb(text, a, b)
+                if c < 0 { code = pf_invalid(number, "expected `R G B`") } else { code = pf_add(p, c, 0) }
+            }
+        }
+        index = index + 1
+        pos = end + 1
+    }
+    if code == 0 and format == PALETTE_PAL {
+        pilot found = pal_len(p)
+        if expected < 0 {
+            code = pf_invalid(3, "the number of colours is missing")
+        } else if expected != found {
+            code = io_invalid("the header promises {expected} colours but there are {found}")
+        }
+    }
+    if code == 0 and pal_len(p) == 0 { code = io_invalid("there are no colours in it") }
+    if code < 0 {
+        pal_free(p)
+        give back code
+    }
+    give back p
+}
+
+task pf_pad3(v: int) -> word {
+    if v < 10 { give back "  {v}" }
+    if v < 100 { give back " {v}" }
+    give back "{v}"
+}
+
+task pf_hex2(v: int) -> word {
+    pilot digits = "0123456789abcdef"
+    give back digits.substring((v >> 4) & 15, 1) + digits.substring(v & 15, 1)
+}
+
+-- Writes a palette as the text of a palette file. None of the formats can hold
+-- transparency or ramps: colours are written opaque, and ramps are left out.
+task format_palette(p: int, format: int, name: word) -> word {
+    pilot n = pal_len(p)
+    pilot mut out = ""
+    if format == PALETTE_GPL {
+        pilot mut columns = n
+        if columns < 1 { columns = 1 }
+        if columns > 16 { columns = 16 }
+        out = "GIMP Palette\nName: {name}\nColumns: {columns}\n#\n"
+        for each i in 0..n {
+            pilot c = pal_color(p, i)
+            pilot mut label = "Untitled"
+            if pal_has_name(p, i) { label = pal_name(p, i) }
+            out = out + pf_pad3(color_r(c)) + " " + pf_pad3(color_g(c)) + " " + pf_pad3(color_b(c)) + "\t" + label + "\n"
+        }
+    } else if format == PALETTE_HEX {
+        for each i in 0..n {
+            pilot c = pal_color(p, i)
+            out = out + pf_hex2(color_r(c)) + pf_hex2(color_g(c)) + pf_hex2(color_b(c)) + "\n"
+        }
+    } else {
+        out = "JASC-PAL\n0100\n{n}\n"
+        for each i in 0..n {
+            pilot c = pal_color(p, i)
+            pilot r = color_r(c)
+            pilot g = color_g(c)
+            pilot b = color_b(c)
+            out = out + "{r} {g} {b}\n"
+        }
+    }
+    give back out
+}
+
+-- Whether the last load_palette took a picture with more colours than a palette holds
+-- (only the first MAX_PALETTE_COLORS were taken).
+pilot mut palfile_truncated = false
+
+-- Reads a palette from a .gpl, .hex or .pal file, or takes the colours of a .png: the
+-- palette, or -IOE_*.
+task load_palette(path: word) -> int {
+    palfile_truncated = false
+    if pf_extension(path) == "png" {
+        pilot bytes = io_read_file(path)
+        if io_status < 0 {
+            bytes.release()
+            give back io_status
+        }
+        pilot img = png_decode(bytes)
+        bytes.release()
+        if io_status < 0 { give back io_status }
+        pilot p = pal_from_image(img)
+        palfile_truncated = pal_last_more
+        img_free(img)
+        if pal_len(p) == 0 {
+            pal_free(p)
+            give back io_invalid("the picture is empty")
+        }
+        give back p
+    }
+    pilot format = palette_format_from_path(path)
+    if format < 0 { give back io_unsupported("palettes are read from .gpl, .hex, .pal and .png files") }
+    pilot bytes = io_read_file_limited(path, MAX_PALETTE_FILE_BYTES)
+    if io_status < 0 {
+        bytes.release()
+        give back io_status
+    }
+    pilot p = parse_palette(bytes, format)
+    bytes.release()
+    give back p
+}
+
+-- Writes a palette to a .gpl, .hex or .pal file, chosen by the file's extension: 0 or
+-- -IOE_*.
+task save_palette(p: int, path: word) -> int {
+    pilot format = palette_format_from_path(path)
+    if format < 0 { give back io_unsupported("palettes are written as .gpl, .hex or .pal files") }
+    pilot bytes = ByteBuffer::new()
+    bytes.write_word(format_palette(p, format, pf_stem(path)))
+    pilot r = io_write_atomically(path, bytes)
+    bytes.release()
+    give back r
+}
