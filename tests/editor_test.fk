@@ -1,0 +1,532 @@
+-- Port of the tests in acms-core/src/editor.rs.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::heap::{hp_get, hp_len, hp_push, hp_free, hp_with_capacity}
+use self::geom::{Rect, rect, rect_text, rect_is_empty}
+use self::color::{COLOR_TRANSPARENT, COLOR_BLACK, color_a}
+use self::image::{img_new, img_set, img_free}
+use self::pattern::{pattern_of, PATTERN_CHECKER}
+use self::layer::{SYM_HORIZONTAL, SYM_BOTH, slot, props_set_image, props_set_visible, props_opacity, props_blend, props_alpha_lock}
+use self::palette::{pal_from_colors, pal_push_ramp}
+use self::sprite::{SE_NOT_AN_IMAGE_LAYER, SE_LAYER_LOCKED, SE_LAYER_HIDDEN, sp_err_a, sprite_new, sprite_clone, sprite_free, sprite_equal, sprite_pixel, sprite_cel, sprite_cel_count}
+use self::document::{doc_new, doc_sprite, doc_begin, doc_end, doc_undo, doc_redo, doc_history_len, doc_history_name, doc_set_active_layer, doc_set_active_frame, doc_set_symmetry, doc_layer_props, tx_add_layer, tx_add_frame, tx_update_layer, tx_set_palette}
+use self::strokebuf::{sb_get}
+use self::stroke::{BRUSH_SQUARE, brush_new, brush_custom, stroke_buffer}
+use self::tool::{PointerEvent, BUTTON_PRIMARY, BUTTON_SECONDARY, INK_KIND_SIMPLE, INK_KIND_DITHER, INK_KIND_SHADE, OPT_INK, OPT_PIXEL_PERFECT, OPT_TILED, pointer_event, opt_set, opt_set_pattern}
+use self::tools::{tool_custom}
+use self::editor::{ed_new, ed_set_document, ed_add_document, ed_document, ed_document_mut, ed_generation, ed_primary, ed_secondary, ed_set_primary, ed_set_secondary, ed_set_brush, ed_options, ed_tool_count, ed_tool_id, ed_active_tool, ed_add_tool, ed_remove_tool, ed_set_active_tool, ed_pointer_down, ed_pointer_move, ed_pointer_up, ed_cancel_interaction, ed_is_interacting, ed_take_damage, ed_draw_block, ed_overlay}
+
+pilot RED = 0xFF0000FF
+pilot GREEN = 0x00FF00FF
+pilot BLUE = 0x0000FFFF
+pilot L1 = 1
+
+task check_rect(label: word, want: Rect, actual: Rect) -> void {
+    test_assert_word(label, rect_text(want), rect_text(actual))
+}
+
+task editor() -> int {
+    pilot ed = ed_new()
+    ed_set_document(ed, doc_new(sprite_new(16, 16)))
+    ed_set_primary(ed, RED)
+    ed_set_secondary(ed, GREEN)
+    give back ed
+}
+
+task large_editor(size: int) -> int {
+    pilot ed = ed_new()
+    ed_add_document(ed, doc_new(sprite_new(size, size)))
+    ed_set_primary(ed, RED)
+    ed_set_secondary(ed, GREEN)
+    give back ed
+}
+
+task at(x: int, y: int, button: int) -> PointerEvent {
+    give back pointer_event(x, y, button)
+}
+
+-- Drags through the (x, y) pairs of `path` with `button`.
+task drag(ed: int, button: int, path: List<int>) -> void {
+    pilot n = path.length()
+    ed_pointer_down(ed, at(path[0], path[1], button))
+    pilot mut k = 2
+    while k + 1 < n {
+        ed_pointer_move(ed, at(path[k], path[k + 1], button))
+        k = k + 2
+    }
+    ed_pointer_up(ed, at(path[n - 2], path[n - 1], button))
+}
+
+task sprite(ed: int) -> int {
+    give back doc_sprite(ed_document(ed))
+}
+
+task pixel(ed: int, x: int, y: int) -> int {
+    give back sprite_pixel(sprite(ed), L1, 0, x, y)
+}
+
+task pixel_on(ed: int, layer: int, x: int, y: int) -> int {
+    give back sprite_pixel(sprite(ed), layer, 0, x, y)
+}
+
+task history(ed: int) -> word {
+    pilot d = ed_document(ed)
+    pilot mut text = ""
+    for each i in 0..doc_history_len(d) {
+        if i > 0 { text = text + "|" }
+        text = text + doc_history_name(d, i)
+    }
+    give back text
+}
+
+task steps(ed: int) -> int {
+    give back doc_history_len(ed_document(ed))
+}
+
+task built_in_tools_are_registered_and_pencil_is_active() -> void {
+    pilot ed = ed_new()
+    pilot mut ids = ""
+    for each i in 0..ed_tool_count(ed) {
+        if i > 0 { ids = ids + "," }
+        ids = ids + ed_tool_id(ed, i)
+    }
+    test_assert_word("ids", "pencil,eraser,eyedropper,line,rectangle,ellipse,bucket,gradient,move,select_rectangle,lasso,magic_wand,tile_stamp,slice", ids)
+    test_assert_word("active", "pencil", ed_active_tool(ed))
+}
+
+task pencil_draws_with_primary_or_secondary_colour_as_one_undo_step() -> void {
+    pilot ed = editor()
+    drag(ed, BUTTON_PRIMARY, [1, 1, 5, 1])
+    drag(ed, BUTTON_SECONDARY, [1, 3, 5, 3])
+    test_assert_int("primary", RED, pixel(ed, 3, 1))
+    test_assert_int("secondary", GREEN, pixel(ed, 3, 3))
+    test_assert_word("history", "Pencil|Pencil", history(ed))
+}
+
+task the_stroke_is_only_a_preview_until_the_button_is_released() -> void {
+    pilot ed = editor()
+    ed_pointer_down(ed, at(2, 2, BUTTON_PRIMARY))
+    ed_pointer_move(ed, at(6, 2, BUTTON_PRIMARY))
+    test_assert_int("not yet", COLOR_TRANSPARENT, pixel(ed, 4, 2))
+    test_assert_int("previewed", RED, sb_get(stroke_buffer(ed_overlay(ed)), 4, 2))
+    test_assert("interacting", ed_is_interacting(ed))
+
+    ed_pointer_up(ed, at(6, 2, BUTTON_PRIMARY))
+    test_assert_int("drawn", RED, pixel(ed, 4, 2))
+    test_assert_int("no overlay", 0, ed_overlay(ed))
+    test_assert("done", not ed_is_interacting(ed))
+}
+
+task eraser_erases_with_the_brush_size() -> void {
+    pilot ed = editor()
+    ed_set_brush(ed, brush_new(BRUSH_SQUARE, 16))
+    drag(ed, BUTTON_PRIMARY, [8, 8])
+    test_assert_int("filled", RED, pixel(ed, 0, 0))
+
+    test_assert("eraser", ed_set_active_tool(ed, "eraser"))
+    ed_set_brush(ed, brush_new(BRUSH_SQUARE, 2))
+    drag(ed, BUTTON_PRIMARY, [1, 1, 14, 1])
+    test_assert_int("erased 1", COLOR_TRANSPARENT, pixel(ed, 7, 0))
+    test_assert_int("erased 2", COLOR_TRANSPARENT, pixel(ed, 7, 1))
+    test_assert_int("kept below", RED, pixel(ed, 7, 2))
+    test_assert_int("kept right", RED, pixel(ed, 15, 0))
+    test_assert_word("history", "Pencil|Eraser", history(ed))
+}
+
+task eyedropper_picks_into_either_colour_and_ignores_empty_pixels() -> void {
+    pilot ed = editor()
+    drag(ed, BUTTON_PRIMARY, [1, 1])
+    drag(ed, BUTTON_SECONDARY, [3, 1])
+    ed_set_primary(ed, COLOR_BLACK)
+    ed_set_secondary(ed, COLOR_BLACK)
+
+    test_assert("eyedropper", ed_set_active_tool(ed, "eyedropper"))
+    drag(ed, BUTTON_PRIMARY, [3, 1])
+    test_assert_int("primary", GREEN, ed_primary(ed))
+    drag(ed, BUTTON_SECONDARY, [1, 1])
+    test_assert_int("secondary", RED, ed_secondary(ed))
+
+    -- Empty pixels and positions off the canvas leave the colours alone.
+    drag(ed, BUTTON_PRIMARY, [10, 10, -5, 40])
+    test_assert_int("unchanged", GREEN, ed_primary(ed))
+    -- Picking does not touch the document.
+    test_assert_int("history", 2, steps(ed))
+}
+
+task cancelling_or_switching_tool_abandons_the_stroke() -> void {
+    pilot ed = editor()
+    ed_pointer_down(ed, at(2, 2, BUTTON_PRIMARY))
+    ed_pointer_move(ed, at(6, 2, BUTTON_PRIMARY))
+    ed_cancel_interaction(ed)
+    ed_pointer_up(ed, at(6, 2, BUTTON_PRIMARY))
+    test_assert_int("no cels", 0, sprite_cel_count(sprite(ed)))
+    test_assert_int("no overlay", 0, ed_overlay(ed))
+
+    ed_pointer_down(ed, at(2, 2, BUTTON_PRIMARY))
+    test_assert("switch", ed_set_active_tool(ed, "eraser"))
+    ed_pointer_up(ed, at(2, 2, BUTTON_PRIMARY))
+    test_assert_int("still no cels", 0, sprite_cel_count(sprite(ed)))
+    test_assert("unknown", not ed_set_active_tool(ed, "nope"))
+    test_assert_word("active", "eraser", ed_active_tool(ed))
+}
+
+task previews_and_commits_report_damage() -> void {
+    pilot ed = editor()
+    ed_pointer_down(ed, at(2, 2, BUTTON_PRIMARY))
+    check_rect("down", rect(2, 2, 1, 1), ed_take_damage(ed))
+    ed_pointer_move(ed, at(5, 2, BUTTON_PRIMARY))
+    check_rect("move", rect(2, 2, 4, 1), ed_take_damage(ed))
+    -- Taking damage must not disturb the stroke.
+    test_assert("still interacting", ed_is_interacting(ed))
+    ed_cancel_interaction(ed)
+    check_rect("cancel", rect(2, 2, 4, 1), ed_take_damage(ed))
+    test_assert("nothing left", rect_is_empty(ed_take_damage(ed)))
+}
+
+-- Sets the visibility and lock of a layer in one undo step.
+task set_layer(ed: int, layer: int, locked: bool, visible: bool) -> void {
+    pilot d = ed_document_mut(ed)
+    doc_begin(d)
+    pilot p = doc_layer_props(d, layer)
+    props_set_visible(p, visible)
+    props_set_image(p, props_opacity(p), props_blend(p), locked, props_alpha_lock(p))
+    test_assert("props", doc_end(d, "Props", tx_update_layer(d, layer, p)) >= 0)
+}
+
+task add_layer(ed: int, index: int, name: word, group: bool) -> int {
+    pilot d = ed_document_mut(ed)
+    doc_begin(d)
+    give back doc_end(d, "Add", tx_add_layer(d, slot(0, index), name, group))
+}
+
+task tools_draw_on_the_selected_layer_and_respect_its_state() -> void {
+    pilot ed = editor()
+    pilot upper = add_layer(ed, 1, "Upper", false)
+    pilot group = add_layer(ed, 2, "Group", true)
+    doc_set_active_layer(ed_document_mut(ed), upper)
+    test_assert_int("drawable", 0, ed_draw_block(ed))
+
+    drag(ed, BUTTON_PRIMARY, [1, 1, 5, 1])
+    test_assert_int("upper", RED, pixel_on(ed, upper, 3, 1))
+    test_assert_int("not L1", COLOR_TRANSPARENT, pixel_on(ed, L1, 3, 1))
+
+    -- A group has no pixels: nothing is drawn and nothing is recorded.
+    pilot count = steps(ed)
+    doc_set_active_layer(ed_document_mut(ed), group)
+    test_assert_int("group blocks", SE_NOT_AN_IMAGE_LAYER, ed_draw_block(ed))
+    test_assert_int("group id", group, sp_err_a)
+    drag(ed, BUTTON_PRIMARY, [1, 4, 5, 4])
+    test_assert_int("nothing recorded", count, steps(ed))
+    test_assert_int("no overlay", 0, ed_overlay(ed))
+
+    -- Locked, then hidden.
+    doc_set_active_layer(ed_document_mut(ed), upper)
+    set_layer(ed, upper, true, true)
+    test_assert_int("locked", SE_LAYER_LOCKED, ed_draw_block(ed))
+    test_assert_int("locked id", upper, sp_err_a)
+    drag(ed, BUTTON_PRIMARY, [1, 6, 5, 6])
+    test_assert_int("not drawn locked", COLOR_TRANSPARENT, pixel_on(ed, upper, 3, 6))
+
+    set_layer(ed, upper, false, false)
+    test_assert_int("hidden", SE_LAYER_HIDDEN, ed_draw_block(ed))
+    drag(ed, BUTTON_PRIMARY, [1, 6, 5, 6])
+    test_assert_int("not drawn hidden", COLOR_TRANSPARENT, pixel_on(ed, upper, 3, 6))
+
+    set_layer(ed, upper, false, true)
+    drag(ed, BUTTON_PRIMARY, [1, 6, 5, 6])
+    test_assert_int("drawn", RED, pixel_on(ed, upper, 3, 6))
+}
+
+task the_eyedropper_sees_all_layers_together() -> void {
+    pilot ed = editor()
+    drag(ed, BUTTON_PRIMARY, [1, 1, 5, 1])
+    pilot upper = add_layer(ed, 1, "Upper", false)
+    doc_set_active_layer(ed_document_mut(ed), upper)
+    ed_set_primary(ed, GREEN)
+    drag(ed, BUTTON_PRIMARY, [3, 1])
+
+    -- The upper layer is selected, but the eyedropper picks what is seen at each pixel.
+    ed_set_active_tool(ed, "eyedropper")
+    ed_set_primary(ed, COLOR_BLACK)
+    drag(ed, BUTTON_PRIMARY, [1, 1])
+    test_assert_int("lower", RED, ed_primary(ed))
+    drag(ed, BUTTON_PRIMARY, [3, 1])
+    test_assert_int("upper", GREEN, ed_primary(ed))
+}
+
+task tools_can_be_added_and_removed() -> void {
+    pilot ed = editor()
+    pilot built_in = ed_tool_count(ed)
+    test_assert("added", ed_add_tool(ed, tool_custom("spray", "Named", true)))
+    test_assert("duplicate", not ed_add_tool(ed, tool_custom("spray", "Named", true)))
+    test_assert("clash", not ed_add_tool(ed, tool_custom("pencil", "Named", true)))
+    test_assert_int("count", built_in + 1, ed_tool_count(ed))
+
+    -- Removing the active tool falls back to the first one.
+    test_assert("use spray", ed_set_active_tool(ed, "spray"))
+    test_assert("removed", ed_remove_tool(ed, "spray"))
+    test_assert("removed once", not ed_remove_tool(ed, "spray"))
+    test_assert_word("fallback", "pencil", ed_active_tool(ed))
+    -- Removing a tool before the active one keeps the active one.
+    test_assert("eraser", ed_set_active_tool(ed, "eraser"))
+    test_assert("added again", ed_add_tool(ed, tool_custom("spray", "Named", true)))
+    test_assert("use spray again", ed_set_active_tool(ed, "spray"))
+    test_assert("remove eraser", ed_remove_tool(ed, "eraser"))
+    test_assert_word("kept", "spray", ed_active_tool(ed))
+}
+
+task tools_do_nothing_without_a_document() -> void {
+    pilot ed = ed_new()
+    drag(ed, BUTTON_PRIMARY, [1, 1, 5, 1])
+    test_assert_int("no document", 0, ed_document(ed))
+    test_assert("not interacting", not ed_is_interacting(ed))
+}
+
+task replacing_the_document_bumps_the_generation() -> void {
+    pilot ed = ed_new()
+    pilot before = ed_generation(ed)
+    ed_set_document(ed, doc_new(sprite_new(4, 4)))
+    test_assert("bumped", ed_generation(ed) != before)
+}
+
+task painted_text(ed: int) -> word {
+    pilot mut text = ""
+    for each y in 0..16 {
+        for each x in 0..16 {
+            if color_a(pixel(ed, x, y)) != 0 {
+                if text != "" { text = text + " " }
+                text = text + "{x},{y}"
+            }
+        }
+    }
+    give back text
+}
+
+task has(ed: int, x: int, y: int) -> bool {
+    pilot s = sprite(ed)
+    if x < 0 or y < 0 { give back false }
+    give back color_a(sprite_pixel(s, L1, 0, x, y)) != 0
+}
+
+task symmetry_pixel_perfect_and_dither_work_together_in_one_stroke() -> void {
+    pilot size = 32
+    -- Down and to the right all the way, with a step at every joint.
+    pilot path = [2, 2, 3, 2, 3, 3, 6, 3, 6, 4, 9, 9, 12, 9, 12, 10, 14, 14]
+
+    pilot ed = large_editor(size)
+    pilot before = sprite_clone(sprite(ed))
+    doc_set_symmetry(ed_document_mut(ed), SYM_BOTH, 0)
+    pilot with_setting = sprite_clone(sprite(ed))
+    opt_set(ed_options(ed), OPT_PIXEL_PERFECT, 1)
+    opt_set(ed_options(ed), OPT_INK, INK_KIND_DITHER)
+    opt_set_pattern(ed_options(ed), pattern_of(PATTERN_CHECKER))
+    drag(ed, BUTTON_PRIMARY, path)
+
+    -- Symmetry: every pixel has its three mirror images.
+    pilot mut count = 0
+    pilot mut quadrant = 0
+    for each y in 0..size {
+        for each x in 0..size {
+            if has(ed, x, y) {
+                count = count + 1
+                if x < size / 2 and y < size / 2 { quadrant = quadrant + 1 }
+                test_assert("({x}, {y}) left-right image", has(ed, size - 1 - x, y))
+                test_assert("({x}, {y}) top-bottom image", has(ed, x, size - 1 - y))
+            }
+        }
+    }
+    test_assert("painted", count > 0)
+    test_assert_int("quadrants", quadrant * 4, count)
+
+    -- Pixel-perfect: the line still joins both ends without a break, but no pixel is the
+    -- corner of an L.
+    test_assert("ends", has(ed, 2, 2) and has(ed, 14, 14))
+    for each y in 0..size / 2 {
+        for each x in 0..size / 2 {
+            if has(ed, x, y) {
+                pilot beside = has(ed, x - 1, y) or has(ed, x + 1, y)
+                pilot above_or_below = has(ed, x, y - 1) or has(ed, x, y + 1)
+                test_assert("({x}, {y}) is a corner", not (beside and above_or_below))
+                pilot mut neighbours = 0
+                for each oy in y - 1..y + 2 {
+                    for each ox in x - 1..x + 2 {
+                        if (ox != x or oy != y) and ox < size / 2 and oy < size / 2 and has(ed, ox, oy) { neighbours = neighbours + 1 }
+                    }
+                }
+                pilot mut want = 2
+                if (x == 2 and y == 2) or (x == 14 and y == 14) { want = 1 }
+                test_assert_int("({x}, {y}) neighbours", want, neighbours)
+            }
+        }
+    }
+    -- Dither: both colours, laid out by the pattern at each pixel's own position.
+    pilot mut reds = 0
+    for each y in 0..size {
+        for each x in 0..size {
+            if has(ed, x, y) {
+                pilot mut expected = GREEN
+                if (x + y) % 2 == 0 {
+                    expected = RED
+                    reds = reds + 1
+                }
+                test_assert_int("({x}, {y}) colour", expected, sprite_pixel(sprite(ed), L1, 0, x, y))
+            }
+        }
+    }
+    test_assert("both colours", reds > 0 and reds < count)
+
+    -- One stroke, one undo step.
+    test_assert_word("one step", "Pencil", history(ed))
+    pilot d = ed_document_mut(ed)
+    pilot after = sprite_clone(doc_sprite(d))
+    doc_undo(d)
+    test_assert("undone", sprite_equal(doc_sprite(d), with_setting))
+    test_assert("symmetry kept", not sprite_equal(doc_sprite(d), before))
+    doc_redo(d)
+    test_assert("redone", sprite_equal(doc_sprite(d), after))
+
+    -- Without the filter the same stroke keeps its corners.
+    pilot plain = large_editor(size)
+    drag(plain, BUTTON_PRIMARY, path)
+    pilot mut plain_count = 0
+    for each y in 0..size {
+        for each x in 0..size {
+            if has(plain, x, y) { plain_count = plain_count + 1 }
+        }
+    }
+    test_assert("corners kept", plain_count > quadrant)
+}
+
+task editor_with_ramp(a: int, b: int, c: int) -> int {
+    pilot ed = editor()
+    pilot colors = hp_with_capacity(3)
+    hp_push(colors, a)
+    hp_push(colors, b)
+    hp_push(colors, c)
+    pilot palette = pal_from_colors(colors)
+    pal_push_ramp(palette, colors)
+    pilot d = ed_document_mut(ed)
+    doc_begin(d)
+    doc_end(d, "Palette", tx_set_palette(d, palette))
+    give back ed
+}
+
+task row4(ed: int, y: int) -> word {
+    pilot mut text = ""
+    for each x in 0..4 {
+        if x > 0 { text = text + " " }
+        text = text + word_from_int(pixel(ed, x, y))
+    }
+    give back text
+}
+
+task the_inks_follow_the_button_that_draws() -> void {
+    -- Dither: the two colours swap roles for the secondary button.
+    pilot ed = editor()
+    opt_set(ed_options(ed), OPT_INK, INK_KIND_DITHER)
+    opt_set_pattern(ed_options(ed), pattern_of(PATTERN_CHECKER))
+    drag(ed, BUTTON_PRIMARY, [0, 0, 3, 0])
+    drag(ed, BUTTON_SECONDARY, [0, 1, 3, 1])
+    pilot rg = "{RED} {GREEN} {RED} {GREEN}"
+    test_assert_word("primary row", rg, row4(ed, 0))
+    test_assert_word("secondary row", rg, row4(ed, 1))
+
+    -- Shade: forwards along the sprite's ramp with one button, back with the other.
+    pilot shaded = editor_with_ramp(RED, GREEN, BLUE)
+    opt_set(ed_options(shaded), OPT_INK, INK_KIND_SIMPLE)
+    ed_set_primary(shaded, GREEN)
+    drag(shaded, BUTTON_PRIMARY, [0, 0, 3, 0])
+    opt_set(ed_options(shaded), OPT_INK, INK_KIND_SHADE)
+    drag(shaded, BUTTON_PRIMARY, [0, 0, 1, 0])
+    drag(shaded, BUTTON_SECONDARY, [3, 0])
+    test_assert_word("shaded", "{BLUE} {BLUE} {GREEN} {RED}", row4(shaded, 0))
+    -- Where there is nothing to shade, nothing happens.
+    pilot count = steps(shaded)
+    drag(shaded, BUTTON_PRIMARY, [0, 5, 9, 5])
+    test_assert_int("no step", count, steps(shaded))
+}
+
+task symmetry_applies_to_drawing_tools_but_not_to_fills() -> void {
+    pilot ed = editor()
+    doc_set_symmetry(ed_document_mut(ed), SYM_HORIZONTAL, 0)
+
+    test_assert("line", ed_set_active_tool(ed, "line"))
+    drag(ed, BUTTON_PRIMARY, [1, 1, 3, 1])
+    test_assert_word("mirrored line", "1,1 2,1 3,1 12,1 13,1 14,1", painted_text(ed))
+    test_assert("eraser", ed_set_active_tool(ed, "eraser"))
+    drag(ed, BUTTON_PRIMARY, [1, 1])
+    test_assert_word("mirrored eraser", "2,1 3,1 12,1 13,1", painted_text(ed))
+
+    -- The bucket fills the area clicked, once.
+    test_assert("bucket", ed_set_active_tool(ed, "bucket"))
+    drag(ed, BUTTON_PRIMARY, [2, 1])
+    test_assert_int("same colour", RED, pixel(ed, 2, 1))
+    ed_set_primary(ed, GREEN)
+    drag(ed, BUTTON_PRIMARY, [2, 1])
+    test_assert_int("filled", GREEN, pixel(ed, 3, 1))
+    test_assert_int("not mirrored", RED, pixel(ed, 12, 1))
+}
+
+task tiled_mode_and_custom_brushes_reach_the_tools() -> void {
+    pilot ed = editor()
+    opt_set(ed_options(ed), OPT_TILED, 1)
+    drag(ed, BUTTON_PRIMARY, [14, 2, 17, 2])
+    test_assert_word("wrapped", "0,2 1,2 14,2 15,2", painted_text(ed))
+
+    pilot custom = editor()
+    pilot img = img_new(3, 1)
+    img_set(img, 0, 0, GREEN)
+    img_set(img, 2, 0, RED)
+    ed_set_brush(custom, brush_custom(img))
+    img_free(img)
+    ed_set_primary(custom, COLOR_BLACK)
+    drag(custom, BUTTON_PRIMARY, [5, 5])
+    test_assert_int("left", GREEN, pixel(custom, 4, 5))
+    test_assert_int("gap", COLOR_TRANSPARENT, pixel(custom, 5, 5))
+    test_assert_int("right", RED, pixel(custom, 6, 5))
+}
+
+task tools_draw_on_the_frame_being_shown() -> void {
+    pilot ed = editor()
+    pilot d = ed_document_mut(ed)
+    doc_begin(d)
+    doc_end(d, "Frame", tx_add_frame(d, 1, -1))
+    test_assert("frame 1", doc_set_active_frame(d, 1))
+
+    drag(ed, BUTTON_PRIMARY, [1, 1, 4, 1])
+    test_assert_int("frame 1 drawn", RED, sprite_pixel(sprite(ed), L1, 1, 2, 1))
+    test_assert_int("frame 0 empty", 0, sprite_cel(sprite(ed), L1, 0))
+
+    -- The eyedropper sees the shown frame too, and the bucket fills it.
+    ed_set_active_tool(ed, "eyedropper")
+    ed_set_primary(ed, COLOR_BLACK)
+    drag(ed, BUTTON_PRIMARY, [2, 1])
+    test_assert_int("picked", RED, ed_primary(ed))
+    doc_set_active_frame(ed_document_mut(ed), 0)
+    ed_set_primary(ed, GREEN)
+    drag(ed, BUTTON_PRIMARY, [2, 1])
+    test_assert_int("nothing to pick", GREEN, ed_primary(ed))
+    ed_set_active_tool(ed, "bucket")
+    drag(ed, BUTTON_PRIMARY, [8, 8])
+    test_assert_int("frame 0 filled", GREEN, sprite_pixel(sprite(ed), L1, 0, 0, 0))
+    test_assert_int("frame 1 untouched", COLOR_TRANSPARENT, sprite_pixel(sprite(ed), L1, 1, 0, 0))
+}
+
+task main() {
+    built_in_tools_are_registered_and_pencil_is_active()
+    pencil_draws_with_primary_or_secondary_colour_as_one_undo_step()
+    the_stroke_is_only_a_preview_until_the_button_is_released()
+    eraser_erases_with_the_brush_size()
+    eyedropper_picks_into_either_colour_and_ignores_empty_pixels()
+    cancelling_or_switching_tool_abandons_the_stroke()
+    previews_and_commits_report_damage()
+    tools_draw_on_the_selected_layer_and_respect_its_state()
+    the_eyedropper_sees_all_layers_together()
+    tools_can_be_added_and_removed()
+    tools_do_nothing_without_a_document()
+    replacing_the_document_bumps_the_generation()
+    symmetry_pixel_perfect_and_dither_work_together_in_one_stroke()
+    the_inks_follow_the_button_that_draws()
+    symmetry_applies_to_drawing_tools_but_not_to_fills()
+    tiled_mode_and_custom_brushes_reach_the_tools()
+    tools_draw_on_the_frame_being_shown()
+}
