@@ -1,0 +1,763 @@
+-- acms::text_select: egui's text cursors (epaint text/cursor + Galley cursor methods,
+-- egui text_selection: CCursorRange, text_cursor_state, visuals) and TextBuffer editing.
+--
+-- A CCursor is one int: index * 2 + 1 when prefer_next_row. So cursors compare like
+-- egui's (index, prefer_next_row) tuples, and == is CCursor's PartialEq.
+-- A CCursorRange is primary, secondary and an optional h_pos: cr_* globals while it is
+-- worked on, kept in memory by its owner.
+-- Text is a word; cursors count chars (Unicode scalars), so the helpers here go between
+-- char and byte indices.
+use self::fmath::{f32r, fadd, fsub, fmul}
+use self::emath::{ERect, rect, expand, inf}
+use self::text::{gl_rows, gl_row, rw_get, gy_get, gl_get, R_X, R_Y, R_SX, R_SY, R_NL, R_G0, R_NG, R_MV0, R_MNV, R_MI0, R_MNI, R_MB, R_GIS, R_GVR1, G_X, G_ADV, G_FV, L_R0, L_NR, rw_d, gl_d, RW_STRIDE, GL_STRIDE}
+use self::font::{utf8_len, utf8_at}
+use self::mesh::{sm_x, sm_y, sm_u, sm_v, sm_c, sm_i, sm_vertex, sm_index, sm_vertex_count, sm_index_count}
+
+-- ---------------------------------------------------------------------------------------
+-- CCursor.
+
+task cc(index: int, prefer_next_row: bool) -> int {
+    if prefer_next_row { give back index * 2 + 1 }
+    give back index * 2
+}
+
+task cc_index(c: int) -> int {
+    give back c / 2
+}
+
+task cc_prefer(c: int) -> bool {
+    give back c % 2 == 1
+}
+
+-- CCursor + n / - n keep prefer_next_row.
+task cc_add(c: int, n: int) -> int {
+    give back c + n * 2
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Rows of a galley (PlacedRow / Row).
+
+task row_glyphs(r: int) -> int {
+    give back rw_get(r, R_NG).to_int()
+}
+
+task row_ends_nl(r: int) -> bool {
+    give back rw_get(r, R_NL) > 0.0
+}
+
+task row_chars_nl(r: int) -> int {
+    if row_ends_nl(r) { give back row_glyphs(r) + 1 }
+    give back row_glyphs(r)
+}
+
+-- Row::char_at: the closest char to row-relative x.
+task row_char_at(r: int, x: num) -> int {
+    pilot g0 = rw_get(r, R_G0).to_int()
+    pilot n = row_glyphs(r)
+    for each i in 0..n {
+        pilot gx = gy_get(g0 + i, G_X)
+        pilot center = fmul(fadd(gx, fadd(gx, gy_get(g0 + i, G_ADV))), 0.5)
+        if x < center { give back i }
+    }
+    give back n
+}
+
+-- Row::x_offset.
+task row_x_offset(r: int, column: int) -> num {
+    if column < row_glyphs(r) { give back gy_get(rw_get(r, R_G0).to_int() + column, G_X) }
+    give back rw_get(r, R_SX)
+}
+
+task row_max_y(r: int) -> num {
+    give back fadd(rw_get(r, R_Y), rw_get(r, R_SY))
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Galley cursor methods.
+
+task g_begin() -> int {
+    give back 0
+}
+
+task g_end(g: int) -> int {
+    pilot n = gl_rows(g)
+    if n == 0 { give back 0 }
+    pilot mut index = 0
+    for each k in 0..n { index = index + row_chars_nl(gl_row(g, k)) }
+    give back cc(index, true)
+}
+
+-- Galley::layout_from_cursor (clamped), into lc_row / lc_col.
+pilot mut lc_row = 0
+pilot mut lc_col = 0
+
+task layout_from_cursor(g: int, c: int) -> void {
+    pilot prefer = cc_prefer(c)
+    pilot index = cc_index(c)
+    pilot n = gl_rows(g)
+    pilot mut it = 0
+    for each k in 0..n {
+        pilot r = gl_row(g, k)
+        pilot count = row_glyphs(r)
+        if it <= index and index <= it + count {
+            pilot column = index - it
+            pilot next_instead = prefer and not row_ends_nl(r) and column >= count
+            if not next_instead {
+                lc_row = k
+                lc_col = column
+                give back
+            }
+        }
+        it = it + row_chars_nl(gl_row(g, k))
+    }
+    if n > 0 {
+        lc_row = n - 1
+        lc_col = row_chars_nl(gl_row(g, n - 1))
+    } else {
+        lc_row = 0
+        lc_col = 0
+    }
+}
+
+-- Galley::cursor_from_layout.
+task cursor_from_layout(g: int, row: int, column: int) -> int {
+    pilot n = gl_rows(g)
+    if row >= n { give back g_end(g) }
+    pilot target = gl_row(g, row)
+    pilot prefer = column < row_glyphs(target)
+    pilot mut index = 0
+    for each k in 0..row {
+        index = index + row_chars_nl(gl_row(g, k))
+    }
+    pilot mut col = column
+    if col > row_glyphs(target) { col = row_glyphs(target) }
+    give back cc(index + col, prefer)
+}
+
+-- Galley::pos_from_cursor: a zero-width rect, in pc_x / pc_y0 / pc_y1.
+pilot mut pc_x = 0.0
+pilot mut pc_y0 = 0.0
+pilot mut pc_y1 = 0.0
+
+task pos_from_layout(g: int, row: int, column: int) -> void {
+    pilot n = gl_rows(g)
+    if row >= n {
+        -- Galley::end_pos.
+        if n > 0 {
+            pilot last = gl_row(g, n - 1)
+            pc_x = fadd(rw_get(last, R_X), rw_get(last, R_SX))
+            pc_y0 = rw_get(last, R_Y)
+            pc_y1 = row_max_y(last)
+        } else {
+            pc_x = 0.0
+            pc_y0 = 0.0
+            pc_y1 = 0.0
+        }
+        give back
+    }
+    pilot r = gl_row(g, row)
+    pc_x = fadd(row_x_offset(r, column), rw_get(r, R_X))
+    pc_y0 = rw_get(r, R_Y)
+    pc_y1 = row_max_y(r)
+}
+
+task pos_from_cursor(g: int, c: int) -> void {
+    layout_from_cursor(g, c)
+    pos_from_layout(g, lc_row, lc_col)
+}
+
+-- Galley::cursor_from_pos (galley coordinates).
+task cursor_from_pos(g: int, x: num, y: num) -> int {
+    pilot vmargin = 5.0
+    pilot n = gl_rows(g)
+    if n > 0 {
+        if y < fsub(rw_get(gl_row(g, 0), R_Y), vmargin) { give back g_begin() }
+        if fadd(row_max_y(gl_row(g, n - 1)), vmargin) < y { give back g_end(g) }
+    }
+    pilot mut best_y_dist = inf()
+    pilot mut cursor = 0
+    pilot mut index = 0
+    for each k in 0..n {
+        pilot r = gl_row(g, k)
+        pilot min_y = rw_get(r, R_Y)
+        pilot max_y = row_max_y(r)
+        pilot within = min_y <= y and y <= max_y
+        pilot mut d0 = fsub(min_y, y)
+        if d0 < 0.0 { d0 = 0.0 - d0 }
+        pilot mut d1 = fsub(max_y, y)
+        if d1 < 0.0 { d1 = 0.0 - d1 }
+        pilot mut y_dist = d0
+        if d1 < y_dist { y_dist = d1 }
+        if within or y_dist < best_y_dist {
+            best_y_dist = y_dist
+            pilot column = row_char_at(r, fsub(x, rw_get(r, R_X)))
+            cursor = cc(index + column, column < row_glyphs(r))
+            if within { give back cursor }
+        }
+        index = index + row_chars_nl(r)
+    }
+    give back cursor
+}
+
+task cursor_left_one_character(c: int) -> int {
+    if cc_index(c) == 0 { give back 0 }
+    give back cc(cc_index(c) - 1, true)
+}
+
+task cursor_right_one_character(g: int, c: int) -> int {
+    pilot mut i = cc_index(c) + 1
+    pilot e = cc_index(g_end(g))
+    if i > e { i = e }
+    give back cc(i, true)
+}
+
+task clamp_cursor(g: int, c: int) -> int {
+    layout_from_cursor(g, c)
+    give back cursor_from_layout(g, lc_row, lc_col)
+}
+
+-- Galley::cursor_up_one_row / cursor_down_one_row. h_pos in and out through hp_has / hp.
+pilot mut hp_has = false
+pilot mut hp = 0.0
+
+task cursor_up_one_row(g: int, c: int) -> int {
+    layout_from_cursor(g, c)
+    pilot row = lc_row
+    if not hp_has {
+        pos_from_layout(g, row, lc_col)
+        hp = pc_x
+    }
+    if row == 0 {
+        hp_has = false
+        give back 0
+    }
+    pilot r = gl_row(g, row - 1)
+    pilot column = row_char_at(r, fsub(hp, rw_get(r, R_X)))
+    hp_has = true
+    give back cursor_from_layout(g, row - 1, column)
+}
+
+task cursor_down_one_row(g: int, c: int) -> int {
+    layout_from_cursor(g, c)
+    pilot row = lc_row
+    if not hp_has {
+        pos_from_layout(g, row, lc_col)
+        hp = pc_x
+    }
+    if row + 1 < gl_rows(g) {
+        pilot r = gl_row(g, row + 1)
+        pilot column = row_char_at(r, fsub(hp, rw_get(r, R_X)))
+        hp_has = true
+        give back cursor_from_layout(g, row + 1, column)
+    }
+    hp_has = false
+    give back g_end(g)
+}
+
+task cursor_begin_of_row(g: int, c: int) -> int {
+    layout_from_cursor(g, c)
+    give back cursor_from_layout(g, lc_row, 0)
+}
+
+task cursor_end_of_row(g: int, c: int) -> int {
+    layout_from_cursor(g, c)
+    give back cursor_from_layout(g, lc_row, row_glyphs(gl_row(g, lc_row)))
+}
+
+task cursor_begin_of_paragraph(g: int, c: int) -> int {
+    layout_from_cursor(g, c)
+    pilot mut row = lc_row
+    pilot mut going = true
+    while going and row > 0 {
+        if row_ends_nl(gl_row(g, row - 1)) { going = false } else { row = row - 1 }
+    }
+    give back cursor_from_layout(g, row, 0)
+}
+
+task cursor_end_of_paragraph(g: int, c: int) -> int {
+    layout_from_cursor(g, c)
+    pilot n = gl_rows(g)
+    pilot mut row = lc_row
+    while not (row_ends_nl(gl_row(g, row)) or row == n - 1) { row = row + 1 }
+    give back cursor_from_layout(g, row, row_glyphs(gl_row(g, row)))
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Chars of a word.
+
+task char_count(w: word) -> int {
+    pilot mut n = 0
+    pilot mut at = 0
+    pilot len = w.byte_length()
+    while at < len {
+        at = at + utf8_len(w.byte_at(at))
+        n = n + 1
+    }
+    give back n
+}
+
+-- byte_index_from_char_index (the length past the end).
+task byte_of_char(w: word, ci: int) -> int {
+    pilot mut n = 0
+    pilot mut at = 0
+    pilot len = w.byte_length()
+    while at < len {
+        if n == ci { give back at }
+        at = at + utf8_len(w.byte_at(at))
+        n = n + 1
+    }
+    give back len
+}
+
+task chars_of(w: word) -> List<int> {
+    pilot mut out: List<int> = []
+    pilot mut at = 0
+    pilot len = w.byte_length()
+    while at < len {
+        out.push(utf8_at(w, at))
+        at = at + utf8_len(w.byte_at(at))
+    }
+    give back out
+}
+
+-- slice_char_range.
+task slice_chars(w: word, c0: int, c1: int) -> word {
+    pilot b0 = byte_of_char(w, c0)
+    pilot b1 = byte_of_char(w, c1)
+    give back w.substring(b0, b1 - b0)
+}
+
+-- TextBuffer::insert_text on a String: the new text in tb_text, the chars added back.
+pilot mut tb_text = ""
+
+task tb_insert(w: word, ci: int, s: word) -> int {
+    pilot b = byte_of_char(w, ci)
+    tb_text = w.substring(0, b) + s + w.substring(b, w.byte_length() - b)
+    give back char_count(s)
+}
+
+-- TextBuffer::delete_char_range.
+task tb_delete(w: word, c0: int, c1: int) -> void {
+    pilot b0 = byte_of_char(w, c0)
+    pilot b1 = byte_of_char(w, c1)
+    tb_text = w.substring(0, b0) + w.substring(b1, w.byte_length() - b1)
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Words and lines (text_cursor_state.rs).
+--
+-- egui splits words with unicode_segmentation (UAX #29). This port keeps its common cases:
+-- letters, digits and '_' stay together, also across '.', ':' or an apostrophe between
+-- letters and ',' or ';' between digits; runs of spaces stay together; CR LF stays
+-- together; anything else is a word of its own.
+
+task is_alnum(c: int) -> bool {
+    if c >= 48 and c <= 57 { give back true }
+    if c >= 65 and c <= 90 { give back true }
+    if c >= 97 and c <= 122 { give back true }
+    -- Latin-1 letters and beyond, except the symbol blocks and emoji.
+    if c >= 0xC0 and c != 0xD7 and c != 0xF7 and c < 0x2000 { give back true }
+    if c >= 0x3040 and c < 0x1F000 { give back true }
+    give back false
+}
+
+task is_digit(c: int) -> bool {
+    give back c >= 48 and c <= 57
+}
+
+-- is_word_char: alphanumeric or '_'.
+task is_word_char(c: int) -> bool {
+    give back is_alnum(c) or c == 95
+}
+
+task is_linebreak(c: int) -> bool {
+    give back c == 13 or c == 10
+}
+
+-- The length in chars of the word segment starting at chars[i].
+task segment_len(cs: List<int>, i: int) -> int {
+    pilot n = cs.length()
+    pilot c = cs[i]
+    if c == 13 and i + 1 < n and cs[i + 1] == 10 { give back 2 }
+    if c == 32 {
+        pilot mut j = i + 1
+        while j < n and cs[j] == 32 { j = j + 1 }
+        give back j - i
+    }
+    if not is_word_char(c) { give back 1 }
+    pilot mut j = i + 1
+    pilot mut going = true
+    while going and j < n {
+        pilot d = cs[j]
+        if is_word_char(d) {
+            j = j + 1
+        } else {
+            pilot mid_letter = d == 46 or d == 58 or d == 39
+            pilot mid_num = d == 44 or d == 59 or d == 46 or d == 39
+            if j + 1 < n and is_word_char(cs[j + 1]) {
+                if mid_letter and not is_digit(cs[j - 1]) and not is_digit(cs[j + 1]) {
+                    j = j + 2
+                } else {
+                    if mid_num and is_digit(cs[j - 1]) and is_digit(cs[j + 1]) { j = j + 2 } else { going = false }
+                }
+            } else {
+                going = false
+            }
+        }
+    }
+    give back j - i
+}
+
+-- next_word_boundary_char_index over chars.
+task next_word_boundary(cs: List<int>, cursor_ci: int) -> int {
+    pilot mut current = 0
+    pilot n = cs.length()
+    while current < n {
+        pilot word_ci = current
+        pilot len = segment_len(cs, current)
+        pilot mut all_word = true
+        for each k in 0..len {
+            pilot ch = cs[word_ci + k]
+            if ch == 46 and cursor_ci < word_ci + k { give back word_ci + k }
+            if not is_word_char(ch) { all_word = false }
+        }
+        if cursor_ci < word_ci and not all_word { give back word_ci }
+        current = current + len
+    }
+    give back current
+}
+
+-- ccursor_next_word.
+task ccursor_next_word(text: word, c: int) -> int {
+    give back cc(next_word_boundary(chars_of(text), cc_index(c)), false)
+}
+
+-- ccursor_previous_word: the next boundary in the reversed text.
+task ccursor_previous_word(text: word, c: int) -> int {
+    pilot cs = chars_of(text)
+    pilot n = cs.length()
+    pilot mut rev: List<int> = []
+    pilot mut i = n - 1
+    while i >= 0 {
+        rev.push(cs[i])
+        i = i - 1
+    }
+    pilot mut b = next_word_boundary(rev, n - cc_index(c))
+    if b > n { b = n }
+    give back cc(n - b, true)
+}
+
+-- next_line_boundary_char_index over chars (reversed when `back`).
+task next_line_boundary(cs: List<int>, back: bool, index0: int) -> int {
+    pilot n = cs.length()
+    pilot mut index = index0
+    pilot mut at = index0
+    if at < n {
+        index = index + 1
+        at = at + 1
+        if at < n {
+            pilot second = line_char(cs, back, at)
+            index = index + 1
+            at = at + 1
+            pilot mut going = true
+            while going and at < n {
+                if is_linebreak(line_char(cs, back, at)) != is_linebreak(second) {
+                    going = false
+                } else {
+                    index = index + 1
+                    at = at + 1
+                }
+            }
+        }
+    }
+    give back index
+}
+
+task line_char(cs: List<int>, back: bool, i: int) -> int {
+    if back { give back cs[cs.length() - 1 - i] }
+    give back cs[i]
+}
+
+task ccursor_next_line(cs: List<int>, c: int) -> int {
+    give back cc(next_line_boundary(cs, false, cc_index(c)), false)
+}
+
+task ccursor_previous_line(cs: List<int>, c: int) -> int {
+    pilot n = cs.length()
+    give back cc(n - next_line_boundary(cs, true, n - cc_index(c)), true)
+}
+
+-- find_line_start: the char after the last '\n' before the cursor.
+task find_line_start(cs: List<int>, c: int) -> int {
+    pilot mut i = cc_index(c) - 1
+    if i >= cs.length() { i = cs.length() - 1 }
+    while i >= 0 {
+        if cs[i] == 10 { give back cc(i + 1, false) }
+        i = i - 1
+    }
+    give back 0
+}
+
+-- select_word_at, into cr_primary / cr_secondary.
+task select_word_at(text: word, c: int) -> void {
+    if text.byte_length() == 0 {
+        cr_one(c)
+        give back
+    }
+    pilot cs = chars_of(text)
+    pilot line_start = cc_index(find_line_start(cs, c))
+    pilot line_end = cc_index(ccursor_next_line(cs, cc(line_start, false)))
+    pilot line = slice_chars(text, line_start, line_end)
+    pilot rel = cc(cc_index(c) - line_start, false)
+    pilot lo = cc_index(ccursor_previous_word(line, rel))
+    pilot hi = cc_index(ccursor_next_word(line, rel))
+    cr_two(cc(line_start + lo, false), cc(line_start + hi, false))
+}
+
+-- select_line_at.
+task select_line_at(text: word, c: int) -> void {
+    pilot cs = chars_of(text)
+    pilot i = cc_index(c)
+    if i == 0 {
+        cr_two(c, ccursor_next_line(cs, c))
+        give back
+    }
+    if i - 1 >= cs.length() {
+        cr_two(c, ccursor_next_line(cs, c))
+        give back
+    }
+    pilot before = cs[i - 1]
+    if i >= cs.length() {
+        cr_two(ccursor_previous_line(cs, c), c)
+        give back
+    }
+    pilot after = cs[i]
+    if not is_linebreak(before) and not is_linebreak(after) {
+        pilot lo = ccursor_previous_line(cs, cc_add(c, 1))
+        cr_two(lo, ccursor_next_line(cs, lo))
+        give back
+    }
+    if not is_linebreak(before) {
+        pilot lo = ccursor_previous_line(cs, c)
+        cr_two(lo, ccursor_next_line(cs, lo))
+        give back
+    }
+    if is_linebreak(after) {
+        cr_two(ccursor_previous_line(cs, c), ccursor_next_line(cs, c))
+        give back
+    }
+    cr_two(c, ccursor_next_line(cs, c))
+}
+
+-- ---------------------------------------------------------------------------------------
+-- CCursorRange, worked on in cr_*.
+
+pilot mut cr_primary = 0
+pilot mut cr_secondary = 0
+pilot mut cr_has_hpos = false
+pilot mut cr_hpos = 0.0
+
+task cr_one(c: int) -> void {
+    cr_primary = c
+    cr_secondary = c
+    cr_has_hpos = false
+}
+
+-- CCursorRange::two(min, max): primary = max.
+task cr_two(lo: int, hi: int) -> void {
+    cr_primary = hi
+    cr_secondary = lo
+    cr_has_hpos = false
+}
+
+task cr_is_empty() -> bool {
+    give back cr_primary == cr_secondary
+}
+
+task cr_min() -> int {
+    if cr_primary <= cr_secondary { give back cr_primary }
+    give back cr_secondary
+}
+
+task cr_max() -> int {
+    if cr_primary <= cr_secondary { give back cr_secondary }
+    give back cr_primary
+}
+
+-- TextCursorState::range: both ends clamped to the galley.
+task cr_clamp(g: int) -> void {
+    cr_primary = clamp_cursor(g, cr_primary)
+    cr_secondary = clamp_cursor(g, cr_secondary)
+}
+
+-- CCursorRange::on_key_press (not macOS). True when it handled the key.
+task cr_on_key_press(g: int, text: word, mods: int, key: int) -> bool {
+    pilot command = (mods & 8) != 0
+    pilot ctrl = (mods & 2) != 0
+    pilot alt = (mods & 1) != 0
+    pilot shift = (mods & 4) != 0
+    -- Key::A, ArrowDown 0, ArrowLeft 1, ArrowRight 2, ArrowUp 3, Home 10, End 11.
+    if key == 46 and command {
+        cr_two(g_begin(), g_end(g))
+        give back true
+    }
+    if (key == 1 or key == 2) and mods == 0 and not cr_is_empty() {
+        if key == 1 { cr_one(cr_min()) } else { cr_one(cr_max()) }
+        give back true
+    }
+    if key <= 3 or key == 10 or key == 11 {
+        hp_has = cr_has_hpos
+        hp = cr_hpos
+        pilot mut c = cr_primary
+        pilot mut keep_hpos = false
+        if key == 1 {
+            if alt or ctrl { c = ccursor_previous_word(text, c) } else { c = cursor_left_one_character(c) }
+        }
+        if key == 2 {
+            if alt or ctrl { c = ccursor_next_word(text, c) } else { c = cursor_right_one_character(g, c) }
+        }
+        if key == 3 {
+            if command {
+                c = g_begin()
+            } else {
+                c = cursor_up_one_row(g, c)
+                keep_hpos = hp_has
+            }
+        }
+        if key == 0 {
+            if command {
+                c = g_end(g)
+            } else {
+                c = cursor_down_one_row(g, c)
+                keep_hpos = hp_has
+            }
+        }
+        if key == 10 {
+            if ctrl { c = g_begin() } else { c = cursor_begin_of_row(g, c) }
+        }
+        if key == 11 {
+            if ctrl { c = g_end(g) } else { c = cursor_end_of_row(g, c) }
+        }
+        cr_primary = c
+        cr_has_hpos = keep_hpos
+        cr_hpos = hp
+        if not shift { cr_secondary = cr_primary }
+        give back true
+    }
+    give back false
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Painting.
+
+-- cursor_rect: the cursor's rect in galley coordinates, at least a row high, grown 1.5.
+task cursor_rect(g: int, c: int, row_height: num) -> ERect {
+    pos_from_cursor(g, c)
+    pilot mut y1 = pc_y1
+    pilot lo = fadd(pc_y0, row_height)
+    if y1 < lo { y1 = lo }
+    give back expand(rect(pc_x, pc_y0, pc_x, y1), 1.5)
+}
+
+-- paint_text_selection on a copy of galley g (egui's Arc::make_mut): the selected glyphs
+-- take the selection stroke colour and a selection rect goes under them. Returns the copy.
+task paint_text_selection(g: int, bg: int, text_color: int) -> int {
+    if cr_is_empty() { give back g }
+    pilot dup = galley_clone(g)
+    layout_from_cursor(g, cr_min())
+    pilot min_row = lc_row
+    pilot min_col = lc_col
+    layout_from_cursor(g, cr_max())
+    pilot max_row = lc_row
+    pilot max_col = lc_col
+    for each ri in min_row..max_row + 1 {
+        pilot r = gl_row(dup, ri)
+        pilot mut left = 0.0
+        if ri == min_row { left = row_x_offset(r, min_col) }
+        pilot mut right = 0.0
+        if ri == max_row {
+            right = row_x_offset(r, max_col)
+        } else {
+            pilot mut nl = 0.0
+            if row_ends_nl(r) { nl = f32r(rw_get(r, R_SY) / 2.0) }
+            right = fadd(rw_get(r, R_SX), nl)
+        }
+        pilot v0 = rw_get(r, R_MV0).to_int()
+        pilot nv = rw_get(r, R_MNV).to_int()
+        pilot i0 = rw_get(r, R_MI0).to_int()
+        pilot ni = rw_get(r, R_MNI).to_int()
+        pilot nv0 = sm_vertex_count()
+        pilot ni0 = sm_index_count()
+        -- Copy the row's vertices, recolouring the selected glyphs'.
+        pilot ng = row_glyphs(r)
+        pilot g0 = rw_get(r, R_G0).to_int()
+        pilot gvr1 = rw_get(r, R_GVR1).to_int()
+        pilot mut fv = gvr1
+        pilot mut lv = gvr1
+        if ng > 0 {
+            pilot mut first = 0
+            if ri == min_row { first = min_col }
+            pilot mut last = ng
+            if ri == max_row { last = max_col }
+            if first < ng { fv = gy_get(g0 + first, G_FV).to_int() }
+            if last < ng { lv = gy_get(g0 + last, G_FV).to_int() }
+        }
+        for each k in 0..nv {
+            pilot j = v0 + k
+            pilot mut c = sm_c[j]
+            if ng > 0 and k >= fv and k < lv { c = text_color }
+            sm_vertex(sm_x[j], sm_y[j], sm_u[j], sm_v[j], c)
+        }
+        -- Mesh::add_colored_rect, its 6 indices moved to glyph_index_start.
+        pilot sy = rw_get(r, R_SY)
+        sm_vertex(left, 0.0, 0.0, 0.0, bg)
+        sm_vertex(right, 0.0, 0.0, 0.0, bg)
+        sm_vertex(left, sy, 0.0, 0.0, bg)
+        sm_vertex(right, sy, 0.0, 0.0, bg)
+        pilot gis = rw_get(r, R_GIS).to_int()
+        for each k in 0..gis { sm_index(sm_i[i0 + k]) }
+        sm_index(nv)
+        sm_index(nv + 1)
+        sm_index(nv + 2)
+        sm_index(nv + 2)
+        sm_index(nv + 1)
+        sm_index(nv + 3)
+        for each k in gis..ni { sm_index(sm_i[i0 + k]) }
+        pilot at = r * RW_STRIDE
+        rw_d[at + R_MV0] = nv0.to_num()
+        rw_d[at + R_MNV] = (nv + 4).to_num()
+        rw_d[at + R_MI0] = ni0.to_num()
+        rw_d[at + R_MNI] = (ni + 6).to_num()
+        -- Mesh::calc_bounds.
+        pilot mut bx0 = inf()
+        pilot mut by0 = inf()
+        pilot mut bx1 = 0.0 - inf()
+        pilot mut by1 = 0.0 - inf()
+        for each k in nv0..sm_vertex_count() {
+            if sm_x[k] < bx0 { bx0 = sm_x[k] }
+            if sm_y[k] < by0 { by0 = sm_y[k] }
+            if sm_x[k] > bx1 { bx1 = sm_x[k] }
+            if sm_y[k] > by1 { by1 = sm_y[k] }
+        }
+        rw_d[at + R_MB] = bx0
+        rw_d[at + R_MB + 1] = by0
+        rw_d[at + R_MB + 2] = bx1
+        rw_d[at + R_MB + 3] = by1
+    }
+    give back dup
+}
+
+-- A copy of galley g with copies of its rows (the rows' glyphs and meshes are shared
+-- until changed).
+task galley_clone(g: int) -> int {
+    pilot ng = gl_d.length() / GL_STRIDE
+    for each f in 0..GL_STRIDE { gl_d.push(gl_d[g * GL_STRIDE + f]) }
+    pilot n = gl_rows(g)
+    pilot r0 = rw_d.length() / RW_STRIDE
+    for each k in 0..n {
+        pilot r = gl_row(g, k)
+        for each f in 0..RW_STRIDE { rw_d.push(rw_d[r * RW_STRIDE + f]) }
+    }
+    gl_d[ng * GL_STRIDE + L_R0] = r0.to_num()
+    give back ng
+}

@@ -364,6 +364,8 @@ shape Response {
     highlighted: bool
     -- clicked = clicked_by(Primary); the others by their button.
     clicked: bool
+    -- The click came from Space/Enter on the focused widget (FAKE_PRIMARY_CLICKED).
+    fake_clicked: bool
     secondary_clicked: bool
     middle_clicked: bool
     double_clicked: bool
@@ -428,12 +430,13 @@ task get_response(id: int, r: ERect, ir: ERect, sense: int, l: int, enabled: boo
     pilot fake_click = enabled and senses_click and focused and (key_pressed(KEY_SPACE) or key_pressed(KEY_ENTER))
     -- SurrenderFocusOn::Clicks: a click elsewhere takes the focus away.
     if ps_any_click() and not hovered and focused { surrender_focus(id) }
-    pilot clicked = fake_click or (clicked_flag and ps_button_clicked_n(0, 1))
+    pilot real_click = clicked_flag and ps_button_clicked_n(0, 1)
+    pilot clicked = fake_click or real_click
     pilot secondary = long_touched or (clicked_flag and ps_button_clicked_n(1, 1))
     pilot middle = clicked_flag and ps_button_clicked_n(2, 1)
     pilot double = clicked_flag and ps_button_clicked_n(0, 2)
     pilot triple = clicked_flag and ps_button_clicked_n(0, 3)
-    give back Response { id: id, rect: r, interact_rect: ir, sense: sense, layer: l, enabled: enabled, contains_pointer: contains_pointer, hovered: hovered, highlighted: false, clicked: clicked, secondary_clicked: secondary, middle_clicked: middle, double_clicked: double, triple_clicked: triple, long_touched: long_touched, pointer_down_on: down_on, dragged: dragged, drag_started: drag_started, drag_stopped: drag_stopped, has_ipos: has_ipos, ipx: ipx, ipy: ipy, has_focus: is_focused and has_focus(id), changed: false, intrinsic_w: -1.0, intrinsic_h: -1.0, close: false }
+    give back Response { id: id, rect: r, interact_rect: ir, sense: sense, layer: l, enabled: enabled, contains_pointer: contains_pointer, hovered: hovered, highlighted: false, clicked: clicked, fake_clicked: fake_click and not real_click, secondary_clicked: secondary, middle_clicked: middle, double_clicked: double, triple_clicked: triple, long_touched: long_touched, pointer_down_on: down_on, dragged: dragged, drag_started: drag_started, drag_stopped: drag_stopped, has_ipos: has_ipos, ipx: ipx, ipy: ipy, has_focus: is_focused and has_focus(id), changed: false, intrinsic_w: -1.0, intrinsic_h: -1.0, close: false }
 }
 
 -- Context::read_response: the response of a widget from this pass's rects, else the last

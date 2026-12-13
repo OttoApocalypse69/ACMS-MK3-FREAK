@@ -1,17 +1,23 @@
 -- acms::text_edit: egui's TextEdit (egui 0.36.2 widgets/text_edit/builder.rs).
 --
 -- A TextEdit is a shape holding its text: te_show changes te.text when the user edits it.
--- This first part lays out and paints it, with the AtomLayout of a single growing,
--- shrinking text atom inside Frame::new().inner_margin(margin). Not ported yet: keyboard
--- focus, editing events, the cursor and selection (text_selection), hint texts, prefixes
--- and suffixes, passwords.
+-- It is laid out as the AtomLayout of a single growing, shrinking text atom inside
+-- Frame::new().inner_margin(margin). Clicking or dragging focuses it and places the
+-- cursor or the selection (text_selection); while it has focus it takes this pass's key
+-- and text events: typing, Backspace/Delete (with Ctrl: words), arrows/Home/End (Shift
+-- selects, Ctrl jumps words), Ctrl+A, Ctrl+Z / Ctrl+Y (the Undoer), Enter (ends a single
+-- line edit). Not ported yet: hint texts, prefixes and suffixes, passwords, char limits,
+-- copy/cut/paste events, IME.
+use std::math
 use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fround}
 use self::emath::{ERect, ALIGN_MIN, ALIGN_MAX, rect, rect_from_min_size, width, height, at_least, at_most, emax, emin, expand, intersect, sub_margin, add_margin, align_size_within_rect, floor_ui}
 use self::style::{Style, WV, TS_MONOSPACE, TS_BODY, TRANSPARENT, style_wv, text_edit_bg_color}
-use self::context::{id_with, mem_find, mem_get_or_insert, md_d, in_ppp, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, SENSE_FOCUSABLE}
+use self::context::{id_with, mem_find, mem_get_or_insert, md_d, in_ppp, in_time, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, SENSE_FOCUSABLE, fo_has, fo_id, has_focus, request_focus, surrender_focus, set_focus_lock_filter, filter_matches, sn_has_dragged, sn_dragged}
+use self::input::{ie_kind, ie_a, ie_b, ie_c, ie_text, EV_KEY, EV_TEXT, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_COMMAND, KEY_TAB, KEY_ENTER, KEY_BACKSPACE, KEY_DELETE, KEY_H, KEY_K, KEY_U, KEY_W, KEY_Y, KEY_Z, is_mods, is_focused, ps_any_pressed}
+use self::text_select::{cc, cc_index, cc_prefer, cc_add, cr_primary, cr_secondary, cr_has_hpos, cr_hpos, cr_one, cr_min, cr_max, cr_is_empty, cr_clamp, cr_on_key_press, g_end, cursor_from_pos, pos_from_cursor, pc_x, cursor_begin_of_paragraph, cursor_end_of_paragraph, ccursor_previous_word, ccursor_next_word, select_word_at, select_line_at, tb_insert, tb_delete, tb_text, cursor_rect, paint_text_selection}
 use self::shapes::{SK_INSIDE}
 use self::text::{ELLIPSIS, NO_ROW_LIMIT, job_wrap, job_new, job_section, section_format, job_layout_options, layout_job, gl_get, L_RECT}
-use self::ui::{Ui, Response, Painter, ui_available_size, au_w, au_h, ui_allocate_space, ui_interact, ui_next_auto_id, ui_make_persistent_id, ui_is_rect_visible, response_state, painter_rect_at, painter_galley, painter_with_clip, galley_w, galley_h}
+use self::ui::{Ui, Response, Painter, ui_available_size, au_w, au_h, ui_allocate_space, ui_interact, ui_next_auto_id, ui_make_persistent_id, ui_is_rect_visible, response_state, painter_rect_at, painter_line_segment, painter_galley, painter_with_clip, galley_w, galley_h}
 use self::widgets::{font_resolve, fr_size, fr_family, fr_row_height, margin_round}
 
 shape TextEdit {
@@ -68,9 +74,517 @@ task te_interactive(te: TextEdit, v: bool) -> TextEdit {
     give back te
 }
 
--- TextEditState's text_offset, in memory under the widget id (2 nums).
+-- TextEditState in memory under te_state_key(id), TS_* slots: text_offset, the cursor range
+-- (TextCursorState) and last_interaction_time.
+pilot TS_OFF_X = 0
+pilot TS_OFF_Y = 1
+pilot TS_HAS_RANGE = 2
+pilot TS_PRIMARY = 3
+pilot TS_SECONDARY = 4
+pilot TS_HAS_HPOS = 5
+pilot TS_HPOS = 6
+pilot TS_LAST_TIME = 7
+pilot TS_SLOTS = 8
+
 task te_state_key(id: int) -> int {
     give back id_with(id, 0x7465787465646974)
+}
+
+-- Context::text_edit_focused: the focused widget is a TextEdit.
+task text_edit_focused() -> bool {
+    give back fo_has and mem_find(te_state_key(fo_id)) >= 0
+}
+
+-- The TextEditState being worked on.
+pilot mut ts_off_x = 0.0
+pilot mut ts_off_y = 0.0
+pilot mut ts_has_range = false
+pilot mut ts_last_time = 0.0
+
+task ts_load(id: int) -> void {
+    pilot at = mem_find(te_state_key(id))
+    if at < 0 {
+        ts_off_x = 0.0
+        ts_off_y = 0.0
+        ts_has_range = false
+        cr_one(0)
+        ts_last_time = 0.0
+        give back
+    }
+    ts_off_x = md_d[at + TS_OFF_X]
+    ts_off_y = md_d[at + TS_OFF_Y]
+    ts_has_range = md_d[at + TS_HAS_RANGE] > 0.0
+    cr_primary = md_d[at + TS_PRIMARY].to_int()
+    cr_secondary = md_d[at + TS_SECONDARY].to_int()
+    cr_has_hpos = md_d[at + TS_HAS_HPOS] > 0.0
+    cr_hpos = md_d[at + TS_HPOS]
+    ts_last_time = md_d[at + TS_LAST_TIME]
+}
+
+task ts_store(id: int) -> void {
+    pilot at = mem_get_or_insert(te_state_key(id), TS_SLOTS)
+    md_d[at + TS_OFF_X] = ts_off_x
+    md_d[at + TS_OFF_Y] = ts_off_y
+    md_d[at + TS_HAS_RANGE] = bool_num(ts_has_range)
+    md_d[at + TS_PRIMARY] = cr_primary.to_num()
+    md_d[at + TS_SECONDARY] = cr_secondary.to_num()
+    md_d[at + TS_HAS_HPOS] = bool_num(cr_has_hpos)
+    md_d[at + TS_HPOS] = cr_hpos
+    md_d[at + TS_LAST_TIME] = ts_last_time
+}
+
+task bool_num(b: bool) -> num {
+    if b { give back 1.0 }
+    give back 0.0
+}
+
+-- ---------------------------------------------------------------------------------------
+-- The Undoer of each TextEdit (egui util::undoer, default settings), its states being
+-- (cursor range, text). ud_* are the undo and redo stacks of every edit, in order.
+
+pilot UNDO_MAX = 100
+pilot UNDO_STABLE_TIME = 1.0
+pilot UNDO_AUTO_SAVE = 30.0
+
+pilot mut ud_owner: List<int> = []
+pilot mut ud_redo: List<bool> = []
+pilot mut ud_p: List<int> = []
+pilot mut ud_s: List<int> = []
+pilot mut ud_hh: List<bool> = []
+pilot mut ud_h: List<num> = []
+pilot mut ud_text: List<word> = []
+-- The flux (changes not settled yet) of each edit.
+pilot mut ux_owner: List<int> = []
+pilot mut ux_start: List<num> = []
+pilot mut ux_change: List<num> = []
+pilot mut ux_p: List<int> = []
+pilot mut ux_s: List<int> = []
+pilot mut ux_hh: List<bool> = []
+pilot mut ux_h: List<num> = []
+pilot mut ux_text: List<word> = []
+
+-- List without entry i.
+task rm_int(xs: List<int>, i: int) -> List<int> {
+    pilot mut out: List<int> = []
+    for each k in 0..xs.length() {
+        if k != i { out.push(xs[k]) }
+    }
+    give back out
+}
+
+task rm_bool(xs: List<bool>, i: int) -> List<bool> {
+    pilot mut out: List<bool> = []
+    for each k in 0..xs.length() {
+        if k != i { out.push(xs[k]) }
+    }
+    give back out
+}
+
+task rm_num(xs: List<num>, i: int) -> List<num> {
+    pilot mut out: List<num> = []
+    for each k in 0..xs.length() {
+        if k != i { out.push(xs[k]) }
+    }
+    give back out
+}
+
+task rm_word(xs: List<word>, i: int) -> List<word> {
+    pilot mut out: List<word> = []
+    for each k in 0..xs.length() {
+        if k != i { out.push(xs[k]) }
+    }
+    give back out
+}
+
+-- The last entry of an owner's stack, or -1.
+task ud_back(owner: int, redo: bool) -> int {
+    pilot mut i = ud_owner.length() - 1
+    while i >= 0 {
+        if ud_owner[i] == owner and ud_redo[i] == redo { give back i }
+        i = i - 1
+    }
+    give back -1
+}
+
+task ud_count(owner: int, redo: bool) -> int {
+    pilot mut n = 0
+    for each i in 0..ud_owner.length() {
+        if ud_owner[i] == owner and ud_redo[i] == redo { n = n + 1 }
+    }
+    give back n
+}
+
+-- The current state (cr_*, text) equals stack entry i.
+task ud_is_current(i: int, text: word) -> bool {
+    if i < 0 { give back false }
+    if ud_p[i] != cr_primary or ud_s[i] != cr_secondary or ud_hh[i] != cr_has_hpos { give back false }
+    if cr_has_hpos and ud_h[i] != cr_hpos { give back false }
+    give back ud_text[i] == text
+}
+
+task ud_push(owner: int, redo: bool, text: word) -> void {
+    ud_owner.push(owner)
+    ud_redo.push(redo)
+    ud_p.push(cr_primary)
+    ud_s.push(cr_secondary)
+    ud_hh.push(cr_has_hpos)
+    ud_h.push(cr_hpos)
+    ud_text.push(text)
+}
+
+task ud_remove(i: int) -> void {
+    ud_owner = rm_int(ud_owner, i)
+    ud_redo = rm_bool(ud_redo, i)
+    ud_p = rm_int(ud_p, i)
+    ud_s = rm_int(ud_s, i)
+    ud_hh = rm_bool(ud_hh, i)
+    ud_h = rm_num(ud_h, i)
+    ud_text = rm_word(ud_text, i)
+}
+
+task ud_clear_redos(owner: int) -> void {
+    pilot mut i = ud_back(owner, true)
+    while i >= 0 {
+        ud_remove(i)
+        i = ud_back(owner, true)
+    }
+}
+
+task ux_find(owner: int) -> int {
+    for each i in 0..ux_owner.length() {
+        if ux_owner[i] == owner { give back i }
+    }
+    give back -1
+}
+
+task ux_drop(owner: int) -> void {
+    pilot i = ux_find(owner)
+    if i >= 0 {
+        ux_owner = rm_int(ux_owner, i)
+        ux_start = rm_num(ux_start, i)
+        ux_change = rm_num(ux_change, i)
+        ux_p = rm_int(ux_p, i)
+        ux_s = rm_int(ux_s, i)
+        ux_hh = rm_bool(ux_hh, i)
+        ux_h = rm_num(ux_h, i)
+        ux_text = rm_word(ux_text, i)
+    }
+}
+
+task ux_set(owner: int, start: num, change: num, text: word) -> void {
+    ux_drop(owner)
+    ux_owner.push(owner)
+    ux_start.push(start)
+    ux_change.push(change)
+    ux_p.push(cr_primary)
+    ux_s.push(cr_secondary)
+    ux_hh.push(cr_has_hpos)
+    ux_h.push(cr_hpos)
+    ux_text.push(text)
+}
+
+-- Undoer::add_undo.
+task undo_add(owner: int, text: word) -> void {
+    if not ud_is_current(ud_back(owner, false), text) { ud_push(owner, false, text) }
+    while ud_count(owner, false) > UNDO_MAX {
+        pilot mut first = -1
+        for each i in 0..ud_owner.length() {
+            if first < 0 and ud_owner[i] == owner and not ud_redo[i] { first = i }
+        }
+        ud_remove(first)
+    }
+    ux_drop(owner)
+}
+
+-- Undoer::feed_state with the current state.
+task undo_feed(owner: int, time: num, text: word) -> void {
+    pilot back = ud_back(owner, false)
+    if back < 0 {
+        undo_add(owner, text)
+        give back
+    }
+    if ud_is_current(back, text) {
+        ux_drop(owner)
+        give back
+    }
+    ud_clear_redos(owner)
+    pilot x = ux_find(owner)
+    if x < 0 {
+        ux_set(owner, time, time, text)
+        give back
+    }
+    pilot same = ux_p[x] == cr_primary and ux_s[x] == cr_secondary and ux_hh[x] == cr_has_hpos and (not cr_has_hpos or ux_h[x] == cr_hpos) and ux_text[x] == text
+    if same {
+        if f32r(time - ux_change[x]) >= UNDO_STABLE_TIME { undo_add(owner, text) }
+    } else {
+        if f32r(time - ux_start[x]) >= UNDO_AUTO_SAVE {
+            undo_add(owner, text)
+        } else {
+            ux_set(owner, ux_start[x], time, text)
+        }
+    }
+}
+
+-- Undoer::undo: true with the state to go back to in cr_* and un_text.
+pilot mut un_text = ""
+
+task undo_undo(owner: int, text: word) -> bool {
+    pilot n = ud_count(owner, false)
+    pilot back = ud_back(owner, false)
+    pilot mut has_undo = n > 1
+    if n == 1 { has_undo = not ud_is_current(back, text) }
+    if not has_undo { give back false }
+    ux_drop(owner)
+    if ud_is_current(back, text) {
+        ud_redo[back] = true
+        -- Move it to the end so it is the last redo.
+        ud_push(owner, true, text)
+        ud_remove(back)
+    } else {
+        ud_push(owner, true, text)
+    }
+    give back ud_load(ud_back(owner, false))
+}
+
+task undo_redo(owner: int, text: word) -> bool {
+    pilot back = ud_back(owner, false)
+    if back >= 0 and not ud_is_current(back, text) {
+        ud_clear_redos(owner)
+        give back false
+    }
+    pilot r = ud_back(owner, true)
+    if r < 0 { give back false }
+    ud_redo[r] = false
+    -- It becomes the newest undo: move it to the end.
+    cr_primary = ud_p[r]
+    cr_secondary = ud_s[r]
+    cr_has_hpos = ud_hh[r]
+    cr_hpos = ud_h[r]
+    pilot w = ud_text[r]
+    ud_remove(r)
+    ud_push(owner, false, w)
+    give back ud_load(ud_back(owner, false))
+}
+
+task ud_load(i: int) -> bool {
+    if i < 0 { give back false }
+    cr_primary = ud_p[i]
+    cr_secondary = ud_s[i]
+    cr_has_hpos = ud_hh[i]
+    cr_hpos = ud_h[i]
+    un_text = ud_text[i]
+    give back true
+}
+
+-- ---------------------------------------------------------------------------------------
+-- events(): this pass's key and text events on a focused TextEdit.
+
+pilot TE_FILTER = 6
+pilot mut ev_galley = 0
+
+-- Runs the events on te.text with cursor range cr_*; the galley after them in ev_galley.
+-- True when the text changed.
+task te_events(te: TextEdit, id: int, g0: int, size: num, family: int, color: int, line_height: num, wrap_width: num) -> bool {
+    pilot mut g = g0
+    -- The cursor range, or the galley's end (cursor_at_end).
+    if ts_has_range { cr_clamp(g) } else { cr_one(g_end(g)) }
+    undo_feed(id, in_time, te.text)
+    pilot mut any_change = false
+    pilot mut going = true
+    for each i in 0..ie_kind.length() {
+        pilot kind = ie_kind[i]
+        if going and (kind == EV_KEY or kind == EV_TEXT) {
+            pilot mut mutated = false
+            if kind == EV_TEXT {
+                pilot s = ie_text[i]
+                if s.byte_length() > 0 and s != "\n" and s != "\r" {
+                    pilot c = te_delete_selected(te)
+                    pilot added = tb_insert(te.text, cc_index(c), s)
+                    te.text = tb_text
+                    cr_one(cc_add(c, added))
+                    mutated = true
+                }
+            }
+            pilot key = ie_a[i].to_int()
+            pilot pressed = ie_b[i] > 0.5
+            pilot mods = ie_c[i].to_int()
+            if kind == EV_KEY and pressed and filter_matches(TE_FILTER, key) {
+                pilot command = (mods & MOD_COMMAND) != 0
+                pilot ctrl = (mods & MOD_CTRL) != 0
+                pilot shift = (mods & MOD_SHIFT) != 0
+                pilot alt = (mods & MOD_ALT) != 0
+                if cr_on_key_press(g, te.text, mods, key) {
+                    -- Moved the cursor only.
+                } else {
+                    if key == KEY_TAB and te.multiline {
+                        pilot c = te_delete_selected(te)
+                        pilot added = tb_insert(te.text, cc_index(c), "\t")
+                        te.text = tb_text
+                        cr_one(cc_add(c, added))
+                        mutated = true
+                    } else {
+                        if key == KEY_ENTER and not ctrl and not command {
+                            if te.multiline {
+                                pilot c = te_delete_selected(te)
+                                pilot added = tb_insert(te.text, cc_index(c), "\n")
+                                te.text = tb_text
+                                cr_one(cc_add(c, added))
+                                mutated = true
+                            } else {
+                                -- End input with Enter.
+                                surrender_focus(id)
+                                going = false
+                            }
+                        } else {
+                            if (command and not shift and not alt and key == KEY_Y) or (command and shift and key == KEY_Z) {
+                                if undo_redo(id, te.text) {
+                                    te.text = un_text
+                                    mutated = true
+                                }
+                            } else {
+                                if command and key == KEY_Z {
+                                    if undo_undo(id, te.text) {
+                                        te.text = un_text
+                                        mutated = true
+                                    }
+                                } else {
+                                    mutated = te_mutating_key(te, g, key, ctrl, alt, shift)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if mutated {
+                any_change = true
+                g = te_layout(te, size, family, color, line_height, wrap_width)
+            }
+        }
+    }
+    ts_has_range = true
+    undo_feed(id, in_time, te.text)
+    ev_galley = g
+    give back any_change
+}
+
+-- TextBuffer::delete_selected on te.text: the cursor where the selection was.
+task te_delete_selected(te: TextEdit) -> int {
+    pilot lo = cr_min()
+    pilot hi = cr_max()
+    tb_delete(te.text, cc_index(lo), cc_index(hi))
+    te.text = tb_text
+    give back cc(cc_index(lo), true)
+}
+
+task te_delete_range(te: TextEdit, lo: int, hi: int) -> int {
+    tb_delete(te.text, cc_index(lo), cc_index(hi))
+    te.text = tb_text
+    give back cc(cc_index(lo), true)
+}
+
+task te_delete_previous_char(te: TextEdit, c: int) -> int {
+    if cc_index(c) > 0 { give back te_delete_range(te, cc(cc_index(c) - 1, cc_prefer(c)), c) }
+    give back c
+}
+
+task te_delete_next_char(te: TextEdit, c: int) -> int {
+    give back te_delete_range(te, c, cc_add(c, 1))
+}
+
+-- check_for_mutating_key_press (not macOS): true when the text changed (with the cursor
+-- in cr_*).
+task te_mutating_key(te: TextEdit, g: int, key: int, ctrl: bool, alt: bool, shift: bool) -> bool {
+    pilot single = cr_is_empty()
+    pilot mut c = 0
+    if key == KEY_BACKSPACE {
+        if single {
+            if alt or ctrl {
+                c = te_delete_range(te, ccursor_previous_word(te.text, cr_primary), cr_primary)
+            } else {
+                c = te_delete_previous_char(te, cr_primary)
+            }
+        } else {
+            c = te_delete_selected(te)
+        }
+        cr_one(c)
+        give back true
+    }
+    -- Shift+Delete is cut on Windows only.
+    if key == KEY_DELETE {
+        if single {
+            if alt or ctrl {
+                c = te_delete_range(te, cr_primary, ccursor_next_word(te.text, cr_primary))
+            } else {
+                c = te_delete_next_char(te, cr_primary)
+            }
+        } else {
+            c = te_delete_selected(te)
+        }
+        cr_one(cc(cc_index(c), true))
+        give back true
+    }
+    if key == KEY_H and ctrl {
+        cr_one(te_delete_previous_char(te, cr_primary))
+        give back true
+    }
+    if key == KEY_K and ctrl {
+        pilot lo = cr_min()
+        pilot hi = cursor_end_of_paragraph(g, cr_max())
+        if lo == hi { c = te_delete_next_char(te, lo) } else { c = te_delete_range(te, lo, hi) }
+        cr_one(c)
+        give back true
+    }
+    if key == KEY_U and ctrl {
+        pilot lo = cursor_begin_of_paragraph(g, cr_min())
+        pilot hi = cr_max()
+        if lo == hi { c = te_delete_previous_char(te, lo) } else { c = te_delete_range(te, lo, hi) }
+        cr_one(c)
+        give back true
+    }
+    if key == KEY_W and ctrl {
+        if single {
+            c = te_delete_range(te, ccursor_previous_word(te.text, cr_primary), cr_primary)
+        } else {
+            c = te_delete_selected(te)
+        }
+        cr_one(c)
+        give back true
+    }
+    give back false
+}
+
+-- TextCursorState::pointer_interaction: true when the pointer placed the cursor.
+task te_pointer_interaction(resp: Response, text: word, at_pointer: int, g: int, dragged: bool) -> bool {
+    if resp.double_clicked {
+        select_word_at(text, at_pointer)
+        ts_has_range = true
+        give back true
+    }
+    if resp.triple_clicked {
+        select_line_at(text, at_pointer)
+        ts_has_range = true
+        give back true
+    }
+    if (resp.sense & SENSE_DRAG) == 0 { give back false }
+    if resp.hovered and ps_any_pressed() {
+        if (is_mods & MOD_SHIFT) != 0 and ts_has_range {
+            cr_clamp(g)
+            cr_primary = at_pointer
+            cr_has_hpos = false
+        } else {
+            cr_one(at_pointer)
+        }
+        ts_has_range = true
+        give back true
+    }
+    if dragged {
+        if ts_has_range {
+            cr_clamp(g)
+            cr_primary = at_pointer
+        }
+        give back true
+    }
+    give back false
 }
 
 -- Where te_show put the text (TextEditOutput's galley_pos and text_clip_rect).
@@ -106,6 +620,9 @@ task te_show(u: Ui, te: TextEdit) -> Response {
     }
     pilot mut sense = SENSE_HOVER
     if te.interactive { sense = SENSE_CLICK | SENSE_DRAG | SENSE_FOCUSABLE }
+    ts_load(id)
+    -- Without focus the selection collapses to its primary end.
+    if not has_focus(id) and ts_has_range { cr_one(cr_primary) }
     -- AtomLayout::measure with Frame::new().inner_margin(margin).
     pilot mx = te.margin_x
     pilot my = te.margin_y
@@ -113,7 +630,33 @@ task te_show(u: Ui, te: TextEdit) -> Response {
     pilot mut aw = at_least(at_most(available_width, allocate_width), allocate_width)
     pilot ah = at_least(avail_h, min_height)
     pilot inner_avail_w = fsub(aw, fadd(mx, mx))
-    pilot g = te_layout(te, size, family, color, line_height, inner_avail_w)
+    pilot mut g = te_layout(te, size, family, color, line_height, inner_avail_w)
+    -- The atom's closure handles the events before the layout is measured.
+    pilot mut has_cursor_range = false
+    pilot mut prev_has = false
+    pilot mut prev_p = 0
+    pilot mut prev_s = 0
+    pilot mut prev_hh = false
+    pilot mut prev_h = 0.0
+    pilot mut text_changed = false
+    if te.interactive and has_focus(id) {
+        set_focus_lock_filter(id, TE_FILTER)
+        if ts_has_range {
+            cr_clamp(g)
+            prev_has = true
+            prev_p = cr_primary
+            prev_s = cr_secondary
+            prev_hh = cr_has_hpos
+            prev_h = cr_hpos
+        }
+        text_changed = te_events(te, id, g, size, family, color, line_height, inner_avail_w)
+        g = ev_galley
+        has_cursor_range = true
+    }
+    pilot cur_p = cr_primary
+    pilot cur_s = cr_secondary
+    pilot cur_hh = cr_has_hpos
+    pilot cur_h = cr_hpos
     pilot mut atom_w = galley_w(g)
     pilot atom_h = at_least(galley_h(g), min_inner_height)
     if te.clip_text { atom_w = at_most(atom_w, inner_avail_w) }
@@ -125,8 +668,12 @@ task te_show(u: Ui, te: TextEdit) -> Response {
     pilot v = style_wv(s, response_state(resp))
     pilot mut bg = te.bg
     if bg == -1 { bg = text_edit_bg_color(s) }
-    pilot sw = v.bg_stroke_w
-    pilot sc = v.bg_stroke_c
+    pilot mut sw = v.bg_stroke_w
+    pilot mut sc = v.bg_stroke_c
+    if resp.has_focus {
+        sw = s.selection_stroke_w
+        sc = s.selection_stroke_c
+    }
     pilot add = margin_round(fsub(v.expansion, sw))
     pilot in_x = fadd(mx, add)
     pilot in_y = fadd(my, add)
@@ -140,8 +687,26 @@ task te_show(u: Ui, te: TextEdit) -> Response {
     pilot cell = rect(inner_rect.x0, inner_rect.y0, fadd(inner_rect.x0, fadd(atom_w, floor_ui(extra))), inner_rect.y1)
     pilot text_rect = align_size_within_rect(te.align_x, te.align_y, atom_w, atom_h, cell)
     te_inner = text_rect
-    te_galley = g
     pilot painter = painter_with_clip(u.painter, intersect(expand(text_rect, 1.0), u.painter.clip))
+    -- The Space/Enter click of a focused widget is not a click here.
+    if resp.fake_clicked { resp.clicked = false }
+    pilot gleft = gl_get(g, L_RECT)
+    if te.interactive and resp.has_ipos {
+        pilot px = fadd(fadd(fsub(resp.ipx, text_rect.x0), ts_off_x), gleft)
+        pilot py = fadd(fsub(resp.ipy, text_rect.y0), ts_off_y)
+        pilot at_pointer = cursor_from_pos(g, px, py)
+        pilot dragged = sn_has_dragged and sn_dragged == id
+        cr_primary = cur_p
+        cr_secondary = cur_s
+        cr_has_hpos = cur_hh
+        cr_hpos = cur_h
+        pilot did_interact = te_pointer_interaction(resp, te.text, at_pointer, g, dragged)
+        if did_interact or resp.clicked {
+            request_focus(id)
+            ts_last_time = in_time
+        }
+    }
+    if text_changed { resp.changed = true }
     pilot gw = galley_w(g)
     pilot gh = galley_h(g)
     pilot placed = intersect(align_size_within_rect(te.align_x, te.align_y, gw, gh, text_rect), text_rect)
@@ -149,28 +714,69 @@ task te_show(u: Ui, te: TextEdit) -> Response {
     pilot gy = placed.y0
     pilot align_off_x = fsub(text_rect.x0, gx)
     pilot align_off_y = fsub(text_rect.y0, gy)
-    pilot key = te_state_key(id)
-    pilot mut off_x = 0.0
-    pilot at = mem_find(key)
-    if at >= 0 { off_x = md_d[at] }
     if te.clip_text and align_off_x == 0.0 {
-        -- No focus yet, so the cursor is at 0.
-        pilot cursor_x = 0.0
+        pilot mut cursor_x = 0.0
+        if has_cursor_range and has_focus(id) {
+            pos_from_cursor(g, cur_p)
+            cursor_x = pc_x
+        }
+        pilot mut off_x = ts_off_x
         if not (off_x <= cursor_x and cursor_x <= fadd(off_x, width(text_rect))) {
             if cursor_x < off_x { off_x = cursor_x } else { off_x = fsub(cursor_x, width(text_rect)) }
         }
         off_x = at_least(at_most(off_x, fsub(gw, width(text_rect))), 0.0)
+        ts_off_x = off_x
+        ts_off_y = align_off_y
         gx = fsub(gx, off_x)
     } else {
-        off_x = align_off_x
+        ts_off_x = align_off_x
+        ts_off_y = align_off_y
     }
-    pilot slot = mem_get_or_insert(key, 2)
-    md_d[slot] = off_x
-    md_d[slot + 1] = align_off_y
+    pilot mut selection_changed = false
+    if has_cursor_range and prev_has {
+        selection_changed = prev_p != cur_p or prev_s != cur_s or prev_hh != cur_hh or (cur_hh and prev_h != cur_h)
+    }
     if ui_is_rect_visible(u, text_rect) {
-        painter_galley(painter, fsub(gx, gl_get(g, L_RECT)), gy, g, color)
+        pilot focused = has_focus(id)
+        pilot mut shown = g
+        if focused and ts_has_range {
+            cr_clamp(g)
+            shown = paint_text_selection(g, s.selection_bg, s.selection_stroke_c)
+        }
+        te_galley = shown
+        painter_galley(painter, fsub(gx, gleft), gy, shown, color)
+        if focused and ts_has_range {
+            pilot cr = cursor_rect(g, cr_primary, row_height)
+            pilot dx = fsub(gx, gleft)
+            if te.interactive {
+                if resp.changed or selection_changed { ts_last_time = in_time }
+                if is_focused { paint_text_cursor(u, painter, fadd(cr.x0, dx), fadd(cr.y0, gy), fadd(cr.x1, dx), fadd(cr.y1, gy), in_time - ts_last_time) }
+            }
+        }
+    } else {
+        te_galley = g
     }
+    ts_store(id)
     give back resp
+}
+
+-- text_selection::visuals::paint_text_cursor: the cursor blinks, on then off.
+task paint_text_cursor(u: Ui, p: Painter, x0: num, y0: num, x1: num, y1: num, since: num) -> void {
+    pilot s = u.style
+    if s.text_cursor_blink {
+        pilot total = fadd(s.text_cursor_on, s.text_cursor_off)
+        pilot mut cycle = since
+        if total > 0.0 { cycle = since - math::floor(since / total) * total }
+        if f32r(cycle) < s.text_cursor_on { paint_cursor_end(p, s, x0, y0, x1, y1) }
+    } else {
+        paint_cursor_end(p, s, x0, y0, x1, y1)
+    }
+}
+
+-- paint_cursor_end: a line down the middle of the cursor rect.
+task paint_cursor_end(p: Painter, s: Style, x0: num, y0: num, x1: num, y1: num) -> void {
+    pilot cx = fmul(fadd(x0, x1), 0.5)
+    painter_line_segment(p, cx, y0, cx, y1, s.text_cursor_w, s.text_cursor_c)
 }
 
 -- The default layouter: LayoutJob::simple(_singleline) with the line height and
