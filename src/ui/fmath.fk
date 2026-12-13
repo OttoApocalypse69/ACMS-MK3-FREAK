@@ -1,0 +1,135 @@
+-- acms::fmath: the bits of emath that the painter needs, with f32 rounding.
+--
+-- egui does its geometry in f32. FREAK's num is an f64, so every value that egui keeps in
+-- an f32 goes through f32r. One f64 operation followed by f32r gives the same result as the
+-- f32 operation (f64 has more than twice the bits, so the double rounding is harmless),
+-- which keeps vertex positions and colours identical to the Rust build.
+use std::math
+
+-- 2^29 + 1: splits an f64 so that the high part keeps the 24 bits of an f32.
+pilot F32_SPLIT = 536870913.0
+
+-- The f32 nearest to x (round to nearest, as an `as f32` cast does).
+task f32r(x: num) -> num {
+    pilot c = x * F32_SPLIT
+    give back c - (c - x)
+}
+
+task fadd(a: num, b: num) -> num {
+    give back f32r(a + b)
+}
+
+task fsub(a: num, b: num) -> num {
+    give back f32r(a - b)
+}
+
+task fmul(a: num, b: num) -> num {
+    give back f32r(a * b)
+}
+
+task fdiv(a: num, b: num) -> num {
+    give back f32r(a / b)
+}
+
+task fsqrt(a: num) -> num {
+    give back f32r(math::sqrt(a))
+}
+
+-- Rust's f32::round: halves go away from zero.
+task fround(x: num) -> num {
+    if x >= 0.0 { give back math::floor(x + 0.5) }
+    give back 0.0 - math::floor(0.5 - x)
+}
+
+task ffloor(x: num) -> num {
+    give back math::floor(x)
+}
+
+task fceil(x: num) -> num {
+    give back math::ceil(x)
+}
+
+-- The fractional part, as f32::fract (x - trunc(x)).
+task ffract(x: num) -> num {
+    if x >= 0.0 { give back f32r(x - math::floor(x)) }
+    give back f32r(x - math::ceil(x))
+}
+
+task fmax(a: num, b: num) -> num {
+    if a > b { give back a }
+    give back b
+}
+
+task fmin(a: num, b: num) -> num {
+    if a < b { give back a }
+    give back b
+}
+
+task fclamp(x: num, lo: num, hi: num) -> num {
+    if x < lo { give back lo }
+    if x > hi { give back hi }
+    give back x
+}
+
+task fabs(x: num) -> num {
+    if x < 0.0 { give back 0.0 - x }
+    give back x
+}
+
+-- `x as u8` in Rust: truncates toward zero and saturates.
+task to_u8(x: num) -> int {
+    if not (x > 0.0) { give back 0 }
+    if x >= 255.0 { give back 255 }
+    give back math::floor(x).to_int()
+}
+
+-- `x as i32` (and usize) in Rust: truncates toward zero.
+task trunc_int(x: num) -> int {
+    if x >= 0.0 { give back math::floor(x).to_int() }
+    give back 0 - math::floor(0.0 - x).to_int()
+}
+
+-- emath::GuiRounding for f32.
+task round_to_pixels(x: num, ppp: num) -> num {
+    give back fdiv(fround(fmul(x, ppp)), ppp)
+}
+
+task round_to_pixel_center(x: num, ppp: num) -> num {
+    give back fdiv(fadd(fround(fsub(fmul(x, ppp), 0.5)), 0.5), ppp)
+}
+
+-- emath::remap: x from [a0, a1] to [b0, b1], all in f32.
+task fremap(x: num, a0: num, a1: num, b0: num, b1: num) -> num {
+    pilot t = fdiv(fsub(x, a0), fsub(a1, a0))
+    give back fadd(b0, fmul(t, fsub(b1, b0)))
+}
+
+-- Colours are packed 0xRRGGBBAA (premultiplied, as egui's Color32).
+task c32(r: int, g: int, b: int, a: int) -> int {
+    give back (r << 24) | (g << 16) | (b << 8) | a
+}
+
+task c32_r(c: int) -> int {
+    give back (c >> 24) & 255
+}
+
+task c32_g(c: int) -> int {
+    give back (c >> 16) & 255
+}
+
+task c32_b(c: int) -> int {
+    give back (c >> 8) & 255
+}
+
+task c32_a(c: int) -> int {
+    give back c & 255
+}
+
+-- Color32::gamma_multiply.
+task gamma_multiply(c: int, factor: num) -> int {
+    pilot r = to_u8(fadd(fmul(c32_r(c).to_num(), factor), 0.5))
+    pilot g = to_u8(fadd(fmul(c32_g(c).to_num(), factor), 0.5))
+    pilot b = to_u8(fadd(fmul(c32_b(c).to_num(), factor), 0.5))
+    pilot a = to_u8(fadd(fmul(c32_a(c).to_num(), factor), 0.5))
+    give back c32(r, g, b, a)
+}
