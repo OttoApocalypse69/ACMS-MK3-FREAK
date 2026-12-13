@@ -1,0 +1,60 @@
+# Upstreaming the ACMS UI stack into cockpit
+
+TeRiRi's standing ask (2026-12-13): everything ACMS ports from egui goes into
+**cockpit** for its next release. This file is the running list of those pieces, with
+where they live here, what still ties them to ACMS, and how they land in cockpit.
+Nothing here is published; a cockpit release needs TeRiRi's go.
+
+Cockpit today (0.4.0, `Freak-lang/packages/cockpit`, ~3.6k lines) is a procedural
+immediate-mode layer over the runtime's `std::ui` window and draw calls. The ACMS stack
+is a second, much larger engine: a faithful egui 0.36 + epaint + egui_dock port in pure
+FREAK (~15k lines) that draws through its own tessellator to a software rasterizer or
+to OpenGL. Its pixels and shapes are checked against Rust egui pass by pass.
+
+## The pieces
+
+| Layer | ACMS files | egui source | State | ACMS ties to cut |
+|---|---|---|---|---|
+| f32 maths | `src/ui/fmath.fk`, `src/egui/emath.fk` | emath | done | none |
+| Shapes + paint records | `src/ui/shapes.fk`, `src/ui/mesh.fk`, `src/ui/circle_table.fk` | epaint shapes/mesh | done | none |
+| Tessellator | `src/ui/tess.fk` | epaint tessellator | done, vertex-exact | none |
+| Texture atlas | `src/ui/atlas.fk`, `src/egui/textures.fk` | epaint TextureAtlas | done | none |
+| Fonts + text layout | `src/ui/font.fk`, `src/ui/text.fk`, `src/ui/fontdata.fk`, `tools/font-baker` | epaint text, harfrust | done for baked fonts and sizes | font data is baked for egui's default fonts; needs a "bake your fonts" path |
+| Software rasterizer | `src/ui/raster.fk` | (llvmpipe model) | done, test oracle | none |
+| OpenGL backend (Linux) | `src/gpu/gl.fk`, `src/gpu/glx.fk`, `src/gpu/gpaint.fk` | eframe/glow | done, pure FREAK extern | X11 only; Windows needs FFI callbacks (WndProc) |
+| Input | `src/egui/input.fk` | egui input_state, PointerState | done | none |
+| Context, ids, memory, layers, hit test, interaction | `src/egui/context.fk` | egui context, memory, hit_test, interaction | done | none |
+| Keyboard focus | `src/egui/context.fk` (Focus section) | egui memory Focus | done 2026-12-13 | none |
+| Ui, layout, Painter, Response | `src/egui/ui.fk` | egui ui, layout, painter, response | done | none |
+| Style + visuals | `src/egui/style.fk` | egui style | done | `tokens`/`THEME_*` and `theme_style` are ACMS theme.rs: move to the app |
+| Widgets | `src/egui/widgets.fk` (label, button, checkbox, separator, atoms), `slider.fk`, `drag_value.fk`, `combo_box.fk`, `color_picker.fk`, `ecolor.fk` | egui widgets | done (DragValue edit mode, ComboBox popup pending) | none |
+| Text editing | `src/egui/text_select.fk`, `src/egui/text_edit.fk` | egui text_selection, TextEdit, Undoer | done 2026-12-13 (no clipboard/IME/hints yet) | none |
+| Containers | `src/egui/containers.fk` (Frame, panels, menu bar), `scroll.fk` (ScrollArea) | egui containers | done | none |
+| Areas, popups, tooltips | `src/egui/popup.fk` | egui Area, Popup, Tooltip | done | none |
+| Dock | `src/egui/dock.fk` | egui_dock 0.21 | done for ACMS layouts | none |
+| Shape compare / test harness | `src/app/shapecmp.fk`, `src/app/inputscript.fk`, `tools/rust-harness` | | done | `app_frame` driver: make it take any frame task |
+
+## How it lands in cockpit
+
+1. **Separate first, in ACMS.** Move the ACMS theme out of `style.fk`, and make the
+   shape-compare driver generic. Then `src/ui`, `src/egui` and `src/gpu` import nothing
+   from `src/app` or `src/core` (true today except the theme).
+2. **One new cockpit layer, not a rewrite of the old one.** Ship the stack as cockpit's
+   "flight deck" engine next to the existing procedural API: `cockpit::deck::*` (egui
+   core + widgets + dock), `cockpit::paint::*` (shapes, tessellator, atlas, text) and
+   `cockpit::gl::*` (backends). The 0.4 API keeps working; apps opt in.
+3. **Names.** Keep the egui names in the code (it is what makes the port checkable
+   against Rust), with cockpit-style entry points on top (`deck_open`, `deck_frame`,
+   `deck_close`) for apps that do not want the egui vocabulary.
+4. **Tests come along.** The shape-for-shape and pixel tests against Rust dumps move with
+   it (samples under `tests/samples`), so cockpit CI keeps the parity.
+5. **Release.** Cockpit's next minor version (0.5.0), changelog entry per piece, Hangar
+   publish only on TeRiRi's go.
+
+## Gaps cockpit will inherit (also in freak-evolution.md)
+
+- No FFI callbacks: blocks the Windows GL window (WndProc). The runtime `std::ui`
+  window is the Windows path until then.
+- Baked fonts only: other fonts or sizes need the font baker run ahead of time.
+- V3.5 shapes can't hold lists, so state lives in module-level parallel lists keyed by
+  ids. That is fine for one UI per process, which is cockpit's model too.
