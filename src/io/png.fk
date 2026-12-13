@@ -1,0 +1,508 @@
+-- acms::png: PNG reading, writing and export. Port of acms-io/src/png.rs, which uses the
+-- png crate; the PNG format itself is written out here.
+--
+-- png_decode reads every kind of PNG (greyscale, RGB, palette, with or without alpha, 1 to
+-- 16 bits, interlaced or not) into an RGBA image the way the png crate's
+-- normalize_to_color8 does: palettes and tRNS expanded, small samples scaled up, 16-bit
+-- samples cut to their high byte. png_encode writes 8-bit RGBA.
+use self::heap::{hp_base, hp_at, hp_put}
+use self::image::{Image, img_new, img_none, img_free, img_scaled_up}
+use self::sprite::{SE_UNKNOWN_FRAME, sp_fail, sprite_width, sprite_height, sprite_frame_count}
+use self::compositor::{compose}
+use self::zlib::{zl_error, zl_inflate, zl_deflate_into, zl_crc32_update}
+use self::iofile::{IOE_PNG_DECODE, io_status, io_fail, io_invalid, io_unsupported, io_sprite, io_write_atomically}
+
+-- Largest factor png_export accepts.
+pilot MAX_EXPORT_SCALE = 64
+-- Widest and tallest picture that is read or exported, in pixels.
+pilot MAX_IMAGE_SIDE = 16384
+-- Most pixels a picture that is read or exported may have (a quarter of a gigabyte).
+pilot MAX_IMAGE_PIXELS = 64 * 1024 * 1024
+
+-- Whether a picture of this size may be made.
+task image_size_allowed(w: int, h: int) -> bool {
+    give back w <= MAX_IMAGE_SIDE and h <= MAX_IMAGE_SIDE and w * h <= MAX_IMAGE_PIXELS
+}
+
+-- 0, or -IOE_UNSUPPORTED for an export larger than image_size_allowed lets through.
+task check_export_size(w: int, h: int) -> int {
+    if image_size_allowed(w, h) { give back 0 }
+    give back io_unsupported("the picture would be {w} × {h} pixels, larger than ACMS writes (at most {MAX_IMAGE_SIDE} on a side); choose a smaller scale")
+}
+
+task png_put32(out: ByteBuffer, v: int) -> void {
+    out.write_byte((v >> 24) & 255)
+    out.write_byte((v >> 16) & 255)
+    out.write_byte((v >> 8) & 255)
+    out.write_byte(v & 255)
+}
+
+task png_get32(b: ByteBuffer, at: int) -> int {
+    give back (b.byte_at(at) << 24) | (b.byte_at(at + 1) << 16) | (b.byte_at(at + 2) << 8) | b.byte_at(at + 3)
+}
+
+task png_signature(out: ByteBuffer) -> void {
+    pilot sig = [137, 80, 78, 71, 13, 10, 26, 10]
+    for each i in 0..8 { out.write_byte(sig[i]) }
+}
+
+-- Starts a chunk: room for the length, then the type. png_end_chunk fills in the length
+-- and adds the CRC.
+task png_begin_chunk(out: ByteBuffer, kind: word) -> int {
+    pilot at = out.length()
+    png_put32(out, 0)
+    out.write_word(kind)
+    give back at
+}
+
+task png_end_chunk(out: ByteBuffer, at: int) -> void {
+    pilot len = out.length() - at - 8
+    out.set_byte(at, (len >> 24) & 255)
+    out.set_byte(at + 1, (len >> 16) & 255)
+    out.set_byte(at + 2, (len >> 8) & 255)
+    out.set_byte(at + 3, len & 255)
+    png_put32(out, zl_crc32_update(0, out, at + 4, len + 4))
+}
+
+task png_abs(v: int) -> int {
+    if v < 0 { give back 0 - v }
+    give back v
+}
+
+task png_paeth(a: int, b: int, c: int) -> int {
+    pilot p = a + b - c
+    pilot pa = png_abs(p - a)
+    pilot pb = png_abs(p - b)
+    pilot pc = png_abs(p - c)
+    if pa <= pb and pa <= pc { give back a }
+    if pb <= pc { give back b }
+    give back c
+}
+
+-- The filtered byte `i` of a row of `rgba` (row start `row`, previous row `prev`, -1 for none).
+task png_filtered(rgba: ByteBuffer, row: int, prev: int, i: int, f: int) -> int {
+    pilot x = rgba.byte_at(row + i)
+    if f == 0 { give back x }
+    pilot mut a = 0
+    if i >= 4 { a = rgba.byte_at(row + i - 4) }
+    pilot mut b = 0
+    if prev >= 0 { b = rgba.byte_at(prev + i) }
+    if f == 1 { give back (x - a) & 255 }
+    if f == 2 { give back (x - b) & 255 }
+    if f == 3 { give back (x - (a + b) / 2) & 255 }
+    pilot mut c = 0
+    if prev >= 0 and i >= 4 { c = rgba.byte_at(prev + i - 4) }
+    give back (x - png_paeth(a, b, c)) & 255
+}
+
+-- Writes an image as an 8-bit RGBA PNG. Each row takes the filter that leaves the smallest
+-- sum of (signed) bytes, the usual heuristic.
+task png_encode(img: Image) -> ByteBuffer {
+    pilot w = img.w
+    pilot h = img.h
+    pilot rgba = img_to_rgba_flat(img)
+    pilot stride = w * 4
+    pilot filtered = ByteBuffer::with_capacity(h * (stride + 1))
+    for each y in 0..h {
+        pilot row = y * stride
+        pilot mut prev = -1
+        if y > 0 { prev = row - stride }
+        pilot mut best = 0
+        pilot mut best_sum = -1
+        for each f in 0..5 {
+            pilot mut sum = 0
+            for each i in 0..stride {
+                pilot v = png_filtered(rgba, row, prev, i, f)
+                if v < 128 { sum = sum + v } else { sum = sum + 256 - v }
+            }
+            if best_sum < 0 or sum < best_sum {
+                best_sum = sum
+                best = f
+            }
+        }
+        filtered.write_byte(best)
+        for each i in 0..stride {
+            filtered.write_byte(png_filtered(rgba, row, prev, i, best))
+        }
+    }
+    rgba.release()
+    pilot out = ByteBuffer::with_capacity(filtered.length() / 2 + 128)
+    png_signature(out)
+    pilot ihdr = png_begin_chunk(out, "IHDR")
+    png_put32(out, w)
+    png_put32(out, h)
+    out.write_byte(8)
+    out.write_byte(6)
+    out.write_byte(0)
+    out.write_byte(0)
+    out.write_byte(0)
+    png_end_chunk(out, ihdr)
+    pilot idat = png_begin_chunk(out, "IDAT")
+    zl_deflate_into(out, filtered, 0, filtered.length())
+    png_end_chunk(out, idat)
+    filtered.release()
+    pilot iend = png_begin_chunk(out, "IEND")
+    png_end_chunk(out, iend)
+    give back out
+}
+
+task img_to_rgba_flat(img: Image) -> ByteBuffer {
+    pilot n = img.w * img.h
+    pilot out = ByteBuffer::with_capacity(n * 4)
+    pilot base = hp_base(img.px)
+    for each i in 0..n {
+        pilot c = hp_at(base + i)
+        out.write_byte((c >> 24) & 255)
+        out.write_byte((c >> 16) & 255)
+        out.write_byte((c >> 8) & 255)
+        out.write_byte(c & 255)
+    }
+    give back out
+}
+
+-- Decoding.
+pilot mut pd_w = 0
+pilot mut pd_h = 0
+pilot mut pd_depth = 0
+pilot mut pd_ctype = 0
+pilot mut pd_interlace = 0
+pilot mut pd_palette: List<int> = []
+pilot mut pd_has_key = false
+pilot mut pd_key_r = 0
+pilot mut pd_key_g = 0
+pilot mut pd_key_b = 0
+
+task png_fail(reason: word) -> Image {
+    io_fail(IOE_PNG_DECODE, reason)
+    give back img_none()
+}
+
+task png_channels(ctype: int) -> int {
+    if ctype == 0 or ctype == 3 { give back 1 }
+    if ctype == 2 { give back 3 }
+    if ctype == 4 { give back 2 }
+    give back 4
+}
+
+-- The Adam7 passes: x start, y start, x step, y step.
+pilot PNG_A7: List<int> = [0, 0, 8, 8, 4, 0, 8, 8, 0, 4, 4, 8, 2, 0, 4, 4, 0, 2, 2, 4, 1, 0, 2, 2, 0, 1, 1, 2]
+
+task png_pass_size(start: int, step: int, size: int) -> int {
+    if size <= start { give back 0 }
+    give back (size - start + step - 1) / step
+}
+
+task png_row_bytes(w: int) -> int {
+    give back (w * png_channels(pd_ctype) * pd_depth + 7) / 8
+}
+
+-- Reverses the filters of a pass of `pw` × `ph` pixels starting at `off` in place.
+-- Gives back false if a row has an unknown filter.
+task png_unfilter(raw: ByteBuffer, off: int, pw: int, ph: int) -> bool {
+    pilot rb = png_row_bytes(pw)
+    pilot mut bpp = png_channels(pd_ctype) * pd_depth / 8
+    if bpp < 1 { bpp = 1 }
+    for each y in 0..ph {
+        pilot start = off + y * (rb + 1)
+        pilot f = raw.byte_at(start)
+        pilot row = start + 1
+        pilot prev = row - rb - 1
+        if f > 4 { give back false }
+        if f == 1 {
+            for each i in bpp..rb {
+                raw.set_byte(row + i, (raw.byte_at(row + i) + raw.byte_at(row + i - bpp)) & 255)
+            }
+        } else if f == 2 {
+            if y > 0 {
+                for each i in 0..rb {
+                    raw.set_byte(row + i, (raw.byte_at(row + i) + raw.byte_at(prev + i)) & 255)
+                }
+            }
+        } else if f == 3 {
+            for each i in 0..rb {
+                pilot mut a = 0
+                if i >= bpp { a = raw.byte_at(row + i - bpp) }
+                pilot mut b = 0
+                if y > 0 { b = raw.byte_at(prev + i) }
+                raw.set_byte(row + i, (raw.byte_at(row + i) + (a + b) / 2) & 255)
+            }
+        } else if f == 4 {
+            for each i in 0..rb {
+                pilot mut a = 0
+                if i >= bpp { a = raw.byte_at(row + i - bpp) }
+                pilot mut b = 0
+                if y > 0 { b = raw.byte_at(prev + i) }
+                pilot mut c = 0
+                if y > 0 and i >= bpp { c = raw.byte_at(prev + i - bpp) }
+                raw.set_byte(row + i, (raw.byte_at(row + i) + png_paeth(a, b, c)) & 255)
+            }
+        }
+    }
+    give back true
+}
+
+-- Sample `ch` of pixel `x` in a row at `row`, at full depth.
+task png_sample(raw: ByteBuffer, row: int, x: int, ch: int, channels: int) -> int {
+    pilot d = pd_depth
+    if d == 8 { give back raw.byte_at(row + x * channels + ch) }
+    if d == 16 {
+        pilot at = row + (x * channels + ch) * 2
+        give back (raw.byte_at(at) << 8) | raw.byte_at(at + 1)
+    }
+    pilot bit = x * d
+    pilot b = raw.byte_at(row + bit / 8)
+    give back (b >> (8 - d - bit % 8)) & ((1 << d) - 1)
+}
+
+-- A sample at full depth as 8 bits.
+task png_to8(v: int) -> int {
+    if pd_depth == 16 { give back v >> 8 }
+    if pd_depth == 8 { give back v }
+    give back v * 255 / ((1 << pd_depth) - 1)
+}
+
+-- The colour of pixel `x` in a row at `row`.
+task png_pixel(raw: ByteBuffer, row: int, x: int) -> int {
+    pilot ct = pd_ctype
+    pilot channels = png_channels(ct)
+    if ct == 3 {
+        pilot i = png_sample(raw, row, x, 0, 1)
+        if i >= pd_palette.length() { give back -1 }
+        give back pd_palette[i]
+    }
+    if ct == 0 {
+        pilot v = png_sample(raw, row, x, 0, 1)
+        pilot g = png_to8(v)
+        pilot mut a = 255
+        if pd_has_key and v == pd_key_r { a = 0 }
+        give back (g << 24) | (g << 16) | (g << 8) | a
+    }
+    if ct == 4 {
+        pilot g = png_to8(png_sample(raw, row, x, 0, 2))
+        pilot a = png_to8(png_sample(raw, row, x, 1, 2))
+        give back (g << 24) | (g << 16) | (g << 8) | a
+    }
+    pilot r = png_sample(raw, row, x, 0, channels)
+    pilot g = png_sample(raw, row, x, 1, channels)
+    pilot b = png_sample(raw, row, x, 2, channels)
+    pilot mut a = 255
+    if ct == 6 {
+        a = png_to8(png_sample(raw, row, x, 3, channels))
+    } else if pd_has_key and r == pd_key_r and g == pd_key_g and b == pd_key_b {
+        a = 0
+    }
+    give back (png_to8(r) << 24) | (png_to8(g) << 16) | (png_to8(b) << 8) | a
+}
+
+task png_valid_depth(ctype: int, depth: int) -> bool {
+    if ctype == 0 { give back depth == 1 or depth == 2 or depth == 4 or depth == 8 or depth == 16 }
+    if ctype == 3 { give back depth == 1 or depth == 2 or depth == 4 or depth == 8 }
+    if ctype == 2 or ctype == 4 or ctype == 6 { give back depth == 8 or depth == 16 }
+    give back false
+}
+
+-- Reads any PNG into an RGBA image. On failure io_status is -IOE_* and the image is none.
+task png_decode(bytes: ByteBuffer) -> Image {
+    io_status = 0
+    pilot n = bytes.length()
+    pilot sig = [137, 80, 78, 71, 13, 10, 26, 10]
+    if n < 8 { give back png_fail("not a PNG file") }
+    for each i in 0..8 {
+        if bytes.byte_at(i) != sig[i] { give back png_fail("not a PNG file") }
+    }
+    pd_palette.clear()
+    pd_has_key = false
+    pilot mut seen_header = false
+    pilot mut seen_end = false
+    pilot mut trns_at = -1
+    pilot mut trns_len = 0
+    pilot idat = ByteBuffer::new()
+    pilot mut at = 8
+    while not seen_end {
+        -- A file that stops right after its picture data is read without its end chunk.
+        if at == n and idat.length() > 0 {
+            seen_end = true
+        } else if at + 12 > n {
+            idat.release()
+            give back png_fail("the file ends in the middle of a chunk")
+        }
+        if not seen_end {
+            pilot len = png_get32(bytes, at)
+            if len > 0x7FFFFFFF or at + 12 + len > n {
+                idat.release()
+                give back png_fail("the file ends in the middle of a chunk")
+            }
+            pilot kind_bytes = bytes.slice(at + 4, 4)
+            pilot kind = kind_bytes.to_word()
+            kind_bytes.release()
+            pilot data = at + 8
+            if zl_crc32_update(0, bytes, at + 4, len + 4) != png_get32(bytes, data + len) {
+                idat.release()
+                give back png_fail("the {kind} chunk is damaged (CRC mismatch)")
+            }
+            if not seen_header and kind != "IHDR" {
+                idat.release()
+                give back png_fail("the file does not start with a header")
+            }
+            if kind == "IHDR" {
+                if seen_header or len != 13 {
+                    idat.release()
+                    give back png_fail("the file has a bad header")
+                }
+                seen_header = true
+                pd_w = png_get32(bytes, data)
+                pd_h = png_get32(bytes, data + 4)
+                pd_depth = bytes.byte_at(data + 8)
+                pd_ctype = bytes.byte_at(data + 9)
+                pd_interlace = bytes.byte_at(data + 12)
+                if pd_w == 0 or pd_h == 0 or not png_valid_depth(pd_ctype, pd_depth) or bytes.byte_at(data + 10) != 0 or bytes.byte_at(data + 11) != 0 or pd_interlace > 1 {
+                    idat.release()
+                    give back png_fail("the file has a bad header")
+                }
+                -- The size the header claims is checked before room is made for the picture.
+                if not image_size_allowed(pd_w, pd_h) {
+                    idat.release()
+                    io_unsupported("a PNG image of {pd_w} × {pd_h} pixels is larger than ACMS opens")
+                    give back img_none()
+                }
+            } else if kind == "PLTE" {
+                if len % 3 != 0 or len > 768 {
+                    idat.release()
+                    give back png_fail("the palette is broken")
+                }
+                for each i in 0..len / 3 {
+                    pilot p = data + i * 3
+                    pd_palette.push((bytes.byte_at(p) << 24) | (bytes.byte_at(p + 1) << 16) | (bytes.byte_at(p + 2) << 8) | 255)
+                }
+            } else if kind == "tRNS" {
+                trns_at = data
+                trns_len = len
+            } else if kind == "IDAT" {
+                for each i in 0..len { idat.write_byte(bytes.byte_at(data + i)) }
+            } else if kind == "IEND" {
+                seen_end = true
+            }
+            at = data + len + 4
+        }
+    }
+    if pd_ctype == 3 and pd_palette.length() == 0 {
+        idat.release()
+        give back png_fail("a palette image has no palette")
+    }
+    if trns_at >= 0 {
+        if pd_ctype == 3 {
+            for each i in 0..trns_len {
+                if i < pd_palette.length() {
+                    pd_palette[i] = (pd_palette[i] & 0xFFFFFF00) | bytes.byte_at(trns_at + i)
+                }
+            }
+        } else if pd_ctype == 0 and trns_len >= 2 {
+            pd_has_key = true
+            pd_key_r = (bytes.byte_at(trns_at) << 8) | bytes.byte_at(trns_at + 1)
+        } else if pd_ctype == 2 and trns_len >= 6 {
+            pd_has_key = true
+            pd_key_r = (bytes.byte_at(trns_at) << 8) | bytes.byte_at(trns_at + 1)
+            pd_key_g = (bytes.byte_at(trns_at + 2) << 8) | bytes.byte_at(trns_at + 3)
+            pd_key_b = (bytes.byte_at(trns_at + 4) << 8) | bytes.byte_at(trns_at + 5)
+        }
+    }
+    -- How many bytes the filtered picture takes.
+    pilot mut need = 0
+    if pd_interlace == 0 {
+        need = pd_h * (png_row_bytes(pd_w) + 1)
+    } else {
+        for each p in 0..7 {
+            pilot pw = png_pass_size(PNG_A7[p * 4], PNG_A7[p * 4 + 2], pd_w)
+            pilot ph = png_pass_size(PNG_A7[p * 4 + 1], PNG_A7[p * 4 + 3], pd_h)
+            if pw > 0 and ph > 0 { need = need + ph * (png_row_bytes(pw) + 1) }
+        }
+    }
+    pilot raw = zl_inflate(idat, 0, idat.length(), need)
+    idat.release()
+    if zl_error != "" {
+        raw.release()
+        give back png_fail(zl_error)
+    }
+    if raw.length() < need {
+        raw.release()
+        give back png_fail("the picture data ends too early")
+    }
+    pilot img = img_new(pd_w, pd_h)
+    pilot base = hp_base(img.px)
+    pilot mut off = 0
+    pilot mut passes = 1
+    if pd_interlace == 1 { passes = 7 }
+    for each p in 0..passes {
+        pilot mut x0 = 0
+        pilot mut y0 = 0
+        pilot mut dx = 1
+        pilot mut dy = 1
+        if pd_interlace == 1 {
+            x0 = PNG_A7[p * 4]
+            y0 = PNG_A7[p * 4 + 1]
+            dx = PNG_A7[p * 4 + 2]
+            dy = PNG_A7[p * 4 + 3]
+        }
+        pilot pw = png_pass_size(x0, dx, pd_w)
+        pilot ph = png_pass_size(y0, dy, pd_h)
+        if pw > 0 and ph > 0 {
+            if not png_unfilter(raw, off, pw, ph) {
+                raw.release()
+                img_free(img)
+                give back png_fail("a row has an unknown filter")
+            }
+            pilot rb = png_row_bytes(pw)
+            for each y in 0..ph {
+                pilot row = off + y * (rb + 1) + 1
+                pilot py = y0 + y * dy
+                for each x in 0..pw {
+                    pilot c = png_pixel(raw, row, x)
+                    if c < 0 {
+                        raw.release()
+                        img_free(img)
+                        give back png_fail("a pixel names a colour the palette does not have")
+                    }
+                    hp_put(base + py * pd_w + x0 + x * dx, c)
+                }
+            }
+            off = off + ph * (rb + 1)
+        }
+    }
+    raw.release()
+    give back img
+}
+
+-- One flattened frame as a PNG, each sprite pixel becoming scale × scale pixels. On
+-- failure io_status is -IOE_* and the buffer is empty.
+task png_export(s: int, frame: int, scale: int) -> ByteBuffer {
+    io_status = 0
+    if scale < 1 or scale > MAX_EXPORT_SCALE {
+        io_invalid("the export scale must be between 1 and {MAX_EXPORT_SCALE}, not {scale}")
+        give back ByteBuffer::new()
+    }
+    if frame < 0 or frame >= sprite_frame_count(s) {
+        io_sprite(sp_fail(SE_UNKNOWN_FRAME, frame, 0))
+        give back ByteBuffer::new()
+    }
+    if check_export_size(sprite_width(s) * scale, sprite_height(s) * scale) < 0 {
+        give back ByteBuffer::new()
+    }
+    pilot flat = compose(s, frame)
+    pilot big = img_scaled_up(flat, scale)
+    img_free(flat)
+    pilot out = png_encode(big)
+    img_free(big)
+    give back out
+}
+
+-- png_export into a file: 0 or -IOE_*.
+task png_export_to_path(s: int, frame: int, scale: int, path: word) -> int {
+    pilot bytes = png_export(s, frame, scale)
+    if io_status < 0 {
+        bytes.release()
+        give back io_status
+    }
+    pilot r = io_write_atomically(path, bytes)
+    bytes.release()
+    give back r
+}
