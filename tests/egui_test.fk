@@ -1,0 +1,143 @@
+-- The egui port (acms::emath/style/context/ui/widgets/containers) against the Rust build.
+--
+-- tools/rust-harness dumps the clipped shapes of the start screen to shapes.lines. The FREAK
+-- port builds the same frame (menu bar, status bar and the central panel the dock sits in)
+-- and its shapes must be the first shapes of that file, field for field.
+use std::test::{test_assert, test_assert_int}
+use self::iofile::{io_read_file}
+use self::mesh::{sm_reset}
+use self::atlas::{TF_TWO_COVERAGE, at_new}
+use self::font::{fn_forget_allocations}
+use self::text::{tl_reset}
+use self::shapes::{sh_d, SH_RECT, SH_SEG, SH_CIRCLE, SH_PATH, SH_MESH, SH_TEXT, SH_HEAD, SH_TEXT_ROW, sh_count}
+use self::emath::{rect, width}
+use self::style::{THEME_DARK, theme_style, tokens}
+use self::context::{ctx_begin_pass, ctx_end_pass, id_word}
+use self::ui::{ui_new_root}
+use self::widgets::{rich, wt_weak, label}
+use self::containers::{panel_top, panel_bottom, panel_begin, panel_end, central_begin, central_end, frame_new, frame_fill, menubar_begin, menubar_end, menu_button}
+
+pilot START = "tests/samples/screens/start/"
+
+task hex_digit(c: int) -> int {
+    if c >= 48 and c <= 57 { give back c - 48 }
+    if c >= 97 and c <= 102 { give back c - 87 }
+    if c >= 65 and c <= 70 { give back c - 55 }
+    give back 0
+}
+
+task hex(w: word) -> int {
+    if w == "-" { give back -1 }
+    pilot mut v = 0
+    for each i in 0..w.byte_length() { v = v * 16 + hex_digit(w.byte_at(i)) }
+    give back v
+}
+
+task read_lines(path: word) -> List<word> {
+    pilot bytes = io_read_file(path)
+    pilot text = bytes.to_word()
+    bytes.release()
+    give back text.split("\n")
+}
+
+pilot mut bad = 0
+pilot mut first_bad = ""
+
+task note(what: word) -> void {
+    bad = bad + 1
+    if first_bad == "" { first_bad = what }
+    if bad <= 12 { say "  diff: {what}" }
+}
+
+task same(what: word, ours: num, rust: num) -> void {
+    if ours != rust { note("{what}: {ours}, Rust {rust}") }
+}
+
+task same_hex(what: word, ours: num, rust: word) -> void {
+    pilot r = hex(rust)
+    if ours.to_int() != r { note("{what}: {ours}, Rust {rust}") }
+}
+
+-- The start screen: the app's menu bar, status bar and the central panel (egui_dock fills
+-- it later).
+pilot MENUS: List<word> = ["File", "Edit", "Select", "Sprite", "Palette", "Layer", "Frame", "View", "Scripts"]
+
+task start_frame(time: num) -> void {
+    ctx_begin_pass(1280.0, 800.0, time)
+    tl_reset()
+    sm_reset()
+    pilot root = ui_new_root(id_word("root"), theme_style(THEME_DARK))
+    pilot top = panel_begin(root, panel_top("menu_bar"))
+    pilot mb = menubar_begin(top.content)
+    for each i in 0..MENUS.length() { menu_button(mb.content, MENUS[i]) }
+    menubar_end(top.content, mb)
+    panel_end(root, top)
+    pilot bottom = panel_begin(root, panel_bottom("status_bar"))
+    label(bottom.content, wt_weak(rich("No sprite open")))
+    panel_end(root, bottom)
+    pilot cp = central_begin(root, frame_fill(frame_new(), tokens(THEME_DARK).surface))
+    central_end(root, cp)
+    ctx_end_pass()
+}
+
+-- Compares our record at `at` with the Rust clip line and shape line.
+task compare_record(n: int, at: int, clip: List<word>, f: List<word>) -> void {
+    pilot k = "shape {n}"
+    for each c in 0..4 { same(k + " clip", sh_d[at + 2 + c], clip[1 + c].to_num()) }
+    pilot kind = sh_d[at].to_int()
+    pilot d = at + SH_HEAD
+    if kind == SH_RECT {
+        if f[0] != "rect" { note(k + " is a rect, Rust has " + f[0]) } else {
+            for each c in 0..4 { same(k + " rect", sh_d[d + c], f[1 + c].to_num()) }
+            for each c in 0..4 { same(k + " corner", sh_d[d + 4 + c], f[5 + c].to_num()) }
+            same_hex(k + " fill", sh_d[d + 8], f[9])
+            same(k + " stroke width", sh_d[d + 9], f[10].to_num())
+            same_hex(k + " stroke colour", sh_d[d + 10], f[11])
+            same(k + " stroke kind", sh_d[d + 11], f[12].to_num())
+        }
+    } else if kind == SH_SEG {
+        if f[0] != "seg" { note(k + " is a seg, Rust has " + f[0]) } else {
+            for each c in 0..5 { same(k + " seg", sh_d[d + c], f[1 + c].to_num()) }
+            same_hex(k + " seg colour", sh_d[d + 5], f[6])
+        }
+    } else if kind == SH_TEXT {
+        if f[0] != "text" { note(k + " is a text, Rust has " + f[0]) } else {
+            same(k + " text x", sh_d[d], f[1].to_num())
+            same(k + " text y", sh_d[d + 1], f[2].to_num())
+            same_hex(k + " text override", sh_d[d + 2], f[3])
+            same_hex(k + " text fallback", sh_d[d + 3], f[4])
+            same(k + " text rows", sh_d[d + 8], f[9].to_num())
+        }
+    } else {
+        note(k + " has kind {kind}")
+    }
+}
+
+task the_start_screen_chrome_matches_rust() -> void {
+    at_new(2048, 32, TF_TWO_COVERAGE)
+    fn_forget_allocations()
+    -- Panels size themselves from the pass before, like the Rust run's 120 passes.
+    for each i in 0..3 { start_frame(i.to_num() / 60.0) }
+    pilot lines = read_lines(START + "shapes.lines")
+    pilot mut rust: List<word> = []
+    for each i in 0..lines.length() {
+        pilot l = lines[i]
+        if l.byte_length() > 0 and not l.starts_with("row ") { rust.push(l) }
+    }
+    pilot n = sh_count()
+    say "FREAK shapes: {n}"
+    pilot mut at = 0
+    for each i in 0..n {
+        if 2 * i + 1 < rust.length() {
+            compare_record(i, at, rust[2 * i].split(" "), rust[2 * i + 1].split(" "))
+        }
+        at = at + sh_d[at + 1].to_int()
+    }
+    if bad != 0 { say "first difference: {first_bad}" }
+    test_assert_int("shapes", n, 24)
+    test_assert_int("differences", bad, 0)
+}
+
+task main() {
+    the_start_screen_chrome_matches_rust()
+}

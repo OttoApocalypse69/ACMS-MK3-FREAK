@@ -54,6 +54,12 @@ raster = "src/ui/raster.fk"
 fontdata = "src/ui/fontdata.fk"
 font = "src/ui/font.fk"
 text = "src/ui/text.fk"
+emath = "src/egui/emath.fk"
+style = "src/egui/style.fk"
+context = "src/egui/context.fk"
+ui = "src/egui/ui.fk"
+widgets = "src/egui/widgets.fk"
+containers = "src/egui/containers.fk"
 
 [tests]
 heap = "tests/heap_test.fk"
