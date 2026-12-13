@@ -127,9 +127,9 @@ task gp_reserve(vertices: int, indices: int) -> void {
     }
 }
 
--- Draws every primitive into the current GL framebuffer of fb_w x fb_h physical pixels,
--- after clearing it to `clear` (0xRRGGBBAA). ppp: physical pixels per point.
-task gp_paint(fb_w: int, fb_h: int, ppp: num, clear: int) -> void {
+-- Fills the C vertex and index arrays from acms::mesh (CPU only; gp_draw sends them).
+-- ppp: physical pixels per point.
+task gp_fill(ppp: num) -> void {
     pilot nv = ms_x.length()
     pilot ni = ms_i.length()
     gp_reserve(nv, ni)
@@ -142,7 +142,17 @@ task gp_paint(fb_w: int, fb_h: int, ppp: num, clear: int) -> void {
         ffi::write_u32(at + 16, gp_bytes(ms_c[i]))
     }
     for each i in 0..ni { ffi::write_u32(gp_ib + i * 4, ms_i[i]) }
+}
 
+-- gp_fill, then gp_draw.
+task gp_paint(fb_w: int, fb_h: int, ppp: num, clear: int) -> void {
+    gp_fill(ppp)
+    gp_draw(fb_w, fb_h, ppp, clear)
+}
+
+-- Draws every primitive of the filled arrays into the current GL framebuffer of
+-- fb_w x fb_h physical pixels, after clearing it to `clear` (0xRRGGBBAA).
+task gp_draw(fb_w: int, fb_h: int, ppp: num, clear: int) -> void {
     glViewport(0, 0, fb_w, fb_h)
     glDisable(GL_SCISSOR_TEST)
     glClearColor(((clear >> 24) & 255).to_num() / 255.0, ((clear >> 16) & 255).to_num() / 255.0, ((clear >> 8) & 255).to_num() / 255.0, (clear & 255).to_num() / 255.0)
