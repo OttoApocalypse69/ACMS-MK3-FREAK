@@ -1,0 +1,123 @@
+-- Frame times of the app at common window sizes, drawn by the GPU painter.
+--
+--     tools/framebench/run.sh            (needs an X display with GL)
+--
+-- For each size: 10 warm-up frames, then FRAMES timed frames of the new-sprite screen
+-- (64 x 64 sprite). Each frame is split into the parts that run in FREAK on the CPU
+-- (UI layout, tessellation, vertex upload) and the time the GL driver takes until the
+-- frame is finished (glFinish). The 120 fps budget is 8.33 ms for the whole frame.
+use self::atlas::{TF_TWO_COVERAGE, at_new}
+use self::font::{fn_forget_allocations}
+use self::editor::{ed_add_tool}
+use self::tools::{tool_custom}
+use self::app::{app_ed, app_init, app_frame_at, app_file_new}
+use self::gl::{gl_renderer, glFinish}
+use self::glx::{gw_open, gw_close, gw_swap, gw_error}
+use self::gpaint::{gp_tessellate, gp_upload_textures, gp_fill, gp_draw, gp_draws}
+use self::mesh::{ms_x}
+
+pilot FRAMES = 60
+
+-- Milliseconds with two decimals.
+task ms(ns: int) -> word {
+    pilot hundredths = ns / 10000
+    pilot whole = hundredths / 100
+    pilot frac = hundredths % 100
+    if frac < 10 { give back "{whole}.0{frac}" }
+    give back "{whole}.{frac}"
+}
+
+task median(xs: List<int>) -> int {
+    pilot n = xs.length()
+    -- insertion sort: 60 values
+    for each i in 1..n {
+        pilot mut j = i
+        while j > 0 and xs[j - 1] > xs[j] {
+            pilot t = xs[j]
+            xs[j] = xs[j - 1]
+            xs[j - 1] = t
+            j = j - 1
+        }
+    }
+    give back xs[n / 2]
+}
+
+task bench(w: int, h: int, label: word) -> void {
+    if not gw_open(w, h, "ACMS frame bench") {
+        say "{label}: no window: " + gw_error
+        give back
+    }
+    pilot mut ui: List<int> = []
+    pilot mut tess: List<int> = []
+    pilot mut fill: List<int> = []
+    pilot mut paint: List<int> = []
+    pilot mut gpu: List<int> = []
+    pilot mut total: List<int> = []
+    pilot mut uploaded = false
+    for each f in 0..(FRAMES + 10) {
+        pilot t0 = time::monotonic_ns()
+        app_frame_at(w.to_num(), h.to_num(), f.to_num() / 120.0)
+        pilot t1 = time::monotonic_ns()
+        gp_tessellate(1.0)
+        if not uploaded {
+            gp_upload_textures()
+            uploaded = true
+        }
+        pilot t2 = time::monotonic_ns()
+        gp_fill(1.0)
+        pilot t2b = time::monotonic_ns()
+        gp_draw(w, h, 1.0, 0x000000FF)
+        pilot t3 = time::monotonic_ns()
+        glFinish()
+        pilot t4 = time::monotonic_ns()
+        gw_swap()
+        if f >= 10 {
+            ui.push(t1 - t0)
+            tess.push(t2 - t1)
+            fill.push(t2b - t2)
+            paint.push(t3 - t2b)
+            gpu.push(t4 - t3)
+            total.push(t4 - t0)
+        }
+    }
+    pilot vertices = ms_x.length()
+    say "{label} ({w}x{h}): frame {ms(median(total))} ms = UI {ms(median(ui))} + tessellate {ms(median(tess))} + vertex fill {ms(median(fill))} + GL calls {ms(median(paint))} + GL finish {ms(median(gpu))}  [{vertices} vertices, {gp_draws} draws]"
+    gw_close()
+}
+
+task main() {
+    if process::env("FB_PROFILE") != "" {
+        profile()
+        give back
+    }
+    at_new(2048, 32, TF_TWO_COVERAGE)
+    fn_forget_allocations()
+    app_init()
+    ed_add_tool(app_ed, tool_custom("spray", "Spray", true))
+    app_file_new(64, 64)
+    if not gw_open(64, 64, "probe") {
+        say "no window: " + gw_error
+        give back
+    }
+    say "renderer: " + gl_renderer()
+    gw_close()
+    bench(1280, 800, "800p")
+    bench(1920, 1080, "1080p")
+    bench(2560, 1440, "1440p")
+    bench(3840, 2160, "4K")
+}
+
+-- FB_PROFILE=1: only the FREAK CPU work of 20 frames at 1280 x 800, no window (for
+-- valgrind --tool=callgrind).
+task profile() -> void {
+    at_new(2048, 32, TF_TWO_COVERAGE)
+    fn_forget_allocations()
+    app_init()
+    ed_add_tool(app_ed, tool_custom("spray", "Spray", true))
+    app_file_new(64, 64)
+    for each f in 0..20 {
+        app_frame_at(1280.0, 800.0, f.to_num() / 120.0)
+        gp_tessellate(1.0)
+        gp_fill(1.0)
+    }
+}
