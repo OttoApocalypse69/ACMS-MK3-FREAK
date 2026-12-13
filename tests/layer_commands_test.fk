@@ -1,0 +1,316 @@
+-- The layer commands (acms-app layer_commands.rs tests), run through the registry.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::heap::{hp_free}
+use self::command::{params_new, params_with_int, params_with_bool, params_with_text}
+use self::layer::{Slot, slot, slot_eq, BLEND_COUNT, blend_id, layer_id, layer_name, layer_visible, layer_is_group, layer_opacity, layer_blend, layer_locked, layer_alpha_lock, layer_collapsed, walk_len, walk_layer}
+use self::sprite::{sprite_layer, sprite_walk, sprite_slot_of, sprite_pixel}
+use self::document::{doc_active_layer, doc_revision}
+use self::appstate::{AppState}
+use self::cmdfixture::{FX_RED, FX_L1, fixture_new, fixture_with_sprite, run, run_with, is_enabled, int_param, text_param, sprite_of, doc_of, draw_line, pixel, message, message_says, says, history_len, history_at, history_tail}
+
+-- The layers' ids in the order they are painted, as "1 3 2".
+task order(st: AppState) -> word {
+    pilot walk = sprite_walk(sprite_of(st))
+    pilot mut out = ""
+    for each i in 0..walk_len(walk) {
+        if i > 0 { out = out + " " }
+        pilot id = layer_id(walk_layer(walk, i))
+        out = out + "{id}"
+    }
+    hp_free(walk)
+    give back out
+}
+
+task layer_count(st: AppState) -> int {
+    pilot walk = sprite_walk(sprite_of(st))
+    pilot n = walk_len(walk)
+    hp_free(walk)
+    give back n
+}
+
+task active(st: AppState) -> int {
+    give back doc_active_layer(doc_of(st))
+}
+
+task layer_of(st: AppState, id: int) -> int {
+    give back sprite_layer(sprite_of(st), id)
+}
+
+task pixel_on(st: AppState, layer: int, x: int, y: int) -> int {
+    give back sprite_pixel(sprite_of(st), layer, 0, x, y)
+}
+
+-- Params with layer = id.
+task on(id: int) -> int {
+    give back int_param("layer", id)
+}
+
+task move_params(id: int, parent: int, index: int) -> int {
+    pilot mut p = on(id)
+    if parent >= 0 { p = params_with_int(p, "parent", parent) }
+    give back params_with_int(p, "index", index)
+}
+
+task new_layers_go_above_the_selection_and_become_selected() -> void {
+    pilot st = fixture_with_sprite()
+    run(st, "layer.new")
+    pilot a = active(st)
+    test_assert("a new layer is selected", a != FX_L1)
+    test_assert_word("above", "1 {a}", order(st))
+    test_assert_word("its name", "Layer 2", layer_name(layer_of(st, a)))
+
+    -- With the bottom layer selected, the new one lands between the two.
+    run_with(st, "layer.select", on(FX_L1))
+    run(st, "layer.new")
+    pilot b = active(st)
+    test_assert_word("between", "1 {b} {a}", order(st))
+
+    run(st, "layer.new_group")
+    pilot group = active(st)
+    test_assert("a group", layer_is_group(layer_of(st, group)))
+    test_assert_word("group name", "Group 4", layer_name(layer_of(st, group)))
+    test_assert_int("three steps", 3, history_len(st))
+    test_assert_word("history", "New Layer | New Layer | New Group", history_tail(st, 3))
+
+    -- Drawing goes to the selected layer.
+    run_with(st, "layer.select", on(b))
+    draw_line(st, 3)
+    test_assert_int("drawn on the selected layer", FX_RED, pixel_on(st, b, 5, 3))
+    test_assert_int("not on the bottom layer", 0, pixel(st, 5, 3))
+}
+
+task deleting_selects_a_neighbour_and_the_last_layer_stays() -> void {
+    pilot st = fixture_with_sprite()
+    test_assert("the only layer stays", not is_enabled(st, "layer.delete"))
+    run(st, "layer.new")
+    pilot upper = active(st)
+    draw_line(st, 3)
+    test_assert("two layers: delete", is_enabled(st, "layer.delete"))
+
+    run(st, "layer.delete")
+    test_assert_word("deleted", "1", order(st))
+    test_assert_int("neighbour selected", FX_L1, active(st))
+    test_assert("last one stays", not is_enabled(st, "layer.delete"))
+
+    run(st, "edit.undo")
+    test_assert_word("back", "1 {upper}", order(st))
+    test_assert_int("with its pixels", FX_RED, pixel_on(st, upper, 5, 3))
+
+    -- Deleting by id rather than the selection.
+    run_with(st, "layer.select", on(upper))
+    run_with(st, "layer.delete", on(FX_L1))
+    test_assert_word("deleted by id", "{upper}", order(st))
+    test_assert_int("selection kept", upper, active(st))
+    test_assert("last one stays again", not is_enabled(st, "layer.delete"))
+}
+
+task the_only_top_level_layer_is_refused_with_a_reason() -> void {
+    -- A group holding the only image layer: the selection could be deleted, the group not.
+    pilot st = fixture_with_sprite()
+    run(st, "layer.new_group")
+    pilot group = active(st)
+    run_with(st, "layer.move", move_params(FX_L1, group, 0))
+    run_with(st, "layer.select", on(FX_L1))
+    test_assert("selection deletable", is_enabled(st, "layer.delete"))
+
+    run_with(st, "layer.delete", on(group))
+    test_assert_word("refused", "The last layer cannot be deleted.", message(st))
+    test_assert_word("unchanged", "{group} 1", order(st))
+
+    -- Deleting the selection leaves the group, which becomes selected.
+    run(st, "layer.delete")
+    test_assert_word("group left", "{group}", order(st))
+    test_assert_int("group selected", group, active(st))
+}
+
+task duplicate_rename_and_move() -> void {
+    pilot st = fixture_with_sprite()
+    draw_line(st, 3)
+    run(st, "layer.duplicate")
+    pilot dup = active(st)
+    test_assert_word("copy above", "1 {dup}", order(st))
+    test_assert_word("copy name", "Layer 1 copy", layer_name(layer_of(st, dup)))
+    test_assert_int("copy pixels", FX_RED, pixel_on(st, dup, 5, 3))
+
+    run_with(st, "layer.rename", text_param("name", "  Outline  "))
+    test_assert_word("trimmed name", "Outline", layer_name(layer_of(st, dup)))
+    run_with(st, "layer.rename", params_with_text(on(FX_L1), "name", "Fill"))
+    test_assert_word("renamed by id", "Fill", layer_name(layer_of(st, FX_L1)))
+    run_with(st, "layer.rename", text_param("name", "   "))
+    test_assert_word("blank name", "A layer needs a name.", message(st))
+    -- Without a name the Layers panel is asked to edit it in place.
+    run(st, "layer.rename")
+    test_assert_int("rename in place", dup, st.rename_layer_request)
+
+    test_assert("can move down", is_enabled(st, "layer.move_down"))
+    test_assert("top can't move up", not is_enabled(st, "layer.move_up"))
+    run(st, "layer.move_down")
+    test_assert_word("moved down", "{dup} 1", order(st))
+    test_assert("bottom can't move down", not is_enabled(st, "layer.move_down"))
+    run(st, "layer.move_up")
+    test_assert_word("moved up", "1 {dup}", order(st))
+
+    -- Into a group and out again, by position.
+    run(st, "layer.new_group")
+    pilot group = active(st)
+    run_with(st, "layer.move", move_params(FX_L1, group, 0))
+    test_assert_word("into the group", "{dup} {group} 1", order(st))
+    run_with(st, "layer.move", move_params(FX_L1, -1, 2))
+    test_assert_word("out again", "{dup} {group} 1", order(st))
+    test_assert("top level slot 2", slot_eq(sprite_slot_of(sprite_of(st), FX_L1), slot(0, 2)))
+
+    run_with(st, "layer.move", move_params(group, group, 0))
+    test_assert_word("into itself", "A group cannot be moved into itself.", message(st))
+    run_with(st, "layer.move", move_params(FX_L1, -1, 9))
+    test_assert("no such position", message_says(st, "no position 9"))
+}
+
+task merge_down_and_flatten() -> void {
+    pilot st = fixture_with_sprite()
+    draw_line(st, 3)
+    test_assert("nothing below", not is_enabled(st, "layer.merge_down"))
+    run(st, "layer.new")
+    pilot upper = active(st)
+    draw_line(st, 6)
+    test_assert("can merge", is_enabled(st, "layer.merge_down"))
+
+    run(st, "layer.merge_down")
+    test_assert_word("merged", "1", order(st))
+    test_assert_int("merged into the bottom", FX_L1, active(st))
+    test_assert_int("bottom line", FX_RED, pixel(st, 5, 3))
+    test_assert_int("merged line", FX_RED, pixel(st, 5, 6))
+    run(st, "edit.undo")
+    test_assert_word("unmerged", "1 {upper}", order(st))
+    test_assert_int("line back up", 0, pixel(st, 5, 6))
+
+    -- A group directly below is not something to merge into.
+    run_with(st, "layer.select", on(FX_L1))
+    run(st, "layer.new_group")
+    run_with(st, "layer.select", on(upper))
+    test_assert("no merge into a group", not is_enabled(st, "layer.merge_down"))
+
+    run(st, "layer.flatten")
+    pilot flat = active(st)
+    test_assert_word("flat", "{flat}", order(st))
+    test_assert_int("flat line 1", FX_RED, pixel_on(st, flat, 5, 3))
+    test_assert_int("flat line 2", FX_RED, pixel_on(st, flat, 5, 6))
+    test_assert_word("last step", "Flatten", history_at(st, history_len(st) - 1))
+    run(st, "edit.undo")
+    test_assert_int("unflattened", 3, layer_count(st))
+}
+
+task visibility_lock_and_alpha_lock_toggle_and_stop_the_pencil() -> void {
+    pilot st = fixture_with_sprite()
+    run(st, "layer.set_visible")
+    test_assert("hidden", not layer_visible(layer_of(st, FX_L1)))
+    draw_line(st, 3)
+    test_assert_int("nothing drawn on a hidden layer", 0, pixel(st, 5, 3))
+    run(st, "layer.set_visible")
+    test_assert("shown", layer_visible(layer_of(st, FX_L1)))
+    run_with(st, "layer.set_visible", params_with_bool(params_new(), "visible", true))
+    test_assert_word("history", "Layer Visibility | Layer Visibility", history_tail(st, 2))
+    test_assert_int("two steps", 2, history_len(st))
+
+    run(st, "layer.set_locked")
+    test_assert("locked", layer_locked(layer_of(st, FX_L1)))
+    draw_line(st, 3)
+    test_assert_int("nothing drawn on a locked layer", 0, pixel(st, 5, 3))
+    run(st, "layer.set_locked")
+    draw_line(st, 3)
+    test_assert_int("drawn once unlocked", FX_RED, pixel(st, 5, 3))
+
+    -- With alpha lock, an empty row stays empty and no undo step appears.
+    run(st, "layer.set_alpha_lock")
+    test_assert("alpha locked", layer_alpha_lock(layer_of(st, FX_L1)))
+    pilot steps = history_len(st)
+    draw_line(st, 4)
+    test_assert_int("empty row stays empty", 0, pixel(st, 5, 4))
+    test_assert_int("no step", steps, history_len(st))
+    run_with(st, "layer.set_alpha_lock", params_with_bool(params_new(), "alpha_lock", false))
+    test_assert("alpha lock off", not layer_alpha_lock(layer_of(st, FX_L1)))
+
+    -- These three only make sense for image layers.
+    run(st, "layer.new_group")
+    test_assert("no lock for a group", not is_enabled(st, "layer.set_locked"))
+    test_assert("no alpha lock for a group", not is_enabled(st, "layer.set_alpha_lock"))
+    test_assert("a group can hide", is_enabled(st, "layer.set_visible"))
+    pilot group = active(st)
+    run_with(st, "layer.select", on(FX_L1))
+    run_with(st, "layer.set_locked", on(group))
+    test_assert("lock a group by id", message_says(st, "is not an image layer"))
+}
+
+task opacity_and_blend_mode() -> void {
+    pilot st = fixture_with_sprite()
+    run_with(st, "layer.set_opacity", int_param("opacity", 128))
+    test_assert_int("opacity", 128, layer_opacity(layer_of(st, FX_L1)))
+    run_with(st, "layer.set_opacity", int_param("opacity", 999))
+    test_assert_int("opacity capped", 255, layer_opacity(layer_of(st, FX_L1)))
+    run_with(st, "layer.set_opacity", int_param("opacity", -5))
+    test_assert_int("opacity floored", 0, layer_opacity(layer_of(st, FX_L1)))
+    test_assert_int("three steps", 3, history_len(st))
+
+    -- A drag sends many values with one token: a single undo step.
+    pilot drag: List<int> = [200, 150, 100]
+    for each i in 0..3 {
+        run_with(st, "layer.set_opacity", params_with_int(int_param("opacity", drag[i]), "merge", 42))
+    }
+    test_assert_int("one step for the drag", 4, history_len(st))
+    run(st, "edit.undo")
+    test_assert_int("drag undone", 0, layer_opacity(layer_of(st, FX_L1)))
+
+    for each mode in 0..BLEND_COUNT {
+        run_with(st, "layer.set_blend", text_param("blend", blend_id(mode)))
+        test_assert_int("blend " + blend_id(mode), mode, layer_blend(layer_of(st, FX_L1)))
+    }
+    run_with(st, "layer.set_blend", text_param("blend", "dissolve"))
+    pilot text = message(st)
+    test_assert_word("bad blend", "\"dissolve\" is not a blend mode.", text.substring(0, 31))
+
+    run(st, "layer.new_group")
+    pilot group = active(st)
+    run_with(st, "layer.set_opacity", params_with_int(on(group), "opacity", 10))
+    test_assert("group opacity", message_says(st, "is not an image layer"))
+}
+
+task collapsing_a_group_and_selecting_by_id() -> void {
+    pilot st = fixture_with_sprite()
+    run(st, "layer.new_group")
+    pilot group = active(st)
+    pilot steps = history_len(st)
+    pilot revision = doc_revision(doc_of(st))
+
+    -- Folding a group away is neither an undo step nor a change to save.
+    run_with(st, "layer.set_collapsed", params_with_bool(on(group), "collapsed", true))
+    test_assert("collapsed", layer_collapsed(layer_of(st, group)))
+    test_assert_int("no step", steps, history_len(st))
+    test_assert_int("no change", revision, doc_revision(doc_of(st)))
+    run_with(st, "layer.set_collapsed", params_with_bool(on(FX_L1), "collapsed", true))
+    test_assert("collapse an image layer", message_says(st, "is not a group"))
+
+    run_with(st, "layer.select", on(FX_L1))
+    test_assert_int("selected by id", FX_L1, active(st))
+    run_with(st, "layer.select", on(77))
+    test_assert_word("missing layer", "There is no layer with id 77.", message(st))
+    test_assert_int("selection kept", FX_L1, active(st))
+}
+
+task layer_commands_need_a_sprite() -> void {
+    pilot st = fixture_new()
+    pilot ids: List<word> = ["layer.new", "layer.new_group", "layer.duplicate", "layer.delete", "layer.rename", "layer.move_up", "layer.move_down", "layer.merge_down", "layer.flatten", "layer.set_visible", "layer.set_locked", "layer.set_alpha_lock"]
+    for each i in 0..ids.length() {
+        test_assert(ids[i] + " needs a sprite", not is_enabled(st, ids[i]))
+    }
+}
+
+task main() {
+    new_layers_go_above_the_selection_and_become_selected()
+    deleting_selects_a_neighbour_and_the_last_layer_stays()
+    the_only_top_level_layer_is_refused_with_a_reason()
+    duplicate_rename_and_move()
+    merge_down_and_flatten()
+    visibility_lock_and_alpha_lock_toggle_and_stop_the_pencil()
+    opacity_and_blend_mode()
+    collapsing_a_group_and_selecting_by_id()
+    layer_commands_need_a_sprite()
+}
