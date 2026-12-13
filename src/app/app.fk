@@ -7,7 +7,7 @@
 -- The state is module globals (AppState): the core editor (app_ed), the colour panel's
 -- state and the theme. Not ported yet: the command registry and keymap, dialogs, the
 -- command palette, scripting, recovery, playback, drag and drop.
-use self::editor::{ed_new, ed_document, ed_active_document, ed_add_document, ed_set_active_document}
+use self::editor::{ed_new, ed_document, ed_document_count, ed_active_document, ed_add_document, ed_set_active_document}
 use self::document::{doc_new, doc_sprite, doc_active_frame}
 use self::sprite::{sprite_new, sprite_width, sprite_height, sprite_frame_count}
 use self::fmath::{fmul}
@@ -22,6 +22,8 @@ use self::containers::{panel_top, panel_bottom, panel_begin, panel_end, central_
 use self::dock::{SPLIT_LEFT, SPLIT_RIGHT, SPLIT_BELOW, ds_a, ds_b, dock_new, dock_split, dock_tabs1, dock_tabs2, dock_tabs4, dock_tab_info, dock_tab_body_override, acms_dock_style, dock_begin, dock_next, dock_tab, dock_tab_ui, dock_leaf_end, dock_end}
 use self::appstate::{AppFlags, app_state_new}
 use self::timeline::{TimelineUi, timeline_ui_new, timeline}
+use self::canvas::{CanvasView, canvas_view_new, canvas}
+use self::appstate::{view_zoom}
 use self::panels::{ColourUi, colour_ui_new, no_sprite, tools, tool_options, colour, canvas_empty}
 
 -- The panels (acms-app Panel, in its order).
@@ -47,9 +49,7 @@ pilot mut app_theme = THEME_DARK
 pilot mut app_colour = colour_ui_new()
 pilot mut app_flags = app_state_new()
 pilot mut app_timeline = timeline_ui_new()
--- ViewState::zoom (1.0 = 100%).
-pilot mut app_zoom = 1.0
-pilot mut app_fit_pending = false
+pilot mut app_canvas = canvas_view_new()
 
 -- panels.rs default_layout.
 task default_layout() -> void {
@@ -78,7 +78,7 @@ task app_init() -> void {
     app_colour = colour_ui_new()
     app_flags = app_state_new()
     app_timeline = timeline_ui_new()
-    app_zoom = 1.0
+    app_canvas = canvas_view_new()
     default_layout()
 }
 
@@ -86,7 +86,7 @@ task app_init() -> void {
 task app_open_document(d: int) -> void {
     pilot id = ed_add_document(app_ed, d)
     ed_set_active_document(app_ed, id)
-    app_fit_pending = true
+    app_flags.fit_pending = true
 }
 
 -- file.new with a width and a height.
@@ -98,6 +98,13 @@ task app_file_new(w: int, h: int) -> void {
 task document_title() -> word {
     if ed_document(app_ed) == 0 { give back "Canvas" }
     give back "Untitled"
+}
+
+-- The sprite tabs' titles (AppState::title_of), in tab order.
+task document_titles() -> List<word> {
+    pilot mut out: List<word> = []
+    for each i in 0..ed_document_count(app_ed) { out.push("Untitled") }
+    give back out
 }
 
 -- status.rs zoom_text.
@@ -134,7 +141,7 @@ task status_bar(u: Ui) -> void {
     pilot frames = sprite_frame_count(s)
     ui_label(r, "Frame {frame} / {frames}")
     ui_separator(r)
-    ui_label(r, zoom_text(app_zoom))
+    ui_label(r, zoom_text(view_zoom(app_flags)))
     ui_separator(r)
     pilot sw = sprite_width(s)
     pilot sh = sprite_height(s)
@@ -166,7 +173,9 @@ task app_frame(time: num) -> void {
         pilot tab = dock_tab()
         if tab == P_TIMELINE { timeline(dock_tab_ui(), app_ed, app_flags, app_timeline) }
         if tab == P_COLOUR { colour(dock_tab_ui(), app_ed, app_colour) }
-        if tab == P_CANVAS { canvas_empty(dock_tab_ui(), app_theme) }
+        if tab == P_CANVAS {
+            if has_doc { canvas(dock_tab_ui(), app_ed, app_flags, app_theme, app_canvas, document_titles()) } else { canvas_empty(dock_tab_ui(), app_theme) }
+        }
         if tab == P_PALETTE or tab == P_LAYERS or tab == P_HISTORY { no_sprite(dock_tab_ui()) }
         if tab == P_TOOLS { tools(dock_tab_ui(), app_ed) }
         if tab == P_TOOL_OPTIONS { tool_options(dock_tab_ui(), app_ed) }

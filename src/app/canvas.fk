@@ -1,0 +1,195 @@
+-- acms::canvas: the Canvas panel with a sprite open (acms-app canvas.rs CanvasView::show).
+--
+--     canvas(u, ed, st, theme, cv, titles)
+--
+-- The sprite tabs, then the sprite on its checkerboard at the view's zoom and pan, framed by
+-- a border, with the pixel grid when zoomed in far enough and the mirror lines of a
+-- symmetry. The sprite and the checkerboard are user textures (acms::textures). Not ported
+-- yet: tool input and the wheel and drag that zoom and pan (they come with input), tiled
+-- mode, reference layers, onion skin, the tilemap grid, slices, radial symmetry spokes, the
+-- selection's marching ants and the brush outline under the pointer.
+use self::heap::{hp_len}
+use self::fmath::{fadd, fsub, fmul, fdiv, fround, gamma_multiply}
+use self::emath::{ERect, rect_from_min_size, intersect, width, height, center_x, center_y}
+use self::image::{Image, img_new, img_set, img_free}
+use self::geom::{rect_empty}
+use self::sprite::{sprite_width, sprite_height, sprite_symmetry}
+use self::layer::{SYM_HORIZONTAL, SYM_VERTICAL, SYM_BOTH}
+use self::stroke::{stroke_layer, stroke_frame, stroke_buffer}
+use self::compositor::{frame_cache_new, frame_cache_invalidate, frame_cache_refresh, frame_cache_image, frame_cache_note_revision}
+use self::document::{doc_sprite, doc_active_frame, doc_revision}
+use self::editor::{ed_document, ed_document_count, ed_document_id_at, ed_active_document, ed_generation, ed_take_damage, ed_overlay}
+use self::style::{tokens, WHITE}
+use self::context::{SENSE_CLICK, SENSE_DRAG, in_ppp}
+use self::shapes::{SK_OUTSIDE}
+use self::ui::{Ui, ui_horizontal_wrapped_begin, ui_scope_end, ui_style_mut, ui_add_space, ui_available_rect_before_wrap, ui_allocate_rect, painter_with_clip, painter_rect_filled, painter_rect_stroke, painter_image, painter_hline, painter_vline}
+use self::widgets::{wt, button_new, button_small, button_ui}
+use self::containers::{frame_new, frame_inner_margin, frame_begin, frame_end}
+use self::textures::{tx_load, tx_set}
+use self::ecolor::{color32_from_rgba_unmultiplied}
+use self::appstate::{AppFlags, view_zoom, view_fit}
+use self::panels::{selectable_label}
+
+-- Side of one checkerboard square, in screen pixels.
+pilot CHECKER_SIZE = 8.0
+-- The pixel grid is only drawn when a sprite pixel is at least this many screen pixels wide.
+pilot GRID_MIN_ZOOM = 8.0
+
+-- What the canvas keeps between frames: the checkerboard texture and the theme it was made
+-- for, the sprite's texture and the editor generation it was made for, the flattened frame
+-- (a compositor frame cache) and where the sprite was drawn (Geometry: the screen position
+-- of its top-left corner and the points per sprite pixel).
+shape CanvasView {
+    checker: int
+    checker_theme: int
+    sprite_tex: int
+    sprite_gen: int
+    sprite_w: int
+    sprite_h: int
+    cache: int
+    has_geometry: bool
+    origin_x: num
+    origin_y: num
+    scale: num
+}
+
+task canvas_view_new() -> CanvasView {
+    give back CanvasView { checker: -1, checker_theme: -1, sprite_tex: -1, sprite_gen: -1, sprite_w: 0, sprite_h: 0, cache: frame_cache_new(), has_geometry: false, origin_x: 0.0, origin_y: 0.0, scale: 1.0 }
+}
+
+-- The sprite tabs above the canvas: one selectable label and close button per open sprite.
+task sprite_tabs(u: Ui, ed: int, titles: List<word>) -> void {
+    pilot n = ed_document_count(ed)
+    if n == 0 { give back }
+    pilot active = ed_active_document(ed)
+    pilot fp = frame_begin(u, frame_inner_margin(frame_new(), 6.0, 3.0))
+    pilot h = ui_horizontal_wrapped_begin(fp.content)
+    pilot hs = ui_style_mut(h)
+    hs.item_x = 2.0
+    for each i in 0..n {
+        selectable_label(h, ed_document_id_at(ed, i) == active, titles[i])
+        button_ui(h, button_small(button_new(wt("×"))))
+        ui_add_space(h, 8.0)
+    }
+    ui_scope_end(fp.content, h)
+    frame_end(u, fp)
+}
+
+-- The 2 x 2 texture that repeats into the checkerboard behind transparent pixels.
+task checker_texture(cv: CanvasView, theme: int) -> int {
+    if cv.checker < 0 or cv.checker_theme != theme {
+        pilot t = tokens(theme)
+        pilot img = img_new(2, 2)
+        img_set(img, 0, 0, t.checker0)
+        img_set(img, 1, 0, t.checker1)
+        img_set(img, 0, 1, t.checker1)
+        img_set(img, 1, 1, t.checker0)
+        if cv.checker < 0 { cv.checker = tx_load(img, false, true) } else { tx_set(cv.checker, img) }
+        img_free(img)
+        cv.checker_theme = theme
+    }
+    give back cv.checker
+}
+
+-- The texture of the flattened sprite, brought up to date with what changed.
+task sprite_texture(cv: CanvasView, ed: int) -> int {
+    pilot generation = ed_generation(ed)
+    pilot damage = ed_take_damage(ed)
+    pilot d = ed_document(ed)
+    if d == 0 { give back -1 }
+    pilot s = doc_sprite(d)
+    pilot frame = doc_active_frame(d)
+    pilot mut ov_layer = 0
+    pilot mut ov_frame = 0
+    pilot mut ov_buf = 0
+    pilot ov = ed_overlay(ed)
+    if ov != 0 {
+        ov_layer = stroke_layer(ov)
+        ov_frame = stroke_frame(ov)
+        ov_buf = stroke_buffer(ov)
+    }
+    pilot current = cv.sprite_tex >= 0 and cv.sprite_gen == generation and cv.sprite_w == sprite_width(s) and cv.sprite_h == sprite_height(s)
+    frame_cache_note_revision(cv.cache, doc_revision(d))
+    if not current { frame_cache_invalidate(cv.cache) }
+    pilot redrawn = frame_cache_refresh(cv.cache, s, frame, ov_layer, ov_frame, ov_buf, damage)
+    -- The whole picture goes up again whenever any of it changed (TextureHandle::set_partial
+    -- is not ported; the picture is the same).
+    if not current or redrawn.w > 0 {
+        pilot img = frame_cache_image(cv.cache)
+        if cv.sprite_tex < 0 { cv.sprite_tex = tx_load(img, false, false) } else { tx_set(cv.sprite_tex, img) }
+        cv.sprite_gen = generation
+        cv.sprite_w = sprite_width(s)
+        cv.sprite_h = sprite_height(s)
+    }
+    give back cv.sprite_tex
+}
+
+-- CanvasView::show with a sprite open (the empty state is panels.fk canvas_empty).
+task canvas(u: Ui, ed: int, st: AppFlags, theme: int, cv: CanvasView, titles: List<word>) -> void {
+    pilot t = tokens(theme)
+    pilot ppp = in_ppp
+    sprite_tabs(u, ed, titles)
+    pilot viewport = ui_available_rect_before_wrap(u)
+    st.viewport_w = fmul(width(viewport), ppp)
+    st.viewport_h = fmul(height(viewport), ppp)
+    painter_rect_filled(painter_with_clip(u.painter, intersect(u.painter.clip, viewport)), viewport, 0, t.surface)
+    pilot d = ed_document(ed)
+    pilot s = doc_sprite(d)
+    pilot sw = sprite_width(s).to_num()
+    pilot sh = sprite_height(s).to_num()
+    ui_allocate_rect(u, viewport, SENSE_CLICK | SENSE_DRAG)
+    if st.fit_pending {
+        st.fit_pending = false
+        view_fit(st, sprite_width(s), sprite_height(s))
+    }
+    -- Geometry::new: the sprite's top-left corner starts on a whole screen pixel.
+    pilot scale = fdiv(view_zoom(st), ppp)
+    pilot cx = fadd(center_x(viewport), fdiv(st.pan_x, ppp))
+    pilot cy = fadd(center_y(viewport), fdiv(st.pan_y, ppp))
+    pilot ox = fdiv(fround(fmul(fsub(cx, fdiv(fmul(sw, scale), 2.0)), ppp)), ppp)
+    pilot oy = fdiv(fround(fmul(fsub(cy, fdiv(fmul(sh, scale), 2.0)), ppp)), ppp)
+    cv.has_geometry = true
+    cv.origin_x = ox
+    cv.origin_y = oy
+    cv.scale = scale
+    -- Painting.
+    pilot p = painter_with_clip(u.painter, intersect(u.painter.clip, viewport))
+    pilot sr = rect_from_min_size(ox, oy, fmul(sw, scale), fmul(sh, scale))
+    pilot checker = checker_texture(cv, theme)
+    pilot sq_w = fdiv(fmul(width(sr), ppp), fmul(2.0, CHECKER_SIZE))
+    pilot sq_h = fdiv(fmul(height(sr), ppp), fmul(2.0, CHECKER_SIZE))
+    painter_image(p, checker, sr, 0.0, 0.0, sq_w, sq_h, WHITE)
+    pilot tex = sprite_texture(cv, ed)
+    if tex >= 0 { painter_image(p, tex, sr, 0.0, 0.0, 1.0, 1.0, WHITE) }
+    if st.show_grid and view_zoom(st) >= GRID_MIN_ZOOM {
+        pilot gw = fdiv(1.0, ppp)
+        pilot vis = intersect(sr, viewport)
+        pilot fx = math::floor(fdiv(fsub(vis.x0, ox), scale)).to_int()
+        pilot fy = math::floor(fdiv(fsub(vis.y0, oy), scale)).to_int()
+        pilot lx = math::floor(fdiv(fsub(vis.x1, ox), scale)).to_int()
+        pilot ly = math::floor(fdiv(fsub(vis.y1, oy), scale)).to_int()
+        pilot mut x = fx
+        if x < 1 { x = 1 }
+        pilot mut x_end = lx
+        if x_end > sprite_width(s) - 1 { x_end = sprite_width(s) - 1 }
+        while x <= x_end {
+            painter_vline(p, fadd(ox, fmul(x.to_num(), scale)), vis.y0, vis.y1, gw, color32_from_rgba_unmultiplied(128, 128, 128, 80))
+            x = x + 1
+        }
+        pilot mut y = fy
+        if y < 1 { y = 1 }
+        pilot mut y_end = ly
+        if y_end > sprite_height(s) - 1 { y_end = sprite_height(s) - 1 }
+        while y <= y_end {
+            painter_hline(p, vis.x0, vis.x1, fadd(oy, fmul(y.to_num(), scale)), gw, color32_from_rgba_unmultiplied(128, 128, 128, 80))
+            y = y + 1
+        }
+    }
+    painter_rect_stroke(p, sr, 0, 1.0, t.border, SK_OUTSIDE)
+    -- The mirror lines.
+    pilot sym = sprite_symmetry(s)
+    pilot axis = gamma_multiply(t.accent, 0.8)
+    pilot clipped = painter_with_clip(p, intersect(p.clip, intersect(sr, viewport)))
+    if sym == SYM_HORIZONTAL or sym == SYM_BOTH { painter_vline(clipped, center_x(sr), sr.y0, sr.y1, 1.0, axis) }
+    if sym == SYM_VERTICAL or sym == SYM_BOTH { painter_hline(clipped, sr.x0, sr.x1, center_y(sr), 1.0, axis) }
+}
