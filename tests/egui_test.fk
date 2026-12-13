@@ -10,21 +10,15 @@ use self::atlas::{TF_TWO_COVERAGE, at_new}
 use self::font::{fn_forget_allocations}
 use self::text::{tl_reset}
 use self::shapes::{sh_d, SH_RECT, SH_SEG, SH_CIRCLE, SH_PATH, SH_MESH, SH_TEXT, SH_HEAD, SH_TEXT_ROW, sh_count}
-use self::emath::{rect, width, height, intersect, ALIGN_CENTER}
+use self::emath::{rect, width}
 use self::style::{THEME_DARK, theme_style, tokens}
 use self::context::{ctx_begin_pass, ctx_end_pass, id_word}
 use self::ui::{ui_new_root}
 use self::widgets::{rich, wt_weak, label}
 use self::containers::{panel_top, panel_bottom, panel_begin, panel_end, central_begin, central_end, frame_new, frame_fill, menubar_begin, menubar_end, menu_button}
-use self::text_edit::{te_singleline, te_font, te_desired_width, te_show}
-use self::style::{TS_MONOSPACE}
-use self::fmath::{fclamp, fmul}
-use self::ecolor::{hsva_from_srgba_unmultiplied}
-use self::color_picker::{color_picker_hsva_2d, ALPHA_ONLY_BLEND}
-use self::ui::{Ui, ui_horizontal_begin, ui_scope_end, ui_style_mut, ui_available_width, ui_available_rect_before_wrap, painter_with_clip, ui_scope_begin, ub_max_rect, ub_new, ui_with_layout_begin, layout_top_down, ui_add_space, ui_allocate_exact_size, ae_rect, painter_rect_filled, painter_rect_stroke}
-use self::widgets::{ui_button, ui_heading}
-use self::context::{SENSE_CLICK, SENSE_DRAG}
-use self::shapes::{SK_INSIDE}
+use self::editor::{ed_new, ed_add_tool}
+use self::tools::{tool_custom}
+use self::panels::{no_sprite, tools, colour, colour_ui_new, canvas_empty}
 use self::dock::{SPLIT_LEFT, SPLIT_RIGHT, SPLIT_BELOW, ds_a, ds_b, dock_new, dock_split, dock_tabs1, dock_tabs2, dock_tabs4, dock_tab_info, dock_tab_body_override, acms_dock_style, dock_begin, dock_next, dock_tab, dock_tab_ui, dock_leaf_end, dock_end}
 
 pilot START = "tests/samples/screens/start/"
@@ -106,53 +100,14 @@ task default_layout() -> void {
     dock_tab_body_override(P_CANVAS, 0.0, tokens(THEME_DARK).surface)
 }
 
--- panels.rs swatch (opaque colours only so far).
-task swatch(u: Ui, color: int, w: num, h: num, ring: bool) -> void {
-    ui_allocate_exact_size(u, w, h, SENSE_CLICK | SENSE_DRAG)
-    pilot r = ae_rect
-    painter_rect_filled(u.painter, r, 0, color)
-    if ring {
-        painter_rect_stroke(u.painter, r, 2, 2.0, u.style.selection_stroke_c, SK_INSIDE)
-    } else {
-        painter_rect_stroke(u.painter, r, 2, 1.0, u.style.w_noninteractive.bg_stroke_c, SK_INSIDE)
-    }
-}
+pilot ed = ed_new()
 
-pilot colour_hsva = hsva_from_srgba_unmultiplied(0x000000FF)
-
--- The Colour panel.
-task colour_row(t: Ui) -> void {
-    pilot h = ui_horizontal_begin(t)
-    swatch(h, 0x000000FF, 36.0, 28.0, true)
-    swatch(h, 0xFFFFFFFF, 36.0, 28.0, false)
-    ui_button(h, "Swap")
-    te_show(h, te_desired_width(te_font(te_singleline("#000000"), TS_MONOSPACE), 84.0))
-    ui_scope_end(t, h)
-    -- The picker, on black (Hsva::from_srgba_unmultiplied of the primary colour).
-    pilot s = ui_style_mut(t)
-    s.slider_width = fclamp(ui_available_width(t), 100.0, 130.0)
-    color_picker_hsva_2d(t, colour_hsva, ALPHA_ONLY_BLEND)
+-- The harness's app loaded scripts/spray.lua, which registers the Spray tool (kotodama is
+-- milestone 4: a custom tool stands in for it).
+task add_spray() -> void {
+    ed_add_tool(ed, tool_custom("spray", "Spray", true))
 }
-
--- canvas.rs empty_state: the Canvas panel with no sprite open.
-task canvas_empty(u: Ui) -> void {
-    pilot viewport = ui_available_rect_before_wrap(u)
-    painter_rect_filled(painter_with_clip(u.painter, intersect(u.painter.clip, viewport)), viewport, 0, tokens(THEME_DARK).surface)
-    pilot sc = ui_scope_begin(u, ub_max_rect(ub_new(), viewport))
-    pilot v = ui_with_layout_begin(sc, layout_top_down(ALIGN_CENTER))
-    pilot mut space = fmul(height(viewport), 0.32)
-    if space < 12.0 { space = 12.0 }
-    ui_add_space(v, space)
-    ui_heading(v, "No sprite open")
-    ui_add_space(v, 4.0)
-    ui_button(v, "New Sprite…")
-    ui_button(v, "Open…")
-    ui_add_space(v, 4.0)
-    label(v, wt_weak(rich("Ctrl+Shift+P opens the command palette")))
-    label(v, wt_weak(rich("A file dropped on the window is opened")))
-    ui_scope_end(sc, v)
-    ui_scope_end(u, sc)
-}
+pilot colour_ui = colour_ui_new()
 
 -- The start screen: the app's menu bar, status bar and the dock in the central panel.
 pilot MENUS: List<word> = ["File", "Edit", "Select", "Sprite", "Palette", "Layer", "Frame", "View", "Scripts"]
@@ -176,8 +131,11 @@ task start_frame(time: num) -> void {
     while dock_next(du) {
         -- Stand-ins until the panels are ported.
         if dock_tab() == P_TIMELINE { label(dock_tab_ui(), wt_weak(rich("No sprite open"))) }
-        if dock_tab() == P_COLOUR { colour_row(dock_tab_ui()) }
-        if dock_tab() == P_CANVAS { canvas_empty(dock_tab_ui()) }
+        pilot tab = dock_tab()
+        if tab == P_COLOUR { colour(dock_tab_ui(), ed, colour_ui) }
+        if tab == P_CANVAS { canvas_empty(dock_tab_ui(), THEME_DARK) }
+        if tab == P_PALETTE or tab == P_LAYERS or tab == P_HISTORY { no_sprite(dock_tab_ui()) }
+        if tab == P_TOOLS { tools(dock_tab_ui(), ed) }
         dock_leaf_end(du)
     }
     dock_end(du)
@@ -266,6 +224,7 @@ task the_start_screen_chrome_matches_rust() -> void {
     fn_forget_allocations()
     -- Panels size themselves from the pass before, like the Rust run's 120 passes.
     default_layout()
+    add_spray()
     for each i in 0..12 { start_frame(i.to_num() / 60.0) }
     pilot lines = read_lines(START + "shapes.lines")
     pilot mut rust: List<word> = []
@@ -288,7 +247,7 @@ task the_start_screen_chrome_matches_rust() -> void {
     pilot mut matched = first_bad_record
     if matched < 0 { matched = n }
     say "matching shapes: {matched}"
-    test_assert("start screen up to the Palette panel contents", matched >= 140)
+    test_assert("start screen up to the Tool Options contents", matched >= 225)
 }
 
 task main() {
