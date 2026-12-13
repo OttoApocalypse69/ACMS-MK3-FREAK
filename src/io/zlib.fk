@@ -1,0 +1,789 @@
+-- acms::zlib: DEFLATE and zlib streams (RFC 1950/1951) and the CRC-32 and Adler-32 sums,
+-- in pure FREAK. The Rust version uses the png, zip and flate2 crates for this; PNG images
+-- and .acms archives both need it here.
+--
+-- zl_inflate reads a stream into a new ByteBuffer; zl_deflate writes one (LZ77 matches with
+-- hash chains, dynamic Huffman blocks). On failure zl_inflate gives back an empty buffer and
+-- zl_error says why ("" after a success).
+
+pilot mut zl_error: word = ""
+
+-- CRC-32 (the one PNG and ZIP use).
+pilot mut zl_crc_table: List<int> = []
+
+task zl_crc_init() -> void {
+    if zl_crc_table.length() == 256 { give back }
+    zl_crc_table.clear()
+    for each n in 0..256 {
+        pilot mut c = n
+        repeat 8 times {
+            if (c & 1) != 0 { c = (c >> 1) ^ 0xEDB88320 } else { c = c >> 1 }
+        }
+        zl_crc_table.push(c)
+    }
+}
+
+-- The running CRC-32 `crc` (start with 0) carried over `count` bytes of `b` from `from`.
+task zl_crc32_update(crc: int, b: ByteBuffer, from: int, count: int) -> int {
+    zl_crc_init()
+    pilot mut c = crc ^ 0xFFFFFFFF
+    for each i in from..from + count {
+        c = zl_crc_table[(c ^ b.byte_at(i)) & 255] ^ (c >> 8)
+    }
+    give back c ^ 0xFFFFFFFF
+}
+
+task zl_crc32(b: ByteBuffer, from: int, count: int) -> int {
+    give back zl_crc32_update(0, b, from, count)
+}
+
+-- Adler-32, the sum at the end of a zlib stream.
+task zl_adler32(b: ByteBuffer, from: int, count: int) -> int {
+    pilot mut a = 1
+    pilot mut s = 0
+    pilot mut i = from
+    pilot stop = from + count
+    while i < stop {
+        -- 5552 bytes is the most that can be summed before the sums must be reduced.
+        pilot mut chunk = stop - i
+        if chunk > 5552 { chunk = 5552 }
+        for each k in i..i + chunk {
+            a = a + b.byte_at(k)
+            s = s + a
+        }
+        a = a % 65521
+        s = s % 65521
+        i = i + chunk
+    }
+    give back (s << 16) | a
+}
+
+-- The base lengths and distances of DEFLATE's length and distance codes, and their extra bits.
+pilot ZL_LEN_BASE: List<int> = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+pilot ZL_LEN_EXTRA: List<int> = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+pilot ZL_DIST_BASE: List<int> = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+pilot ZL_DIST_EXTRA: List<int> = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+-- The order the code length code lengths come in.
+pilot ZL_CL_ORDER: List<int> = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+-- Reading: bits come out of zl_bits, least significant first, refilled from the source.
+pilot mut zl_pos = 0
+pilot mut zl_end = 0
+pilot mut zl_bits = 0
+pilot mut zl_nbits = 0
+
+task zl_fail(why: word) -> void {
+    if zl_error == "" { zl_error = why }
+}
+
+task zl_refill(src: ByteBuffer) -> void {
+    while zl_nbits <= 40 and zl_pos < zl_end {
+        zl_bits = zl_bits | (src.byte_at(zl_pos) << zl_nbits)
+        zl_pos = zl_pos + 1
+        zl_nbits = zl_nbits + 8
+    }
+}
+
+task zl_get(src: ByteBuffer, n: int) -> int {
+    if n == 0 { give back 0 }
+    if zl_nbits < n { zl_refill(src) }
+    if zl_nbits < n {
+        zl_fail("the compressed data ends too early")
+        give back 0
+    }
+    pilot v = zl_bits & ((1 << n) - 1)
+    zl_bits = zl_bits >> n
+    zl_nbits = zl_nbits - n
+    give back v
+}
+
+-- The bits of `code` (`len` of them) in the other order.
+task zl_reverse(code: int, len: int) -> int {
+    pilot mut out = 0
+    pilot mut c = code
+    repeat len times {
+        out = (out << 1) | (c & 1)
+        c = c >> 1
+    }
+    give back out
+}
+
+-- A decoding table for the code lengths lens[from..from+n): entry 0 is the longest length
+-- M, then 2^M entries indexed by the next M bits, each symbol << 4 | length (-1: no code).
+-- An empty list if the lengths do not make a code.
+task zl_table(lens: List<int>, from: int, n: int) -> List<int> {
+    pilot mut counts: List<int> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    pilot mut longest = 0
+    for each i in 0..n {
+        pilot l = lens[from + i]
+        counts[l] = counts[l] + 1
+        if l > longest { longest = l }
+    }
+    pilot mut out: List<int> = [longest]
+    -- Over-subscribed lengths are no code; incomplete ones are allowed (a lone distance code).
+    pilot mut left = 1
+    for each l in 1..16 {
+        left = left * 2 - counts[l]
+        if left < 0 {
+            pilot none: List<int> = []
+            give back none
+        }
+    }
+    pilot size = 1 << longest
+    out.reserve(size + 1)
+    repeat size times { out.push(-1) }
+    pilot mut next: List<int> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    pilot mut code = 0
+    counts[0] = 0
+    for each l in 1..16 {
+        code = (code + counts[l - 1]) << 1
+        next[l] = code
+    }
+    for each sym in 0..n {
+        pilot l = lens[from + sym]
+        if l > 0 {
+            pilot rev = zl_reverse(next[l], l)
+            next[l] = next[l] + 1
+            pilot entry = (sym << 4) | l
+            pilot mut at = rev
+            while at < size {
+                out[1 + at] = entry
+                at = at + (1 << l)
+            }
+        }
+    }
+    give back out
+}
+
+task zl_decode(src: ByteBuffer, t: List<int>) -> int {
+    pilot longest = t[0]
+    if zl_nbits < longest { zl_refill(src) }
+    pilot e = t[1 + (zl_bits & ((1 << longest) - 1))]
+    if e < 0 {
+        zl_fail("the compressed data has a code that means nothing")
+        give back -1
+    }
+    pilot l = e & 15
+    if l > zl_nbits {
+        zl_fail("the compressed data ends too early")
+        give back -1
+    }
+    zl_bits = zl_bits >> l
+    zl_nbits = zl_nbits - l
+    give back e >> 4
+}
+
+pilot mut zl_fixed_lit: List<int> = []
+pilot mut zl_fixed_dist: List<int> = []
+
+task zl_fixed_init() -> void {
+    if zl_fixed_lit.length() > 0 { give back }
+    pilot mut lens: List<int> = []
+    for each i in 0..288 {
+        if i < 144 { lens.push(8) } else if i < 256 { lens.push(9) } else if i < 280 { lens.push(7) } else { lens.push(8) }
+    }
+    zl_fixed_lit = zl_table(lens, 0, 288)
+    pilot mut d: List<int> = []
+    repeat 30 times { d.push(5) }
+    zl_fixed_dist = zl_table(d, 0, 30)
+}
+
+-- Decodes one block's symbols with the given tables into `out`.
+task zl_codes(src: ByteBuffer, out: ByteBuffer, lit: List<int>, dist: List<int>, limit: int) -> void {
+    while zl_error == "" {
+        pilot sym = zl_decode(src, lit)
+        if sym < 0 { give back }
+        if sym < 256 {
+            if out.length() >= limit {
+                zl_fail("the data unpacks to more than is allowed")
+                give back
+            }
+            out.write_byte(sym)
+        } else if sym == 256 {
+            give back
+        } else {
+            pilot li = sym - 257
+            if li >= 29 {
+                zl_fail("the compressed data has a bad length code")
+                give back
+            }
+            pilot length = ZL_LEN_BASE[li] + zl_get(src, ZL_LEN_EXTRA[li])
+            pilot ds = zl_decode(src, dist)
+            if ds < 0 { give back }
+            if ds >= 30 {
+                zl_fail("the compressed data has a bad distance code")
+                give back
+            }
+            pilot distance = ZL_DIST_BASE[ds] + zl_get(src, ZL_DIST_EXTRA[ds])
+            pilot have = out.length()
+            if distance > have {
+                zl_fail("the compressed data points back before its start")
+                give back
+            }
+            if have + length > limit {
+                zl_fail("the data unpacks to more than is allowed")
+                give back
+            }
+            pilot start = have - distance
+            for each k in 0..length {
+                out.write_byte(out.byte_at(start + k))
+            }
+        }
+    }
+}
+
+task zl_stored(src: ByteBuffer, out: ByteBuffer, limit: int) -> void {
+    -- To the next byte boundary.
+    zl_get(src, zl_nbits & 7)
+    pilot len = zl_get(src, 16)
+    pilot nlen = zl_get(src, 16)
+    if zl_error != "" { give back }
+    if (len ^ 0xFFFF) != nlen {
+        zl_fail("a stored block has a broken length")
+        give back
+    }
+    if out.length() + len > limit {
+        zl_fail("the data unpacks to more than is allowed")
+        give back
+    }
+    pilot mut left = len
+    while left > 0 and zl_nbits >= 8 {
+        out.write_byte(zl_get(src, 8))
+        left = left - 1
+    }
+    if zl_pos + left > zl_end {
+        zl_fail("the compressed data ends too early")
+        give back
+    }
+    for each k in 0..left {
+        out.write_byte(src.byte_at(zl_pos + k))
+    }
+    zl_pos = zl_pos + left
+}
+
+task zl_dynamic(src: ByteBuffer, out: ByteBuffer, limit: int) -> void {
+    pilot nlen = zl_get(src, 5) + 257
+    pilot ndist = zl_get(src, 5) + 1
+    pilot ncode = zl_get(src, 4) + 4
+    if zl_error != "" { give back }
+    if nlen > 286 or ndist > 30 {
+        zl_fail("a block has too many codes")
+        give back
+    }
+    pilot mut cl: List<int> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for each i in 0..ncode {
+        cl[ZL_CL_ORDER[i]] = zl_get(src, 3)
+    }
+    pilot ct = zl_table(cl, 0, 19)
+    if ct.length() == 0 or ct[0] == 0 {
+        zl_fail("a block's code lengths make no code")
+        give back
+    }
+    pilot mut lens: List<int> = []
+    pilot total = nlen + ndist
+    while lens.length() < total and zl_error == "" {
+        pilot sym = zl_decode(src, ct)
+        if sym < 0 { give back }
+        if sym < 16 {
+            lens.push(sym)
+        } else {
+            pilot mut value = 0
+            pilot mut count = 0
+            if sym == 16 {
+                if lens.length() == 0 {
+                    zl_fail("a block repeats a length before there is one")
+                    give back
+                }
+                value = lens[lens.length() - 1]
+                count = 3 + zl_get(src, 2)
+            } else if sym == 17 {
+                count = 3 + zl_get(src, 3)
+            } else {
+                count = 11 + zl_get(src, 7)
+            }
+            if lens.length() + count > total {
+                zl_fail("a block has too many code lengths")
+                give back
+            }
+            repeat count times { lens.push(value) }
+        }
+    }
+    if zl_error != "" { give back }
+    if lens[256] == 0 {
+        zl_fail("a block has no end code")
+        give back
+    }
+    pilot lit = zl_table(lens, 0, nlen)
+    pilot dist = zl_table(lens, nlen, ndist)
+    if lit.length() == 0 or dist.length() == 0 {
+        zl_fail("a block's lengths make no code")
+        give back
+    }
+    zl_codes(src, out, lit, dist, limit)
+}
+
+-- Unpacks the raw DEFLATE data in src[from..from+count) into a new buffer of at most
+-- `limit` bytes. The number of bytes read is in zl_pos - from afterwards.
+task zl_inflate_raw(src: ByteBuffer, from: int, count: int, limit: int) -> ByteBuffer {
+    zl_error = ""
+    zl_pos = from
+    zl_end = from + count
+    if zl_end > src.length() { zl_end = src.length() }
+    zl_bits = 0
+    zl_nbits = 0
+    pilot mut hint = count * 4
+    if hint > limit { hint = limit }
+    if hint < 64 { hint = 64 }
+    pilot out = ByteBuffer::with_capacity(hint)
+    pilot mut last = 0
+    while last == 0 and zl_error == "" {
+        last = zl_get(src, 1)
+        pilot kind = zl_get(src, 2)
+        if zl_error == "" {
+            if kind == 0 {
+                zl_stored(src, out, limit)
+            } else if kind == 1 {
+                zl_fixed_init()
+                zl_codes(src, out, zl_fixed_lit, zl_fixed_dist, limit)
+            } else if kind == 2 {
+                zl_dynamic(src, out, limit)
+            } else {
+                zl_fail("the compressed data has a block of an unknown kind")
+            }
+        }
+    }
+    -- Bytes taken into the bit buffer but not used are given back.
+    zl_pos = zl_pos - zl_nbits / 8
+    zl_bits = 0
+    zl_nbits = 0
+    if zl_error != "" { out.clear() }
+    give back out
+}
+
+-- Unpacks a zlib stream (header, DEFLATE data, Adler-32).
+task zl_inflate(src: ByteBuffer, from: int, count: int, limit: int) -> ByteBuffer {
+    if count < 6 {
+        zl_error = "the compressed data ends too early"
+        give back ByteBuffer::new()
+    }
+    pilot cmf = src.byte_at(from)
+    pilot flg = src.byte_at(from + 1)
+    if (cmf & 15) != 8 or (cmf >> 4) > 7 or (cmf * 256 + flg) % 31 != 0 or (flg & 32) != 0 {
+        zl_error = "the compressed data has a bad header"
+        give back ByteBuffer::new()
+    }
+    pilot out = zl_inflate_raw(src, from + 2, count - 2, limit)
+    if zl_error != "" { give back out }
+    if zl_pos + 4 > from + count {
+        zl_error = "the compressed data ends too early"
+        out.clear()
+        give back out
+    }
+    pilot mut want = 0
+    for each k in 0..4 {
+        want = (want << 8) | src.byte_at(zl_pos + k)
+    }
+    zl_pos = zl_pos + 4
+    if want != zl_adler32(out, 0, out.length()) {
+        zl_error = "the compressed data is damaged (its checksum is wrong)"
+        out.clear()
+    }
+    give back out
+}
+
+-- Writing: bits go into zw_bits, least significant first, and out a byte at a time.
+pilot mut zw_bits = 0
+pilot mut zw_n = 0
+
+task zw_put(out: ByteBuffer, v: int, n: int) -> void {
+    zw_bits = zw_bits | (v << zw_n)
+    zw_n = zw_n + n
+    while zw_n >= 8 {
+        out.write_byte(zw_bits & 255)
+        zw_bits = zw_bits >> 8
+        zw_n = zw_n - 8
+    }
+}
+
+task zw_flush(out: ByteBuffer) -> void {
+    if zw_n > 0 { out.write_byte(zw_bits & 255) }
+    zw_bits = 0
+    zw_n = 0
+}
+
+-- Huffman code lengths (at most `most` bits) for the frequencies freqs[0..n).
+task zl_lengths(freqs: List<int>, n: int, most: int) -> List<int> {
+    pilot mut f: List<int> = []
+    pilot mut used = 0
+    for each i in 0..n {
+        f.push(freqs[i])
+        if freqs[i] > 0 { used = used + 1 }
+    }
+    pilot mut lens: List<int> = []
+    repeat n times { lens.push(0) }
+    if used == 0 { give back lens }
+    if used == 1 {
+        for each i in 0..n {
+            if f[i] > 0 { lens[i] = 1 }
+        }
+        give back lens
+    }
+    pilot mut done_ok = false
+    while not done_ok {
+        -- Leaves sorted by frequency (frequency << 9 | symbol).
+        pilot mut leaves: List<int> = []
+        for each i in 0..n {
+            if f[i] > 0 {
+                pilot key = (f[i] << 9) | i
+                leaves.push(key)
+                pilot mut j = leaves.length() - 1
+                while j > 0 and leaves[j - 1] > key {
+                    leaves[j] = leaves[j - 1]
+                    j = j - 1
+                }
+                leaves[j] = key
+            }
+        }
+        -- Two queues: leaves in order, then the made nodes (which come out in order too).
+        -- Nodes 0..m-1 are leaves, m.. are inner; parent[] links them.
+        pilot m = leaves.length()
+        pilot mut weight: List<int> = []
+        pilot mut parent: List<int> = []
+        for each i in 0..m {
+            weight.push(leaves[i] >> 9)
+            parent.push(-1)
+        }
+        pilot mut li = 0
+        pilot mut ni = m
+        repeat m - 1 times {
+            pilot mut pick: List<int> = [0, 0]
+            for each k in 0..2 {
+                if li < m and (ni >= weight.length() or weight[li] <= weight[ni]) {
+                    pick[k] = li
+                    li = li + 1
+                } else {
+                    pick[k] = ni
+                    ni = ni + 1
+                }
+            }
+            weight.push(weight[pick[0]] + weight[pick[1]])
+            parent.push(-1)
+            parent[pick[0]] = weight.length() - 1
+            parent[pick[1]] = weight.length() - 1
+        }
+        -- Depths, from the root down (parents come after their children).
+        pilot mut depth: List<int> = []
+        repeat weight.length() times { depth.push(0) }
+        pilot mut k = weight.length() - 2
+        while k >= 0 {
+            depth[k] = depth[parent[k]] + 1
+            k = k - 1
+        }
+        pilot mut deepest = 0
+        for each i in 0..m {
+            if depth[i] > deepest { deepest = depth[i] }
+        }
+        if deepest <= most {
+            for each i in 0..m {
+                lens[leaves[i] & 511] = depth[i]
+            }
+            done_ok = true
+        } else {
+            -- Too deep: flatten the frequencies and try again.
+            for each i in 0..n {
+                if f[i] > 0 { f[i] = (f[i] + 1) / 2 }
+            }
+        }
+    }
+    give back lens
+}
+
+-- Canonical codes for the lengths, bit-reversed for writing.
+task zl_codes_for(lens: List<int>) -> List<int> {
+    pilot mut counts: List<int> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for each i in 0..lens.length() {
+        counts[lens[i]] = counts[lens[i]] + 1
+    }
+    counts[0] = 0
+    pilot mut next: List<int> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    pilot mut code = 0
+    for each l in 1..16 {
+        code = (code + counts[l - 1]) << 1
+        next[l] = code
+    }
+    pilot mut out: List<int> = []
+    for each i in 0..lens.length() {
+        pilot l = lens[i]
+        if l > 0 {
+            out.push(zl_reverse(next[l], l))
+            next[l] = next[l] + 1
+        } else {
+            out.push(0)
+        }
+    }
+    give back out
+}
+
+task zl_len_code(length: int) -> int {
+    pilot mut i = 28
+    while ZL_LEN_BASE[i] > length { i = i - 1 }
+    give back i
+}
+
+task zl_dist_code(distance: int) -> int {
+    pilot mut i = 29
+    while ZL_DIST_BASE[i] > distance { i = i - 1 }
+    give back i
+}
+
+-- One dynamic block of tokens toks[a..b): a literal byte, or -(length << 16 | distance).
+task zl_write_block(out: ByteBuffer, toks: List<int>, a: int, b: int, last: bool) -> void {
+    pilot mut lf: List<int> = []
+    repeat 286 times { lf.push(0) }
+    pilot mut df: List<int> = []
+    repeat 30 times { df.push(0) }
+    for each i in a..b {
+        pilot t = toks[i]
+        if t >= 0 {
+            lf[t] = lf[t] + 1
+        } else {
+            pilot m = 0 - t
+            pilot lc = zl_len_code(m >> 16)
+            lf[257 + lc] = lf[257 + lc] + 1
+            pilot dc = zl_dist_code(m & 65535)
+            df[dc] = df[dc] + 1
+        }
+    }
+    lf[256] = 1
+    pilot llen = zl_lengths(lf, 286, 15)
+    pilot mut dlen = zl_lengths(df, 30, 15)
+    pilot mut nlit = 286
+    while nlit > 257 and llen[nlit - 1] == 0 { nlit = nlit - 1 }
+    pilot mut ndist = 30
+    while ndist > 1 and dlen[ndist - 1] == 0 { ndist = ndist - 1 }
+    -- A block with no distances still declares one distance code.
+    if dlen[0] == 0 and ndist == 1 { dlen[0] = 1 }
+    -- The code lengths, run-length coded: (symbol, extra value) pairs.
+    pilot mut seq: List<int> = []
+    for each i in 0..nlit { seq.push(llen[i]) }
+    for each i in 0..ndist { seq.push(dlen[i]) }
+    pilot mut rle: List<int> = []
+    pilot mut cf: List<int> = []
+    repeat 19 times { cf.push(0) }
+    pilot mut i = 0
+    while i < seq.length() {
+        pilot v = seq[i]
+        pilot mut run = 1
+        while i + run < seq.length() and seq[i + run] == v { run = run + 1 }
+        if v == 0 and run >= 3 {
+            pilot mut left = run
+            while left >= 3 {
+                if left >= 11 {
+                    pilot mut take = left
+                    if take > 138 { take = 138 }
+                    rle.push(18)
+                    rle.push(take - 11)
+                    cf[18] = cf[18] + 1
+                    left = left - take
+                } else {
+                    rle.push(17)
+                    rle.push(left - 3)
+                    cf[17] = cf[17] + 1
+                    left = 0
+                }
+            }
+            repeat left times {
+                rle.push(0)
+                rle.push(0)
+                cf[0] = cf[0] + 1
+            }
+        } else if v != 0 and run >= 4 {
+            rle.push(v)
+            rle.push(0)
+            cf[v] = cf[v] + 1
+            pilot mut left = run - 1
+            while left >= 3 {
+                pilot mut take = left
+                if take > 6 { take = 6 }
+                rle.push(16)
+                rle.push(take - 3)
+                cf[16] = cf[16] + 1
+                left = left - take
+            }
+            repeat left times {
+                rle.push(v)
+                rle.push(0)
+                cf[v] = cf[v] + 1
+            }
+        } else {
+            repeat run times {
+                rle.push(v)
+                rle.push(0)
+                cf[v] = cf[v] + 1
+            }
+        }
+        i = i + run
+    }
+    -- A code length code with one symbol would be incomplete, which zlib refuses.
+    pilot mut cused = 0
+    for each k in 0..19 {
+        if cf[k] > 0 { cused = cused + 1 }
+    }
+    if cused < 2 {
+        if cf[0] == 0 { cf[0] = 1 } else { cf[1] = 1 }
+    }
+    pilot clen = zl_lengths(cf, 19, 7)
+    pilot mut ncl = 19
+    while ncl > 4 and clen[ZL_CL_ORDER[ncl - 1]] == 0 { ncl = ncl - 1 }
+    pilot mut flag = 0
+    if last { flag = 1 }
+    zw_put(out, flag, 1)
+    zw_put(out, 2, 2)
+    zw_put(out, nlit - 257, 5)
+    zw_put(out, ndist - 1, 5)
+    zw_put(out, ncl - 4, 4)
+    for each k in 0..ncl {
+        zw_put(out, clen[ZL_CL_ORDER[k]], 3)
+    }
+    pilot ccode = zl_codes_for(clen)
+    pilot mut r = 0
+    while r < rle.length() {
+        pilot sym = rle[r]
+        zw_put(out, ccode[sym], clen[sym])
+        if sym == 16 { zw_put(out, rle[r + 1], 2) }
+        if sym == 17 { zw_put(out, rle[r + 1], 3) }
+        if sym == 18 { zw_put(out, rle[r + 1], 7) }
+        r = r + 2
+    }
+    pilot lcode = zl_codes_for(llen)
+    pilot dcode = zl_codes_for(dlen)
+    for each k in a..b {
+        pilot t = toks[k]
+        if t >= 0 {
+            zw_put(out, lcode[t], llen[t])
+        } else {
+            pilot m = 0 - t
+            pilot length = m >> 16
+            pilot distance = m & 65535
+            pilot lc = zl_len_code(length)
+            zw_put(out, lcode[257 + lc], llen[257 + lc])
+            zw_put(out, length - ZL_LEN_BASE[lc], ZL_LEN_EXTRA[lc])
+            pilot dc = zl_dist_code(distance)
+            zw_put(out, dcode[dc], dlen[dc])
+            zw_put(out, distance - ZL_DIST_BASE[dc], ZL_DIST_EXTRA[dc])
+        }
+    }
+    zw_put(out, lcode[256], llen[256])
+}
+
+pilot ZL_WINDOW = 32768
+pilot ZL_HASH = 32768
+pilot ZL_MAX_CHAIN = 48
+pilot ZL_NICE = 128
+
+task zl_hash(src: ByteBuffer, i: int) -> int {
+    pilot h = (src.byte_at(i) << 10) ^ (src.byte_at(i + 1) << 5) ^ src.byte_at(i + 2)
+    give back h & (ZL_HASH - 1)
+}
+
+-- LZ77 tokens for src[from..from+count) (see zl_write_block).
+task zl_tokens(src: ByteBuffer, from: int, count: int) -> List<int> {
+    pilot mut toks: List<int> = []
+    pilot mut head: List<int> = []
+    repeat ZL_HASH times { head.push(-1) }
+    pilot mut prev: List<int> = []
+    repeat ZL_WINDOW times { prev.push(-1) }
+    pilot stop = from + count
+    pilot mut i = from
+    while i < stop {
+        pilot mut best = 0
+        pilot mut best_dist = 0
+        if i + 2 < stop {
+            pilot h = zl_hash(src, i)
+            pilot mut cand = head[h]
+            prev[i & (ZL_WINDOW - 1)] = cand
+            head[h] = i
+            pilot mut most = stop - i
+            if most > 258 { most = 258 }
+            pilot mut chain = ZL_MAX_CHAIN
+            while cand >= 0 and i - cand <= ZL_WINDOW - 1 and chain > 0 and best < ZL_NICE and best < most {
+                if src.byte_at(cand + best) == src.byte_at(i + best) {
+                    pilot mut l = 0
+                    while l < most and src.byte_at(cand + l) == src.byte_at(i + l) { l = l + 1 }
+                    if l > best {
+                        best = l
+                        best_dist = i - cand
+                    }
+                }
+                pilot back = prev[cand & (ZL_WINDOW - 1)]
+                if back >= cand { cand = -1 } else { cand = back }
+                chain = chain - 1
+            }
+        }
+        if best >= 3 {
+            toks.push(0 - ((best << 16) | best_dist))
+            -- The bytes inside the match go into the hash chains too.
+            for each k in i + 1..i + best {
+                if k + 2 < stop {
+                    pilot h = zl_hash(src, k)
+                    prev[k & (ZL_WINDOW - 1)] = head[h]
+                    head[h] = k
+                }
+            }
+            i = i + best
+        } else {
+            toks.push(src.byte_at(i))
+            i = i + 1
+        }
+    }
+    give back toks
+}
+
+-- Raw DEFLATE data for src[from..from+count), appended to `out`.
+task zl_deflate_raw_into(out: ByteBuffer, src: ByteBuffer, from: int, count: int) -> void {
+    zw_bits = 0
+    zw_n = 0
+    pilot toks = zl_tokens(src, from, count)
+    pilot n = toks.length()
+    if n == 0 {
+        -- A fixed block holding only the end code.
+        zw_put(out, 1, 1)
+        zw_put(out, 1, 2)
+        zw_put(out, 0, 7)
+        zw_flush(out)
+        give back
+    }
+    pilot block = 16384
+    pilot mut a = 0
+    while a < n {
+        pilot mut b = a + block
+        if b > n { b = n }
+        zl_write_block(out, toks, a, b, b == n)
+        a = b
+    }
+    zw_flush(out)
+}
+
+task zl_deflate_raw(src: ByteBuffer, from: int, count: int) -> ByteBuffer {
+    pilot out = ByteBuffer::with_capacity(count / 2 + 64)
+    zl_deflate_raw_into(out, src, from, count)
+    give back out
+}
+
+-- A zlib stream for src[from..from+count), appended to `out`.
+task zl_deflate_into(out: ByteBuffer, src: ByteBuffer, from: int, count: int) -> void {
+    out.write_byte(0x78)
+    out.write_byte(0x9C)
+    zl_deflate_raw_into(out, src, from, count)
+    pilot sum = zl_adler32(src, from, count)
+    out.write_byte((sum >> 24) & 255)
+    out.write_byte((sum >> 16) & 255)
+    out.write_byte((sum >> 8) & 255)
+    out.write_byte(sum & 255)
+}
+
+task zl_deflate(src: ByteBuffer, from: int, count: int) -> ByteBuffer {
+    pilot out = ByteBuffer::with_capacity(count / 2 + 64)
+    zl_deflate_into(out, src, from, count)
+    give back out
+}
