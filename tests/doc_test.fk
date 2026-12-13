@@ -10,7 +10,7 @@ use self::editor::{ed_add_tool}
 use self::tools::{tool_custom}
 use self::shapes::{sh_count}
 use self::app::{app_ed, app_init, app_frame, app_file_new}
-use self::shapecmp::{sc_compare, sc_bad, sc_rust_count}
+use self::shapecmp::{sc_compare, sc_paint, sc_bad, sc_rust_count}
 
 pilot DOC = "tests/samples/screens/doc/"
 
@@ -26,6 +26,14 @@ task the_new_sprite_screen_matches_rust() -> void {
     test_assert("every new sprite screen shape matches Rust", sc_bad == 0)
 }
 
+-- The frame through the FREAK tessellator and rasterizer, against the harness's own
+-- software rendering of the Rust frame (soft8.png: the model checked against Xvfb).
+task the_new_sprite_screen_paints_like_rust() -> void {
+    pilot same = sc_paint(DOC + "soft8.png")
+    test_assert("at least 99.5% of the Rust frame", same * 1000 >= 1280 * 800 * 995)
+}
+
 task main() {
     the_new_sprite_screen_matches_rust()
+    the_new_sprite_screen_paints_like_rust()
 }
