@@ -1,0 +1,180 @@
+-- Port of the two tests in acms-core/src/tile_tests.rs that drive the editor: the pencil
+-- and tile stamp on a tilemap, and the slice tool.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::heap::{hp_get, hp_len, hp_free}
+use self::geom::{Rect, rect, rect_text}
+use self::layer::{slot}
+use self::line::{pts_len, pts_x, pts_y, line_points}
+use self::tiles::{grid_cell, slice_name, slice_rect}
+use self::sprite::{SE_NOT_A_TILEMAP, SE_STAMP_MODE, sp_err_a, sprite_new, sprite_grid, sprite_slices}
+use self::document::{doc_new, doc_sprite, doc_begin, doc_end, doc_undo, doc_history_len, doc_history_name, doc_active_slice, doc_set_active_layer, tx_add_tileset, tx_add_tilemap_layer}
+use self::strokebuf::{sb_get}
+use self::stroke::{stroke_buffer}
+use self::tool::{PointerEvent, BUTTON_PRIMARY, BUTTON_SECONDARY, OPT_TILE, OPT_TILE_AUTO, pointer_event, opt_set}
+use self::editor::{ed_new, ed_add_document, ed_document, ed_document_mut, ed_set_primary, ed_options, ed_set_active_tool, ed_pointer_down, ed_pointer_move, ed_pointer_up, ed_draw_block, ed_overlay, ed_outline}
+
+pilot RED = 0xFF0000FF
+pilot L1 = 1
+
+-- A 16x8 document with a tilemap layer of 4x4 tiles on top of the first layer, in an
+-- editor with the map selected and red as the primary colour. The map's id is in tt_map.
+pilot mut tt_map = 0
+
+task editor() -> int {
+    pilot d = doc_new(sprite_new(16, 8))
+    doc_begin(d)
+    pilot mut r = tx_add_tileset(d, "Ground", 4, 4)
+    if r >= 0 { r = tx_add_tilemap_layer(d, slot(0, 1), "Map", r) }
+    tt_map = doc_end(d, "Tilemap", r)
+    test_assert("tilemap made", tt_map > 0)
+    doc_set_active_layer(d, tt_map)
+    pilot ed = ed_new()
+    ed_add_document(ed, d)
+    ed_set_primary(ed, RED)
+    give back ed
+}
+
+task at(x: int, y: int, button: int) -> PointerEvent {
+    give back pointer_event(x, y, button)
+}
+
+-- Drags through the (x, y) pairs of `path` with `button`.
+task drag(ed: int, button: int, path: List<int>) -> void {
+    pilot n = path.length()
+    ed_pointer_down(ed, at(path[0], path[1], button))
+    pilot mut k = 2
+    while k + 1 < n {
+        ed_pointer_move(ed, at(path[k], path[k + 1], button))
+        k = k + 2
+    }
+    ed_pointer_up(ed, at(path[n - 2], path[n - 1], button))
+}
+
+-- The tile numbers of the map's first cel, comma separated.
+task cells(ed: int) -> word {
+    pilot g = sprite_grid(doc_sprite(ed_document(ed)), tt_map, 0)
+    pilot mut text = ""
+    for each i in 0..8 {
+        if i > 0 { text = text + "," }
+        if g == 0 { text = text + "0" } else { text = text + word_from_int(grid_cell(g, i)) }
+    }
+    give back text
+}
+
+task cell_list_text(v: List<int>) -> word {
+    pilot mut text = ""
+    for each i in 0..v.length() {
+        if i > 0 { text = text + "," }
+        text = text + word_from_int(v[i])
+    }
+    give back text
+}
+
+task last_step(ed: int) -> word {
+    pilot d = ed_document(ed)
+    give back doc_history_name(d, doc_history_len(d) - 1)
+}
+
+task the_pencil_draws_tiles_in_auto_mode_and_the_stamp_places_them() -> void {
+    pilot ed = editor()
+    test_assert_int("no block", 0, ed_draw_block(ed))
+    -- Auto mode: the pencil draws, and the cells it crosses become tiles.
+    drag(ed, BUTTON_PRIMARY, [1, 1, 6, 1])
+    test_assert_word("pencil tiles", "1,2,0,0,0,0,0,0", cells(ed))
+    test_assert_word("pencil step", "Pencil", last_step(ed))
+
+    -- The stamp places the picked tile along a drag, as one step, and shows it meanwhile.
+    test_assert("stamp", ed_set_active_tool(ed, "tile_stamp"))
+    opt_set(ed_options(ed), OPT_TILE, 2)
+    ed_pointer_down(ed, at(9, 5, BUTTON_PRIMARY))
+    ed_pointer_move(ed, at(13, 6, BUTTON_PRIMARY))
+    test_assert("overlay", ed_overlay(ed) != 0)
+    if ed_overlay(ed) != 0 {
+        test_assert_int("preview", RED, sb_get(stroke_buffer(ed_overlay(ed)), 14, 5))
+    }
+    test_assert_word("not placed yet", "1,2,0,0,0,0,0,0", cells(ed))
+    ed_pointer_up(ed, at(13, 6, BUTTON_PRIMARY))
+    test_assert_word("stamped", "1,2,0,0,0,0,2,2", cells(ed))
+    test_assert_word("stamp step", "Tile Stamp", last_step(ed))
+
+    -- A fast drag leaves no cell out on the way: every cell the straight line between two
+    -- pointer positions passes through gets the tile.
+    opt_set(ed_options(ed), OPT_TILE, 1)
+    drag(ed, BUTTON_PRIMARY, [2, 6, 15, 2])
+    pilot mut expected = [1, 2, 0, 0, 0, 0, 2, 2]
+    pilot line = line_points(2, 6, 15, 2)
+    for each i in 0..pts_len(line) {
+        expected[pts_y(line, i) / 4 * 4 + pts_x(line, i) / 4] = 1
+    }
+    hp_free(line)
+    pilot mut ones = 0
+    for each i in 0..expected.length() {
+        if expected[i] == 1 { ones = ones + 1 }
+    }
+    test_assert("five or more", ones >= 5)
+    test_assert_word("fast drag", cell_list_text(expected), cells(ed))
+    doc_undo(ed_document_mut(ed))
+    opt_set(ed_options(ed), OPT_TILE, 2)
+    -- The other button takes tiles away; outside the map nothing happens.
+    drag(ed, BUTTON_SECONDARY, [0, 0, 2, -30])
+    test_assert_word("taken away", "0,2,0,0,0,0,2,2", cells(ed))
+
+    -- Stamp mode: pixel tools leave the tilemap alone, and say why.
+    opt_set(ed_options(ed), OPT_TILE_AUTO, 0)
+    test_assert_int("stamp still allowed", 0, ed_draw_block(ed))
+    test_assert("pencil", ed_set_active_tool(ed, "pencil"))
+    test_assert_int("stamp mode", SE_STAMP_MODE, ed_draw_block(ed))
+    pilot steps = doc_history_len(ed_document(ed))
+    drag(ed, BUTTON_PRIMARY, [1, 6, 14, 6])
+    test_assert_int("pencil did nothing", steps, doc_history_len(ed_document(ed)))
+    -- The stamp has nothing to do on an ordinary layer.
+    doc_set_active_layer(ed_document_mut(ed), L1)
+    test_assert_int("pencil on a layer", 0, ed_draw_block(ed))
+    test_assert("stamp again", ed_set_active_tool(ed, "tile_stamp"))
+    test_assert_int("not a tilemap", SE_NOT_A_TILEMAP, ed_draw_block(ed))
+    test_assert_int("which layer", 1, sp_err_a)
+    drag(ed, BUTTON_PRIMARY, [1, 1])
+    test_assert_int("stamp did nothing", steps, doc_history_len(ed_document(ed)))
+}
+
+task check_rect(label: word, want: Rect, actual: Rect) -> void {
+    test_assert_word(label, rect_text(want), rect_text(actual))
+}
+
+task the_slice_tool_makes_and_selects_slices() -> void {
+    pilot ed = editor()
+    test_assert("slice", ed_set_active_tool(ed, "slice"))
+    test_assert_int("no block", 0, ed_draw_block(ed))
+    ed_pointer_down(ed, at(2, 1, BUTTON_PRIMARY))
+    ed_pointer_move(ed, at(7, 5, BUTTON_PRIMARY))
+    pilot outline = ed_outline(ed)
+    test_assert("outline", outline != 0)
+    hp_free(outline)
+    ed_pointer_up(ed, at(7, 5, BUTTON_PRIMARY))
+    drag(ed, BUTTON_PRIMARY, [10, 2, 40, 40])
+
+    pilot d = ed_document(ed)
+    pilot slices = sprite_slices(doc_sprite(d))
+    test_assert_int("two slices", 2, hp_len(slices))
+    check_rect("first", rect(2, 1, 6, 5), slice_rect(hp_get(slices, 0)))
+    check_rect("second", rect(10, 2, 6, 6), slice_rect(hp_get(slices, 1)))
+    test_assert_word("name", "Slice 2", slice_name(hp_get(slices, 1)))
+    test_assert_int("selected", 1, doc_active_slice(d))
+    test_assert_int("steps", 3, doc_history_len(d))
+    test_assert_word("step 1", "New Slice", doc_history_name(d, 1))
+    test_assert_word("step 2", "New Slice", doc_history_name(d, 2))
+
+    -- A click picks the slice under it, or none.
+    drag(ed, BUTTON_PRIMARY, [3, 3])
+    test_assert_int("picked", 0, doc_active_slice(ed_document(ed)))
+    drag(ed, BUTTON_PRIMARY, [8, 7])
+    test_assert_int("none", -1, doc_active_slice(ed_document(ed)))
+    -- A drag wholly off the canvas makes nothing.
+    drag(ed, BUTTON_PRIMARY, [30, 30, 40, 40])
+    test_assert_int("still two", 2, hp_len(sprite_slices(doc_sprite(ed_document(ed)))))
+}
+
+task main() {
+    the_pencil_draws_tiles_in_auto_mode_and_the_stamp_places_them()
+    the_slice_tool_makes_and_selects_slices()
+}
