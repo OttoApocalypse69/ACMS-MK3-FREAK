@@ -1,0 +1,774 @@
+-- acms::input: egui's RawInput events and the InputState they turn into (input_state/mod.rs,
+-- wheel_state.rs, emath History), for one viewport.
+--
+-- A backend (the X11 window, a test script) queues raw events with raw_* between passes;
+-- input_begin_pass(time, dt) consumes them the way InputState::begin_pass does and keeps
+-- this pass's pointer events (pe_*) and key events (ke_*) for widgets to ask about.
+--
+-- Positions are points (f32 values in egui). Buttons: 0 primary, 1 secondary, 2 middle,
+-- 3 extra1, 4 extra2.
+use std::math
+use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fsqrt, fabs}
+
+pilot NUM_POINTER_BUTTONS = 5
+
+-- InputOptions::default() on native.
+pilot LINE_SCROLL_SPEED = 40.0
+pilot MAX_CLICK_DIST = 6.0
+pilot MAX_CLICK_DURATION = 0.8
+pilot MAX_DOUBLE_CLICK_DELAY = 0.3
+
+-- Modifiers as bits.
+pilot MOD_ALT = 1
+pilot MOD_CTRL = 2
+pilot MOD_SHIFT = 4
+pilot MOD_COMMAND = 8
+
+-- Raw event kinds.
+pilot EV_MOVED = 1
+pilot EV_BUTTON = 2
+pilot EV_GONE = 3
+pilot EV_WHEEL = 4
+pilot EV_KEY = 5
+pilot EV_TEXT = 6
+pilot EV_MODS = 7
+pilot EV_FOCUS = 8
+
+-- MouseWheelUnit.
+pilot WHEEL_POINT = 0
+pilot WHEEL_LINE = 1
+pilot WHEEL_PAGE = 2
+
+-- ---------------------------------------------------------------------------
+-- Raw events queued for the next pass. For each: kind, a, b, c, d (meaning by kind) and a
+-- word (text events).
+--   EV_MOVED x y | EV_BUTTON x y button pressed(0/1) mods | EV_WHEEL unit dx dy mods
+--   EV_KEY key pressed mods | EV_TEXT (word) | EV_MODS mods | EV_FOCUS focused(0/1)
+
+pilot mut rq_kind: List<int> = []
+pilot mut rq_a: List<num> = []
+pilot mut rq_b: List<num> = []
+pilot mut rq_c: List<num> = []
+pilot mut rq_d: List<num> = []
+pilot mut rq_text: List<word> = []
+
+task rq_push(kind: int, a: num, b: num, c: num, d: num, text: word) -> void {
+    rq_kind.push(kind)
+    rq_a.push(a)
+    rq_b.push(b)
+    rq_c.push(c)
+    rq_d.push(d)
+    rq_text.push(text)
+}
+
+task raw_pointer_moved(x: num, y: num) -> void {
+    rq_push(EV_MOVED, x, y, 0.0, 0.0, "")
+}
+
+task raw_pointer_button(x: num, y: num, button: int, pressed: bool, mods: int) -> void {
+    pilot mut p = 0.0
+    if pressed { p = 1.0 }
+    rq_push(EV_BUTTON, x, y, (button + 8 * mods).to_num(), p, "")
+}
+
+task raw_pointer_gone() -> void {
+    rq_push(EV_GONE, 0.0, 0.0, 0.0, 0.0, "")
+}
+
+task raw_wheel(unit: int, dx: num, dy: num, mods: int) -> void {
+    rq_push(EV_WHEEL, unit.to_num(), dx, dy, mods.to_num(), "")
+}
+
+task raw_key(key: int, pressed: bool, mods: int) -> void {
+    pilot mut p = 0.0
+    if pressed { p = 1.0 }
+    rq_push(EV_KEY, key.to_num(), p, mods.to_num(), 0.0, "")
+}
+
+task raw_text(text: word) -> void {
+    rq_push(EV_TEXT, 0.0, 0.0, 0.0, 0.0, text)
+}
+
+task raw_modifiers(mods: int) -> void {
+    rq_push(EV_MODS, mods.to_num(), 0.0, 0.0, 0.0, "")
+}
+
+task raw_focused(focused: bool) -> void {
+    pilot mut f = 0.0
+    if focused { f = 1.0 }
+    rq_push(EV_FOCUS, f, 0.0, 0.0, 0.0, "")
+}
+
+-- The raw events of the pass that last began (RawInput::events), same layout: for code
+-- that reads events itself (the canvas reads wheel steps).
+pilot mut ie_kind: List<int> = []
+pilot mut ie_a: List<num> = []
+pilot mut ie_b: List<num> = []
+pilot mut ie_c: List<num> = []
+pilot mut ie_d: List<num> = []
+pilot mut ie_text: List<word> = []
+
+-- ---------------------------------------------------------------------------
+-- PointerState.
+
+pilot mut ps_time = 0.0
+pilot mut ps_has_latest = false
+pilot mut ps_latest_x = 0.0
+pilot mut ps_latest_y = 0.0
+pilot mut ps_has_interact = false
+pilot mut ps_interact_x = 0.0
+pilot mut ps_interact_y = 0.0
+pilot mut ps_delta_x = 0.0
+pilot mut ps_delta_y = 0.0
+pilot mut ps_velocity_x = 0.0
+pilot mut ps_velocity_y = 0.0
+pilot mut ps_direction_x = 0.0
+pilot mut ps_direction_y = 0.0
+pilot mut ps_down: List<bool> = [false, false, false, false, false]
+pilot mut ps_has_press_origin = false
+pilot mut ps_press_x = 0.0
+pilot mut ps_press_y = 0.0
+pilot mut ps_has_press_start = false
+pilot mut ps_press_start_time = 0.0
+pilot mut ps_moved_too_much = false
+pilot mut ps_started_decidedly_dragging = false
+pilot mut ps_has_last_click = false
+pilot mut ps_last_click_x = 0.0
+pilot mut ps_last_click_y = 0.0
+pilot mut ps_last_click_time = -1000000000.0
+pilot mut ps_last_last_click_time = -1000000000.0
+pilot mut ps_last_move_time = -1000000000.0
+
+-- pos_history: History<Pos2>::new(2..1000, 0.1).
+pilot mut ph_t: List<num> = []
+pilot mut ph_x: List<num> = []
+pilot mut ph_y: List<num> = []
+
+-- This pass's pointer events: kind (0 moved, 1 pressed, 2 released), x, y, button and,
+-- for a release that is a click, its count (1, 2, 3; 0 = no click).
+pilot PE_MOVED = 0
+pilot PE_PRESSED = 1
+pilot PE_RELEASED = 2
+pilot mut pe_kind: List<int> = []
+pilot mut pe_x: List<num> = []
+pilot mut pe_y: List<num> = []
+pilot mut pe_button: List<int> = []
+pilot mut pe_clicks: List<int> = []
+
+task pe_push(kind: int, x: num, y: num, button: int, clicks: int) -> void {
+    pe_kind.push(kind)
+    pe_x.push(x)
+    pe_y.push(y)
+    pe_button.push(button)
+    pe_clicks.push(clicks)
+}
+
+task ph_flush(now: num) -> void {
+    -- Drop from the front while too many, then while older than max_age (keeping 2).
+    pilot mut drop_n = 0
+    pilot n = ph_t.length()
+    if n > 1000 { drop_n = n - 1000 }
+    pilot oldest = now - f32r(0.1)
+    while 2 < n - drop_n and ph_t[drop_n] < oldest { drop_n = drop_n + 1 }
+    if drop_n > 0 {
+        pilot mut t: List<num> = []
+        pilot mut x: List<num> = []
+        pilot mut y: List<num> = []
+        for each i in drop_n..n {
+            t.push(ph_t[i])
+            x.push(ph_x[i])
+            y.push(ph_y[i])
+        }
+        ph_t = t
+        ph_x = x
+        ph_y = y
+    }
+}
+
+task ph_clear() -> void {
+    ph_t.clear()
+    ph_x.clear()
+    ph_y.clear()
+}
+
+task ph_duration() -> num {
+    pilot n = ph_t.length()
+    if n == 0 { give back 0.0 }
+    give back f32r(ph_t[n - 1] - ph_t[0])
+}
+
+-- History::velocity into hv_x/hv_y; false when it has none.
+pilot mut hv_x = 0.0
+pilot mut hv_y = 0.0
+
+task ph_velocity() -> bool {
+    pilot n = ph_t.length()
+    if n == 0 { give back false }
+    pilot dt = f32r(ph_t[n - 1] - ph_t[0])
+    if dt <= 0.0 { give back false }
+    hv_x = fdiv(fsub(ph_x[n - 1], ph_x[0]), dt)
+    hv_y = fdiv(fsub(ph_y[n - 1], ph_y[0]), dt)
+    give back true
+}
+
+task ps_any_down() -> bool {
+    for each b in 0..NUM_POINTER_BUTTONS {
+        if ps_down[b] { give back true }
+    }
+    give back false
+}
+
+task ps_any_pressed() -> bool {
+    for each i in 0..pe_kind.length() {
+        if pe_kind[i] == PE_PRESSED { give back true }
+    }
+    give back false
+}
+
+task ps_any_released() -> bool {
+    for each i in 0..pe_kind.length() {
+        if pe_kind[i] == PE_RELEASED { give back true }
+    }
+    give back false
+}
+
+task ps_any_click() -> bool {
+    for each i in 0..pe_kind.length() {
+        if pe_kind[i] == PE_RELEASED and pe_clicks[i] > 0 { give back true }
+    }
+    give back false
+}
+
+task ps_button_pressed(button: int) -> bool {
+    for each i in 0..pe_kind.length() {
+        if pe_kind[i] == PE_PRESSED and pe_button[i] == button { give back true }
+    }
+    give back false
+}
+
+task ps_button_released(button: int) -> bool {
+    for each i in 0..pe_kind.length() {
+        if pe_kind[i] == PE_RELEASED and pe_button[i] == button { give back true }
+    }
+    give back false
+}
+
+-- Clicked this pass with at least `count` clicks (1 click, 2 double, 3 triple).
+task ps_button_clicked_n(button: int, count: int) -> bool {
+    for each i in 0..pe_kind.length() {
+        if pe_kind[i] == PE_RELEASED and pe_button[i] == button and pe_clicks[i] >= count {
+            if count == 1 or pe_clicks[i] == count { give back true }
+        }
+    }
+    give back false
+}
+
+task ps_button_down(button: int) -> bool {
+    give back ps_down[button]
+}
+
+task ps_could_any_button_be_click() -> bool {
+    if ps_any_down() or ps_any_released() {
+        if ps_moved_too_much { give back false }
+        if ps_has_press_start and ps_time - ps_press_start_time > MAX_CLICK_DURATION { give back false }
+        give back true
+    }
+    give back false
+}
+
+task ps_is_decidedly_dragging() -> bool {
+    give back (ps_any_down() or ps_any_released()) and not ps_any_pressed() and not ps_could_any_button_be_click() and not ps_any_click()
+}
+
+task ps_is_long_press() -> bool {
+    give back ps_started_decidedly_dragging and not ps_moved_too_much and ps_down[0] and ps_has_press_start and ps_time - ps_press_start_time > MAX_CLICK_DURATION
+}
+
+task dist(ax: num, ay: num, bx: num, by: num) -> num {
+    pilot dx = fsub(bx, ax)
+    pilot dy = fsub(by, ay)
+    give back fsqrt(fadd(fmul(dx, dx), fmul(dy, dy)))
+}
+
+task dist_sq(ax: num, ay: num, bx: num, by: num) -> num {
+    pilot dx = fsub(bx, ax)
+    pilot dy = fsub(by, ay)
+    give back fadd(fmul(dx, dx), fmul(dy, dy))
+}
+
+-- PointerState::begin_pass over the queued raw events.
+task ps_begin_pass(time: num) -> void {
+    pilot was_decidedly_dragging = ps_is_decidedly_dragging()
+    ps_time = time
+    pe_kind.clear()
+    pe_x.clear()
+    pe_y.clear()
+    pe_button.clear()
+    pe_clicks.clear()
+    pilot had_old = ps_has_latest
+    pilot old_x = ps_latest_x
+    pilot old_y = ps_latest_y
+    ps_has_interact = ps_has_latest
+    ps_interact_x = ps_latest_x
+    ps_interact_y = ps_latest_y
+    pilot mut clear_history_after = false
+    for each i in 0..rq_kind.length() {
+        pilot kind = rq_kind[i]
+        if kind == EV_MOVED {
+            pilot x = rq_a[i]
+            pilot y = rq_b[i]
+            ps_has_latest = true
+            ps_latest_x = x
+            ps_latest_y = y
+            ps_has_interact = true
+            ps_interact_x = x
+            ps_interact_y = y
+            if ps_has_press_origin and dist(ps_press_x, ps_press_y, x, y) > MAX_CLICK_DIST { ps_moved_too_much = true }
+            ps_last_move_time = time
+            pe_push(PE_MOVED, x, y, 0, 0)
+        }
+        if kind == EV_BUTTON {
+            pilot x = rq_a[i]
+            pilot y = rq_b[i]
+            pilot code = rq_c[i].to_int()
+            pilot button = code % 8
+            pilot pressed = rq_d[i] > 0.5
+            ps_has_latest = true
+            ps_latest_x = x
+            ps_latest_y = y
+            ps_has_interact = true
+            ps_interact_x = x
+            ps_interact_y = y
+            if pressed {
+                ph_clear()
+                ps_has_press_origin = true
+                ps_press_x = x
+                ps_press_y = y
+                ps_has_press_start = true
+                ps_press_start_time = time
+                ps_moved_too_much = false
+                pe_push(PE_PRESSED, x, y, button, 0)
+            } else {
+                pilot mut clicks = 0
+                if ps_could_any_button_be_click() {
+                    pilot mut cd = 0.0
+                    if ps_has_last_click { cd = dist_sq(ps_last_click_x, ps_last_click_y, x, y) }
+                    pilot near = cd < fmul(MAX_CLICK_DIST, MAX_CLICK_DIST)
+                    pilot double_click = time - ps_last_click_time < MAX_DOUBLE_CLICK_DELAY and near
+                    pilot triple_click = time - ps_last_last_click_time < MAX_DOUBLE_CLICK_DELAY * 2.0 and near
+                    clicks = 1
+                    if double_click { clicks = 2 }
+                    if triple_click { clicks = 3 }
+                    ps_last_last_click_time = ps_last_click_time
+                    ps_last_click_time = time
+                    ps_has_last_click = true
+                    ps_last_click_x = x
+                    ps_last_click_y = y
+                }
+                pe_push(PE_RELEASED, x, y, button, clicks)
+                ps_has_press_origin = false
+                ps_has_press_start = false
+            }
+            ps_down[button] = pressed
+        }
+        if kind == EV_GONE {
+            ps_has_latest = false
+            clear_history_after = true
+        }
+    }
+    ps_delta_x = 0.0
+    ps_delta_y = 0.0
+    if had_old and ps_has_latest {
+        ps_delta_x = fsub(ps_latest_x, old_x)
+        ps_delta_y = fsub(ps_latest_y, old_y)
+    }
+    if ps_has_latest {
+        ph_t.push(time)
+        ph_x.push(ps_latest_x)
+        ph_y.push(ps_latest_y)
+        ph_flush(time)
+    }
+    ph_flush(time)
+    ps_velocity_x = 0.0
+    ps_velocity_y = 0.0
+    if ph_t.length() >= 3 and ph_duration() > f32r(0.01) {
+        if ph_velocity() {
+            ps_velocity_x = hv_x
+            ps_velocity_y = hv_y
+        }
+    }
+    if ps_velocity_x != 0.0 or ps_velocity_y != 0.0 { ps_last_move_time = time }
+    if clear_history_after { ph_clear() }
+    ps_direction_x = 0.0
+    ps_direction_y = 0.0
+    if ph_velocity() {
+        pilot len = fsqrt(fadd(fmul(hv_x, hv_x), fmul(hv_y, hv_y)))
+        if len > 0.0 {
+            ps_direction_x = fdiv(hv_x, len)
+            ps_direction_y = fdiv(hv_y, len)
+        } else {
+            ps_direction_x = hv_x
+            ps_direction_y = hv_y
+        }
+    }
+    ps_started_decidedly_dragging = ps_is_decidedly_dragging() and not was_decidedly_dragging
+}
+
+-- ---------------------------------------------------------------------------
+-- WheelState.
+
+pilot WS_STATIC = 0
+pilot WS_SMOOTHING = 1
+pilot mut ws_status = 0
+pilot mut ws_mods = 0
+pilot mut ws_last_event = -1000000000.0
+pilot mut ws_unprocessed_x = 0.0
+pilot mut ws_unprocessed_y = 0.0
+pilot mut ws_smooth_x = 0.0
+pilot mut ws_smooth_y = 0.0
+
+-- WheelState::on_wheel_event for TouchPhase::Move (mouse wheels).
+task ws_on_wheel(viewport_h: num, time: num, unit: int, dx0: num, dy0: num, mods: int) -> void {
+    ws_last_event = time
+    ws_mods = mods
+    ws_status = WS_SMOOTHING
+    pilot mut dx = dx0
+    pilot mut dy = dy0
+    if unit == WHEEL_LINE {
+        dx = fmul(LINE_SCROLL_SPEED, dx)
+        dy = fmul(LINE_SCROLL_SPEED, dy)
+    }
+    if unit == WHEEL_PAGE {
+        dx = fmul(viewport_h, dx)
+        dy = fmul(viewport_h, dy)
+    }
+    -- horizontal_scroll_modifier = SHIFT, vertical_scroll_modifier = ALT (matches_any).
+    pilot horizontal = (ws_mods & MOD_SHIFT) != 0
+    pilot vertical = (ws_mods & MOD_ALT) != 0
+    if horizontal and not vertical {
+        dx = fadd(dx, dy)
+        dy = 0.0
+    }
+    if vertical and not horizontal {
+        dy = fadd(dx, dy)
+        dx = 0.0
+    }
+    pilot mut smooth = false
+    if unit == WHEEL_POINT { smooth = fsqrt(fadd(fmul(dx, dx), fmul(dy, dy))) < 8.0 }
+    if smooth {
+        ws_smooth_x = fadd(ws_smooth_x, dx)
+        ws_smooth_y = fadd(ws_smooth_y, dy)
+    } else {
+        ws_unprocessed_x = fadd(ws_unprocessed_x, dx)
+        ws_unprocessed_y = fadd(ws_unprocessed_y, dy)
+    }
+}
+
+-- e^x to double precision (range reduction by ln 2, then the Taylor series); f32r of it
+-- matches f32::exp but for rare ties.
+task exp_num(x: num) -> num {
+    pilot ln2 = 0.6931471805599453
+    pilot k = math::floor(x / ln2 + 0.5)
+    pilot r = x - k * ln2
+    pilot mut term = 1.0
+    pilot mut sum = 1.0
+    for each i in 1..25 {
+        term = term * r / i.to_num()
+        sum = sum + term
+    }
+    give back sum * math::pow(2.0, k)
+}
+
+-- emath::exponential_smooth_factor(reach, seconds, dt) = 1 - (1 - reach)^(dt / seconds).
+task exponential_smooth_factor(reach: num, seconds: num, dt: num) -> num {
+    give back fsub(1.0, f32r(math::pow(fsub(1.0, reach), fdiv(dt, seconds))))
+}
+
+task ws_after_events(time: num, dt: num) -> void {
+    pilot t = exponential_smooth_factor(f32r(0.9), f32r(0.1), dt)
+    if ws_unprocessed_x != 0.0 or ws_unprocessed_y != 0.0 {
+        if fabs(ws_unprocessed_x) < 1.0 {
+            ws_smooth_x = fadd(ws_smooth_x, ws_unprocessed_x)
+            ws_unprocessed_x = 0.0
+        } else {
+            pilot applied = fmul(t, ws_unprocessed_x)
+            ws_smooth_x = fadd(ws_smooth_x, applied)
+            ws_unprocessed_x = fsub(ws_unprocessed_x, applied)
+        }
+        if fabs(ws_unprocessed_y) < 1.0 {
+            ws_smooth_y = fadd(ws_smooth_y, ws_unprocessed_y)
+            ws_unprocessed_y = 0.0
+        } else {
+            pilot applied = fmul(t, ws_unprocessed_y)
+            ws_smooth_y = fadd(ws_smooth_y, applied)
+            ws_unprocessed_y = fsub(ws_unprocessed_y, applied)
+        }
+    }
+    if ws_status == WS_SMOOTHING and ws_smooth_x == 0.0 and ws_smooth_y == 0.0 and 0.15 < time - ws_last_event {
+        ws_status = WS_STATIC
+        ws_mods = 0
+    }
+}
+
+task ws_is_scrolling() -> bool {
+    give back ws_status != WS_STATIC
+}
+
+-- ---------------------------------------------------------------------------
+-- Generated by tools/gen_keys.py from egui Key (data/key.rs), numbered in Key::ALL order;
+-- key_name / key_from_name use Key::name.
+pilot KEY_ARROW_DOWN = 0
+pilot KEY_ARROW_LEFT = 1
+pilot KEY_ARROW_RIGHT = 2
+pilot KEY_ARROW_UP = 3
+pilot KEY_ESCAPE = 4
+pilot KEY_TAB = 5
+pilot KEY_BACKSPACE = 6
+pilot KEY_ENTER = 7
+pilot KEY_INSERT = 8
+pilot KEY_DELETE = 9
+pilot KEY_HOME = 10
+pilot KEY_END = 11
+pilot KEY_PAGE_UP = 12
+pilot KEY_PAGE_DOWN = 13
+pilot KEY_COPY = 14
+pilot KEY_CUT = 15
+pilot KEY_PASTE = 16
+pilot KEY_SPACE = 17
+pilot KEY_COLON = 18
+pilot KEY_COMMA = 19
+pilot KEY_MINUS = 20
+pilot KEY_PERIOD = 21
+pilot KEY_PLUS = 22
+pilot KEY_EQUALS = 23
+pilot KEY_SEMICOLON = 24
+pilot KEY_OPEN_BRACKET = 25
+pilot KEY_CLOSE_BRACKET = 26
+pilot KEY_OPEN_CURLY_BRACKET = 27
+pilot KEY_CLOSE_CURLY_BRACKET = 28
+pilot KEY_BACKTICK = 29
+pilot KEY_BACKSLASH = 30
+pilot KEY_SLASH = 31
+pilot KEY_PIPE = 32
+pilot KEY_QUESTIONMARK = 33
+pilot KEY_EXCLAMATIONMARK = 34
+pilot KEY_QUOTE = 35
+pilot KEY_NUM0 = 36
+pilot KEY_NUM1 = 37
+pilot KEY_NUM2 = 38
+pilot KEY_NUM3 = 39
+pilot KEY_NUM4 = 40
+pilot KEY_NUM5 = 41
+pilot KEY_NUM6 = 42
+pilot KEY_NUM7 = 43
+pilot KEY_NUM8 = 44
+pilot KEY_NUM9 = 45
+pilot KEY_A = 46
+pilot KEY_B = 47
+pilot KEY_C = 48
+pilot KEY_D = 49
+pilot KEY_E = 50
+pilot KEY_F = 51
+pilot KEY_G = 52
+pilot KEY_H = 53
+pilot KEY_I = 54
+pilot KEY_J = 55
+pilot KEY_K = 56
+pilot KEY_L = 57
+pilot KEY_M = 58
+pilot KEY_N = 59
+pilot KEY_O = 60
+pilot KEY_P = 61
+pilot KEY_Q = 62
+pilot KEY_R = 63
+pilot KEY_S = 64
+pilot KEY_T = 65
+pilot KEY_U = 66
+pilot KEY_V = 67
+pilot KEY_W = 68
+pilot KEY_X = 69
+pilot KEY_Y = 70
+pilot KEY_Z = 71
+pilot KEY_F1 = 72
+pilot KEY_F2 = 73
+pilot KEY_F3 = 74
+pilot KEY_F4 = 75
+pilot KEY_F5 = 76
+pilot KEY_F6 = 77
+pilot KEY_F7 = 78
+pilot KEY_F8 = 79
+pilot KEY_F9 = 80
+pilot KEY_F10 = 81
+pilot KEY_F11 = 82
+pilot KEY_F12 = 83
+pilot KEY_F13 = 84
+pilot KEY_F14 = 85
+pilot KEY_F15 = 86
+pilot KEY_F16 = 87
+pilot KEY_F17 = 88
+pilot KEY_F18 = 89
+pilot KEY_F19 = 90
+pilot KEY_F20 = 91
+pilot KEY_F21 = 92
+pilot KEY_F22 = 93
+pilot KEY_F23 = 94
+pilot KEY_F24 = 95
+pilot KEY_F25 = 96
+pilot KEY_F26 = 97
+pilot KEY_F27 = 98
+pilot KEY_F28 = 99
+pilot KEY_F29 = 100
+pilot KEY_F30 = 101
+pilot KEY_F31 = 102
+pilot KEY_F32 = 103
+pilot KEY_F33 = 104
+pilot KEY_F34 = 105
+pilot KEY_F35 = 106
+pilot KEY_BROWSER_BACK = 107
+pilot KEY_SHIFT_LEFT = 108
+pilot KEY_SHIFT_RIGHT = 109
+pilot KEY_CONTROL_LEFT = 110
+pilot KEY_CONTROL_RIGHT = 111
+pilot KEY_ALT_LEFT = 112
+pilot KEY_ALT_RIGHT = 113
+pilot KEY_SUPER_LEFT = 114
+pilot KEY_SUPER_RIGHT = 115
+pilot KEY_INTL_BACKSLASH = 116
+pilot mut KEY_NAMES: List<word> = ["Down", "Left", "Right", "Up", "Escape", "Tab", "Backspace", "Enter", "Insert", "Delete", "Home", "End", "PageUp", "PageDown", "Copy", "Cut", "Paste", "Space", "Colon", "Comma", "Minus", "Period", "Plus", "Equals", "Semicolon", "OpenBracket", "CloseBracket", "OpenCurlyBracket", "CloseCurlyBracket", "Backtick", "Backslash", "Slash", "Pipe", "Questionmark", "Exclamationmark", "Quote", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "F13", "F14", "F15", "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24", "F25", "F26", "F27", "F28", "F29", "F30", "F31", "F32", "F33", "F34", "F35", "BrowserBack", "ShiftLeft", "ShiftRight", "ControlLeft", "ControlRight", "AltLeft", "AltRight", "SuperLeft", "SuperRight", "IntlBackslash"]
+
+task key_name(key: int) -> word {
+    if key < 0 or key >= KEY_NAMES.length() { give back "" }
+    give back KEY_NAMES[key]
+}
+
+-- Key::from_name for the names Key::name gives; -1 if none.
+task key_from_name(name: word) -> int {
+    for each i in 0..KEY_NAMES.length() {
+        if KEY_NAMES[i] == name { give back i }
+    }
+    give back -1
+}
+
+
+-- ---------------------------------------------------------------------------
+-- Keys, text and modifiers.
+
+pilot mut is_mods = 0
+pilot mut is_keys_down: List<int> = []
+pilot mut is_focused = true
+-- This pass's key events: key, pressed, repeat, modifiers. Text events: their words.
+pilot mut ke_key: List<int> = []
+pilot mut ke_pressed: List<bool> = []
+pilot mut ke_repeat: List<bool> = []
+pilot mut ke_mods: List<int> = []
+pilot mut te_text: List<word> = []
+-- Smooth scroll delta (InputState::smooth_scroll_delta) and zoom of this pass.
+pilot mut is_scroll_x = 0.0
+pilot mut is_scroll_y = 0.0
+pilot mut is_zoom_delta = 1.0
+
+task key_is_down(key: int) -> bool {
+    for each i in 0..is_keys_down.length() {
+        if is_keys_down[i] == key { give back true }
+    }
+    give back false
+}
+
+-- InputState::key_pressed: a press of the key this pass (repeats count).
+task key_pressed(key: int) -> bool {
+    for each i in 0..ke_key.length() {
+        if ke_key[i] == key and ke_pressed[i] { give back true }
+    }
+    give back false
+}
+
+task key_released(key: int) -> bool {
+    for each i in 0..ke_key.length() {
+        if ke_key[i] == key and not ke_pressed[i] { give back true }
+    }
+    give back false
+}
+
+-- InputState::begin_pass: everything queued with raw_* since the last pass. `dt` is the
+-- pass's stable_dt.
+task input_begin_pass(time: num, dt: num, viewport_h: num) -> void {
+    ps_begin_pass(time)
+    ke_key.clear()
+    ke_pressed.clear()
+    ke_repeat.clear()
+    ke_mods.clear()
+    te_text.clear()
+    is_zoom_delta = 1.0
+    ws_smooth_x = 0.0
+    ws_smooth_y = 0.0
+    for each i in 0..rq_kind.length() {
+        pilot kind = rq_kind[i]
+        if kind == EV_KEY {
+            pilot key = rq_a[i].to_int()
+            pilot pressed = rq_b[i] > 0.5
+            pilot mut again = false
+            if pressed {
+                if key_is_down(key) { again = true } else { is_keys_down.push(key) }
+            } else {
+                pilot mut kept: List<int> = []
+                for each k in 0..is_keys_down.length() {
+                    if is_keys_down[k] != key { kept.push(is_keys_down[k]) }
+                }
+                is_keys_down = kept
+            }
+            ke_key.push(key)
+            ke_pressed.push(pressed)
+            ke_repeat.push(again)
+            ke_mods.push(rq_c[i].to_int())
+        }
+        if kind == EV_WHEEL {
+            ws_on_wheel(viewport_h, time, rq_a[i].to_int(), rq_b[i], rq_c[i], rq_d[i].to_int())
+        }
+        if kind == EV_MODS { is_mods = rq_a[i].to_int() }
+        if kind == EV_TEXT { te_text.push(rq_text[i]) }
+        if kind == EV_FOCUS {
+            is_focused = rq_a[i] > 0.5
+            if not is_focused {
+                is_keys_down.clear()
+                is_mods = 0
+            }
+        }
+    }
+    pilot mut sdt = dt
+    if sdt > f32r(0.1) { sdt = f32r(0.1) }
+    ws_after_events(time, sdt)
+    is_scroll_x = 0.0
+    is_scroll_y = 0.0
+    -- zoom_modifier = COMMAND: wheel with Ctrl/Cmd zooms instead of scrolling.
+    if (ws_mods & MOD_COMMAND) != 0 {
+        is_zoom_delta = f32r(exp_num(fmul(f32r(0.005), fadd(ws_smooth_x, ws_smooth_y))))
+    } else {
+        is_scroll_x = ws_smooth_x
+        is_scroll_y = ws_smooth_y
+    }
+    -- The queue becomes this pass's events; the old event lists become the empty queue.
+    pilot k = ie_kind
+    ie_kind = rq_kind
+    rq_kind = k
+    rq_kind.clear()
+    pilot a = ie_a
+    ie_a = rq_a
+    rq_a = a
+    rq_a.clear()
+    pilot b = ie_b
+    ie_b = rq_b
+    rq_b = b
+    rq_b.clear()
+    pilot c = ie_c
+    ie_c = rq_c
+    rq_c = c
+    rq_c.clear()
+    pilot d = ie_d
+    ie_d = rq_d
+    rq_d = d
+    rq_d.clear()
+    pilot t = ie_text
+    ie_text = rq_text
+    rq_text = t
+    rq_text.clear()
+}
