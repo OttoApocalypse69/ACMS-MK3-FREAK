@@ -1,0 +1,645 @@
+-- acms::scroll: egui's ScrollArea (egui 0.36.2 containers/scroll_area.rs), without closures:
+--
+--     pilot sp = scroll_begin(ui, scroll_vertical())
+--     ... widgets on sp.inner ...
+--     scroll_end(ui, sp)
+--
+-- `sp.inner` is the Ui inside the content-margin frame (what egui hands the closure).
+-- Not ported yet: drag-to-scroll (egui only enables it on touch screens by default) and
+-- scroll-to requests with their animations (Ui::scroll_to_*).
+use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fceil, round_to_pixels, gamma_multiply}
+use self::emath::{ERect, rect, rect_from_min_size, width, height, intersect, contains, is_positive, emin, emax, remap_clamp, lerp, round_ui}
+use self::style::{Style, WV, TRANSPARENT, style_wv, WS_INACTIVE, WS_HOVERED, WS_ACTIVE}
+use self::context::{id_with, id_with_word, mem_find, mem_get_or_insert, md_d, in_has_pointer, in_px, in_py, in_ppp, in_scroll_x, in_scroll_y, in_clear_scroll, ix_top_layer, ix_has_active, animate_bool_eased, EASE_CUBIC_OUT, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG}
+use self::shapes::{sh_d, sh_begin, sh_int, sh_end, SH_MESH}
+use self::mesh::{TEX_FONT, sm_vertex, sm_index, sm_vertex_count, sm_index_count}
+use self::ui::{Ui, Painter, Response, UK_SCROLL_AREA, ui_child, ui_end, ui_stk_set, ub_new, ub_max_rect, ub_kind, ui_available_rect_before_wrap, ui_set_clip_rect, ui_clip, ui_layer, ui_interact, ui_is_rect_visible, ui_advance_cursor_after_rect, ui_make_persistent_id, ui_bg_color, painter_rect_at, painter_skip, pc, global_style}
+use self::context::{en_add}
+use self::containers::{Frame, FramePrep, frame_new, frame_begin, frame_end}
+
+-- ScrollBarVisibility.
+pilot SBV_ALWAYS_HIDDEN = 0
+pilot SBV_WHEN_NEEDED = 1
+pilot SBV_ALWAYS_VISIBLE = 2
+
+shape ScrollArea {
+    h_enabled: bool
+    v_enabled: bool
+    shrink_x: bool
+    shrink_y: bool
+    max_w: num
+    max_h: num
+    min_scrolled_w: num
+    min_scrolled_h: num
+    visibility: int
+    has_id_salt: bool
+    id_salt: int
+    has_offset_x: bool
+    offset_x: num
+    has_offset_y: bool
+    offset_y: num
+    source_bar: bool
+    source_wheel: bool
+    wheel_mul_x: num
+    wheel_mul_y: num
+    has_margin: bool
+    margin_x: num
+    margin_y: num
+    stick_x: bool
+    stick_y: bool
+}
+
+task scroll_new(h: bool, v: bool) -> ScrollArea {
+    pilot big = 1.0 / 0.0
+    give back ScrollArea { h_enabled: h, v_enabled: v, shrink_x: true, shrink_y: true, max_w: big, max_h: big, min_scrolled_w: 64.0, min_scrolled_h: 64.0, visibility: SBV_WHEN_NEEDED, has_id_salt: false, id_salt: 0, has_offset_x: false, offset_x: 0.0, has_offset_y: false, offset_y: 0.0, source_bar: true, source_wheel: true, wheel_mul_x: 1.0, wheel_mul_y: 1.0, has_margin: false, margin_x: 0.0, margin_y: 0.0, stick_x: false, stick_y: false }
+}
+
+task scroll_vertical() -> ScrollArea {
+    give back scroll_new(false, true)
+}
+
+task scroll_horizontal() -> ScrollArea {
+    give back scroll_new(true, false)
+}
+
+task scroll_both() -> ScrollArea {
+    give back scroll_new(true, true)
+}
+
+task scroll_auto_shrink(sa: ScrollArea, x: bool, y: bool) -> ScrollArea {
+    sa.shrink_x = x
+    sa.shrink_y = y
+    give back sa
+}
+
+task scroll_max_height(sa: ScrollArea, h: num) -> ScrollArea {
+    sa.max_h = h
+    give back sa
+}
+
+task scroll_max_width(sa: ScrollArea, w: num) -> ScrollArea {
+    sa.max_w = w
+    give back sa
+}
+
+task scroll_id_salt(sa: ScrollArea, salt: int) -> ScrollArea {
+    sa.has_id_salt = true
+    sa.id_salt = salt
+    give back sa
+}
+
+task scroll_visibility(sa: ScrollArea, v: int) -> ScrollArea {
+    sa.visibility = v
+    give back sa
+}
+
+task scroll_stick_to_bottom(sa: ScrollArea, v: bool) -> ScrollArea {
+    sa.stick_y = v
+    give back sa
+}
+
+task scroll_vertical_offset(sa: ScrollArea, y: num) -> ScrollArea {
+    sa.has_offset_y = true
+    sa.offset_y = y
+    give back sa
+}
+
+task scroll_content_margin(sa: ScrollArea, x: num, y: num) -> ScrollArea {
+    sa.has_margin = true
+    sa.margin_x = x
+    sa.margin_y = y
+    give back sa
+}
+
+-- scroll_area::State, kept in memory as 21 nums (see st_load / st_store).
+pilot ST_LEN = 21
+
+shape ScrollPrep {
+    sa: ScrollArea
+    id: int
+    content: Ui
+    frame: FramePrep
+    inner: Ui
+    inner_rect: ERect
+    show_fx: num
+    show_fy: num
+    bar_use_x: num
+    bar_use_y: num
+    -- State.
+    off_x: num
+    off_y: num
+    show_x: bool
+    show_y: bool
+    large_x: bool
+    large_y: bool
+    inter_x: bool
+    inter_y: bool
+    vel_x: num
+    vel_y: num
+    has_start_x: bool
+    start_x: num
+    has_start_y: bool
+    start_y: num
+    stuck_x: bool
+    stuck_y: bool
+    has_ir: bool
+    ir: ERect
+}
+
+task b2n(b: bool) -> num {
+    if b { give back 1.0 }
+    give back 0.0
+}
+
+-- Loads State (or its default) into sp.
+task st_load(sp: ScrollPrep) -> void {
+    pilot at = mem_find(sp.id)
+    if at < 0 { give back }
+    sp.off_x = md_d[at]
+    sp.off_y = md_d[at + 1]
+    sp.show_x = md_d[at + 2] != 0.0
+    sp.show_y = md_d[at + 3] != 0.0
+    sp.large_x = md_d[at + 4] != 0.0
+    sp.large_y = md_d[at + 5] != 0.0
+    sp.inter_x = md_d[at + 6] != 0.0
+    sp.inter_y = md_d[at + 7] != 0.0
+    sp.vel_x = md_d[at + 8]
+    sp.vel_y = md_d[at + 9]
+    sp.start_x = md_d[at + 10]
+    sp.start_y = md_d[at + 11]
+    sp.stuck_x = md_d[at + 12] != 0.0
+    sp.stuck_y = md_d[at + 13] != 0.0
+    sp.has_ir = md_d[at + 14] != 0.0
+    sp.ir = rect(md_d[at + 15], md_d[at + 16], md_d[at + 17], md_d[at + 18])
+    sp.has_start_x = md_d[at + 19] != 0.0
+    sp.has_start_y = md_d[at + 20] != 0.0
+}
+
+task st_store(sp: ScrollPrep) -> void {
+    pilot at = mem_get_or_insert(sp.id, ST_LEN)
+    md_d[at] = sp.off_x
+    md_d[at + 1] = sp.off_y
+    md_d[at + 2] = b2n(sp.show_x)
+    md_d[at + 3] = b2n(sp.show_y)
+    md_d[at + 4] = b2n(sp.large_x)
+    md_d[at + 5] = b2n(sp.large_y)
+    md_d[at + 6] = b2n(sp.inter_x)
+    md_d[at + 7] = b2n(sp.inter_y)
+    md_d[at + 8] = sp.vel_x
+    md_d[at + 9] = sp.vel_y
+    md_d[at + 10] = sp.start_x
+    md_d[at + 11] = sp.start_y
+    md_d[at + 12] = b2n(sp.stuck_x)
+    md_d[at + 13] = b2n(sp.stuck_y)
+    md_d[at + 14] = b2n(sp.has_ir)
+    md_d[at + 15] = sp.ir.x0
+    md_d[at + 16] = sp.ir.y0
+    md_d[at + 17] = sp.ir.x1
+    md_d[at + 18] = sp.ir.y1
+    md_d[at + 19] = b2n(sp.has_start_x)
+    md_d[at + 20] = b2n(sp.has_start_y)
+}
+
+-- Context::animate_bool_responsive.
+task animate_responsive(id: int, v: bool) -> num {
+    give back animate_bool_eased(id, v, global_style[0].animation_time, EASE_CUBIC_OUT)
+}
+
+-- Ui::rect_contains_pointer.
+task ui_rect_contains_pointer(u: Ui, r: ERect) -> bool {
+    pilot c = intersect(ui_clip(u), r)
+    if not is_positive(c) { give back false }
+    give back in_has_pointer and contains(c, in_px, in_py) and ix_top_layer == ui_layer(u)
+}
+
+-- Shape::gradient_rect: colours left-top, right-top, left-bottom, right-bottom.
+task painter_gradient(p: Painter, r: ERect, lt: int, rt: int, lb: int, rb: int) -> int {
+    if painter_skip(p) { give back en_add(p.layer, -1) }
+    pilot v0 = sm_vertex_count()
+    pilot i0 = sm_index_count()
+    sm_vertex(r.x0, r.y0, 0.0, 0.0, pc(p, lt))
+    sm_vertex(r.x1, r.y0, 0.0, 0.0, pc(p, rt))
+    sm_vertex(r.x0, r.y1, 0.0, 0.0, pc(p, lb))
+    sm_vertex(r.x1, r.y1, 0.0, 0.0, pc(p, rb))
+    sm_index(0)
+    sm_index(1)
+    sm_index(2)
+    sm_index(2)
+    sm_index(1)
+    sm_index(3)
+    pilot start = sh_d.length()
+    sh_begin(SH_MESH, p.clip.x0, p.clip.y0, p.clip.x1, p.clip.y1)
+    sh_int(TEX_FONT)
+    sh_int(v0)
+    sh_int(4)
+    sh_int(i0)
+    sh_int(6)
+    sh_end()
+    give back en_add(p.layer, start)
+}
+
+-- ScrollArea::begin plus the Frame::NONE.inner_margin(content_margin) of show_viewport_dyn.
+task scroll_begin(u: Ui, sa: ScrollArea) -> ScrollPrep {
+    pilot s = u.style
+    pilot mut salt = id_word_scroll_area()
+    if sa.has_id_salt { salt = sa.id_salt }
+    pilot id = ui_make_persistent_id(u, salt)
+    pilot avail = ui_available_rect_before_wrap(u)
+    -- Placeholders for the fields set below.
+    pilot sp = ScrollPrep { sa: sa, id: id, content: u, frame: frame_begin_placeholder(u), inner: u, inner_rect: avail, show_fx: 0.0, show_fy: 0.0, bar_use_x: 0.0, bar_use_y: 0.0, off_x: 0.0, off_y: 0.0, show_x: false, show_y: false, large_x: false, large_y: false, inter_x: false, inter_y: false, vel_x: 0.0, vel_y: 0.0, has_start_x: false, start_x: 0.0, has_start_y: false, start_y: 0.0, stuck_x: true, stuck_y: true, has_ir: false, ir: avail }
+    st_load(sp)
+    if sa.has_offset_x { sp.off_x = sa.offset_x }
+    if sa.has_offset_y { sp.off_y = sa.offset_y }
+    pilot mut bars_x = false
+    pilot mut bars_y = false
+    if sa.visibility == SBV_WHEN_NEEDED {
+        bars_x = sp.show_x
+        bars_y = sp.show_y
+    }
+    if sa.visibility == SBV_ALWAYS_VISIBLE {
+        bars_x = sa.h_enabled
+        bars_y = sa.v_enabled
+    }
+    sp.show_fx = animate_responsive(id_with_word(id, "h"), bars_x)
+    sp.show_fy = animate_responsive(id_with_word(id, "v"), bars_y)
+    pilot mut alloc = fadd(fadd(s.scroll_bar_inner_margin, s.scroll_bar_width), s.scroll_bar_outer_margin)
+    if s.scroll_floating { alloc = s.scroll_floating_allocated_width }
+    -- current_bar_use = show.yx * allocated width.
+    if s.scroll_floating {
+        sp.bar_use_x = fmul(b2n(bars_y), alloc)
+        sp.bar_use_y = fmul(b2n(bars_x), alloc)
+    } else {
+        sp.bar_use_x = fmul(sp.show_fy, alloc)
+        sp.bar_use_y = fmul(sp.show_fx, alloc)
+    }
+    pilot outer_w = emin(width(avail), sa.max_w)
+    pilot outer_h = emin(height(avail), sa.max_h)
+    pilot mut inner_w = fsub(outer_w, sp.bar_use_x)
+    pilot mut inner_h = fsub(outer_h, sp.bar_use_y)
+    if sa.h_enabled { inner_w = emax(inner_w, sa.min_scrolled_w) }
+    if sa.v_enabled { inner_h = emax(inner_h, sa.min_scrolled_h) }
+    sp.inner_rect = rect_from_min_size(avail.x0, avail.y0, inner_w, inner_h)
+    pilot cx = fsub(avail.x0, sp.off_x)
+    pilot cy = fsub(avail.y0, sp.off_y)
+    pilot ppp = in_ppp
+    pilot cm = rect(round_ui(round_to_pixels(cx, ppp)), round_ui(round_to_pixels(cy, ppp)), round_ui(round_to_pixels(fadd(cx, inner_w), ppp)), round_ui(round_to_pixels(fadd(cy, inner_h), ppp)))
+    pilot content = ui_child(u, ub_kind(ub_max_rect(ub_new(), cm), UK_SCROLL_AREA))
+    pilot uc = ui_clip(u)
+    pilot mut cl = uc
+    if sa.h_enabled {
+        cl = rect(sp.inner_rect.x0, cl.y0, sp.inner_rect.x1, cl.y1)
+    } else {
+        cl = rect(cl.x0, cl.y0, fsub(uc.x1, sp.bar_use_x), cl.y1)
+    }
+    if sa.v_enabled {
+        cl = rect(cl.x0, sp.inner_rect.y0, cl.x1, sp.inner_rect.y1)
+    } else {
+        cl = rect(cl.x0, cl.y0, cl.x1, fsub(uc.y1, sp.bar_use_y))
+    }
+    ui_set_clip_rect(content, intersect(cl, uc))
+    sp.content = content
+    -- ScrollStyle::content_margin is Margin::ZERO in egui and ACMS.
+    pilot mut mx = 0.0
+    pilot mut my = 0.0
+    if sa.has_margin {
+        mx = sa.margin_x
+        my = sa.margin_y
+    }
+    pilot f = frame_new()
+    f.in_l = mx
+    f.in_r = mx
+    f.in_t = my
+    f.in_b = my
+    sp.frame = frame_begin(content, f)
+    sp.inner = sp.frame.content
+    give back sp
+}
+
+-- The FramePrep slot before the real one exists (never shown: it paints nothing until
+-- frame_end, which only scroll_begin's real frame gets).
+pilot mut fp_dummy: List<FramePrep> = []
+
+task frame_begin_placeholder(u: Ui) -> FramePrep {
+    if fp_dummy.length() == 0 {
+        fp_dummy.push(FramePrep { frame: frame_new(), bg: -1, content: u })
+    }
+    give back fp_dummy[0]
+}
+
+pilot mut sa_salt = 0
+pilot mut sa_salt_ready = false
+
+task id_word_scroll_area() -> int {
+    if not sa_salt_ready {
+        sa_salt = id_with_word(0, "scroll_area")
+        sa_salt_ready = true
+    }
+    give back sa_salt
+}
+
+-- Prepared::end: sizes, wheel, fades, bars and the stored State. Gives back the content size
+-- in se_w / se_h.
+pilot mut se_w = 0.0
+pilot mut se_h = 0.0
+
+task scroll_end(u: Ui, sp: ScrollPrep) -> void {
+    frame_end(sp.content, sp.frame)
+    pilot sa = sp.sa
+    pilot s = u.style
+    pilot content_w = width(sp.content.min_rect)
+    pilot content_h = height(sp.content.min_rect)
+    -- No scroll-to requests or animations yet: delta is 0 on both axes.
+    pilot mut iw = width(sp.inner_rect)
+    pilot mut ih = height(sp.inner_rect)
+    iw = shrunk_size(sa.h_enabled, sa.shrink_x, iw, content_w)
+    ih = shrunk_size(sa.v_enabled, sa.shrink_y, ih, content_h)
+    pilot inner = rect_from_min_size(sp.inner_rect.x0, sp.inner_rect.y0, iw, ih)
+    pilot outer = rect_from_min_size(inner.x0, inner.y0, fadd(iw, sp.bar_use_x), fadd(ih, sp.bar_use_y))
+    pilot mut limit = inner
+    if s.scroll_floating { limit = outer }
+    pilot too_large_x = sa.h_enabled and fceil(width(limit)) < content_w
+    pilot too_large_y = sa.v_enabled and fceil(height(limit)) < content_h
+    pilot max_off_x = fsub(content_w, iw)
+    pilot max_off_y = fsub(content_h, ih)
+    -- dragged_id: the port's nearest is a pressed widget.
+    pilot hovering_outer = ui_rect_contains_pointer(u, outer) and not ix_has_active
+    if sa.source_wheel and u.enabled and hovering_outer {
+        if sa.h_enabled {
+            pilot d = fmul(in_scroll_x, sa.wheel_mul_x)
+            if (sp.off_x > 0.0 and d > 0.0) or (sp.off_x < max_off_x and d < 0.0) {
+                sp.off_x = fsub(sp.off_x, d)
+                in_clear_scroll(0)
+                sp.stuck_x = false
+            }
+        }
+        if sa.v_enabled {
+            pilot d = fmul(in_scroll_y, sa.wheel_mul_y)
+            if (sp.off_y > 0.0 and d > 0.0) or (sp.off_y < max_off_y and d < 0.0) {
+                sp.off_y = fsub(sp.off_y, d)
+                in_clear_scroll(1)
+                sp.stuck_y = false
+            }
+        }
+    }
+    pilot mut show_now_x = false
+    pilot mut show_now_y = false
+    if sa.visibility == SBV_WHEN_NEEDED {
+        show_now_x = too_large_x
+        show_now_y = too_large_y
+    }
+    if sa.visibility == SBV_ALWAYS_VISIBLE {
+        show_now_x = sa.h_enabled
+        show_now_y = sa.v_enabled
+    }
+    if show_now_x and sp.show_fx <= 0.0 { sp.show_fx = animate_responsive(id_with_word(sp.id, "h"), true) }
+    if show_now_y and sp.show_fy <= 0.0 { sp.show_fy = animate_responsive(id_with_word(sp.id, "v"), true) }
+    ui_advance_cursor_after_rect(u, outer)
+    paint_fade_areas(u, inner, content_w, content_h, sp.off_x, sp.off_y)
+    for each d in 0..2 {
+        scroll_bar(u, sp, d, inner, outer, content_w, content_h, max_off_x, max_off_y, hovering_outer)
+    }
+    pilot avail_x = fsub(content_w, iw)
+    pilot avail_y = fsub(content_h, ih)
+    sp.off_x = emax(emin(sp.off_x, avail_x), 0.0)
+    sp.off_y = emax(emin(sp.off_y, avail_y), 0.0)
+    sp.stuck_x = sp.off_x == avail_x or (sa.stick_x and avail_x < 0.0)
+    sp.stuck_y = sp.off_y == avail_y or (sa.stick_y and avail_y < 0.0)
+    sp.show_x = show_now_x
+    sp.show_y = show_now_y
+    sp.large_x = too_large_x
+    sp.large_y = too_large_y
+    sp.has_ir = true
+    sp.ir = inner
+    st_store(sp)
+    ui_end(sp.content)
+    ui_stk_set(u)
+    se_w = content_w
+    se_h = content_h
+}
+
+task shrunk_size(enabled: bool, shrink: bool, avail: num, content: num) -> num {
+    if enabled and shrink { give back emin(avail, content) }
+    if enabled { give back avail }
+    if shrink { give back content }
+    give back emax(avail, content)
+}
+
+-- One scroll bar (d = 0 horizontal, 1 vertical).
+task scroll_bar(u: Ui, sp: ScrollPrep, d: int, inner: ERect, outer: ERect, content_w: num, content_h: num, max_off_x: num, max_off_y: num, hovering_outer: bool) -> void {
+    pilot sa = sp.sa
+    pilot s = u.style
+    pilot mut stick = sa.stick_x
+    pilot mut stuck = sp.stuck_x
+    pilot mut show_factor = sp.show_fx
+    pilot mut content = content_w
+    pilot mut inner_size = width(inner)
+    pilot mut max_off = max_off_x
+    pilot mut off = sp.off_x
+    if d == 1 {
+        stick = sa.stick_y
+        stuck = sp.stuck_y
+        show_factor = sp.show_fy
+        content = content_h
+        inner_size = height(inner)
+        max_off = max_off_y
+        off = sp.off_y
+    }
+    if stick and stuck { off = fsub(content, inner_size) }
+    if show_factor == 0.0 {
+        if d == 0 { sp.inter_x = false } else { sp.inter_y = false }
+        set_off(sp, d, off)
+        give back
+    }
+    pilot interact_id = id_with(sp.id, d)
+    pilot outer_margin = fmul(show_factor, s.scroll_bar_outer_margin)
+    pilot inner_margin = fmul(show_factor, s.scroll_bar_inner_margin)
+    pilot clip = ui_clip(u)
+    pilot mut max_cross = 0.0
+    pilot mut clip_max = 0.0
+    if d == 0 {
+        max_cross = fsub(outer.y1, outer_margin)
+        clip_max = fsub(clip.y1, outer_margin)
+    } else {
+        max_cross = fsub(outer.x1, outer_margin)
+        clip_max = fsub(clip.x1, outer_margin)
+    }
+    if clip_max < max_cross { max_cross = clip_max }
+    pilot full_width = s.scroll_bar_width
+    pilot mut max_bar = rect(fsub(max_cross, full_width), outer.y0, outer.x1, outer.y1)
+    if d == 0 { max_bar = rect(outer.x0, fsub(max_cross, full_width), outer.x1, outer.y1) }
+    pilot mut sense = SENSE_HOVER
+    if sa.source_bar and u.enabled { sense = SENSE_CLICK | SENSE_DRAG }
+    pilot resp = ui_interact(u, max_bar, interact_id, sense)
+    pilot mut was_inter = sp.inter_x
+    if d == 1 { was_inter = sp.inter_y }
+    pilot mut cross0 = 0.0
+    pilot cross1 = max_cross
+    if s.scroll_floating {
+        pilot hov = resp.hovered or was_inter
+        pilot t = animate_responsive(id_with(id_with(sp.id, d), id_word_bar_hover()), hov)
+        pilot w = fmul(show_factor, lerp(s.scroll_floating_width, full_width, t))
+        cross0 = fsub(max_cross, w)
+    } else {
+        if d == 0 { cross0 = fadd(inner.y1, inner_margin) } else { cross0 = fadd(inner.x1, inner_margin) }
+    }
+    -- scroll_bar_rect is the inner rect (no explicit one yet).
+    pilot mut bar_min = inner.x0
+    pilot mut bar_max = inner.x1
+    if d == 1 {
+        bar_min = inner.y0
+        bar_max = inner.y1
+    }
+    pilot mut outer_bar = rect(bar_min, cross0, bar_max, cross1)
+    if d == 1 { outer_bar = rect(cross0, bar_min, cross1, bar_max) }
+    pilot h0 = handle_rect(d, off, inner_size, content, max_off, bar_min, bar_max, cross0, cross1, s.scroll_handle_min_length)
+    pilot inter = resp.hovered or resp.dragged
+    if d == 0 { sp.inter_x = inter } else { sp.inter_y = inter }
+    if resp.pointer_down_on {
+        pilot mut ppos = in_px
+        pilot mut hmin = h0.x0
+        pilot mut hsize = width(h0)
+        if d == 1 {
+            ppos = in_py
+            hmin = h0.y0
+            hsize = height(h0)
+        }
+        pilot mut has_start = sp.has_start_x
+        pilot mut start = sp.start_x
+        if d == 1 {
+            has_start = sp.has_start_y
+            start = sp.start_y
+        }
+        if not has_start {
+            if contains(h0, in_px, in_py) {
+                start = fsub(ppos, hmin)
+            } else {
+                pilot bottom = fsub(bar_max, hsize)
+                pilot mut top = fsub(ppos, fdiv(hsize, 2.0))
+                if top < bar_min { top = bar_min }
+                if top > bottom { top = bottom }
+                start = fsub(ppos, top)
+            }
+        }
+        if d == 0 {
+            sp.has_start_x = true
+            sp.start_x = start
+            sp.stuck_x = false
+        } else {
+            sp.has_start_y = true
+            sp.start_y = start
+            sp.stuck_y = false
+        }
+        pilot new_top = fsub(ppos, start)
+        pilot t0 = bar_min
+        pilot t1 = fsub(bar_max, hsize)
+        if t0 == t1 { off = 0.0 } else { off = fadd(0.0, fmul(fdiv(fsub(new_top, t0), fsub(t1, t0)), max_off)) }
+    } else {
+        if d == 0 { sp.has_start_x = false } else { sp.has_start_y = false }
+    }
+    pilot unbounded = off
+    off = emax(off, 0.0)
+    off = emin(off, max_off)
+    if off != unbounded {
+        if d == 0 { sp.vel_x = 0.0 } else { sp.vel_y = 0.0 }
+    }
+    set_off(sp, d, off)
+    if not ui_is_rect_visible(u, outer_bar) { give back }
+    pilot h = handle_rect(d, off, inner_size, content, max_off, bar_min, bar_max, cross0, cross1, s.scroll_handle_min_length)
+    pilot mut state = WS_INACTIVE
+    if sa.source_bar and u.enabled {
+        pilot over_handle = resp.hovered and in_has_pointer and contains(h, in_px, in_py)
+        if resp.pointer_down_on {
+            state = WS_ACTIVE
+        } else if over_handle {
+            state = WS_HOVERED
+        }
+    }
+    pilot v = style_wv(s, state)
+    pilot mut handle_opacity = 1.0
+    pilot mut bg_opacity = 1.0
+    if s.scroll_floating {
+        if resp.hovered or resp.dragged {
+            handle_opacity = s.scroll_interact_handle_opacity
+            bg_opacity = s.scroll_interact_bg_opacity
+        } else {
+            pilot t = animate_responsive(id_with(id_with(sp.id, d), id_word_hover_outer()), hovering_outer)
+            handle_opacity = lerp(s.scroll_dormant_handle_opacity, s.scroll_active_handle_opacity, t)
+            if hovering_outer { bg_opacity = s.scroll_active_bg_opacity } else { bg_opacity = s.scroll_dormant_bg_opacity }
+        }
+    }
+    pilot mut handle_color = v.bg_fill
+    if s.scroll_foreground_color { handle_color = v.fg_stroke_c }
+    painter_rect_at(u.painter, -1, outer_bar, v.cr_nw, v.cr_ne, v.cr_sw, v.cr_se, gamma_multiply(s.extreme_bg_color, bg_opacity), 0.0, TRANSPARENT, 2)
+    painter_rect_at(u.painter, -1, h, v.cr_nw, v.cr_ne, v.cr_sw, v.cr_se, gamma_multiply(handle_color, handle_opacity), 0.0, TRANSPARENT, 2)
+}
+
+task set_off(sp: ScrollPrep, d: int, off: num) -> void {
+    if d == 0 { sp.off_x = off } else { sp.off_y = off }
+}
+
+pilot mut bh_salt = 0
+pilot mut ho_salt = 0
+pilot mut salts_ready = false
+
+task salts() -> void {
+    if salts_ready { give back }
+    bh_salt = id_with_word(0, "bar_hover")
+    ho_salt = id_with_word(0, "is_hovering_outer_rect")
+    salts_ready = true
+}
+
+task id_word_bar_hover() -> int {
+    salts()
+    give back bh_salt
+}
+
+task id_word_hover_outer() -> int {
+    salts()
+    give back ho_salt
+}
+
+-- calculate_handle_rect.
+task handle_rect(d: int, off: num, inner_size: num, content: num, max_off: num, bar_min: num, bar_max: num, cross0: num, cross1: num, min_len: num) -> ERect {
+    pilot a = remap_clamp(fadd(off, inner_size), 0.0, content, bar_min, bar_max)
+    pilot b = remap_clamp(off, 0.0, content, bar_min, bar_max)
+    pilot size = emax(fsub(a, b), min_len)
+    pilot start = remap_clamp(off, 0.0, max_off, bar_min, fsub(bar_max, size))
+    if d == 0 { give back rect(start, cross0, fadd(start, size), cross1) }
+    give back rect(cross0, start, cross1, fadd(start, size))
+}
+
+-- paint_fade_areas_impl.
+task paint_fade_areas(u: Ui, inner: ERect, content_w: num, content_h: num, off_x: num, off_y: num) -> void {
+    pilot s = u.style
+    pilot strength = s.scroll_fade_strength
+    if strength <= 0.0 { give back }
+    pilot size = s.scroll_fade_size
+    pilot bg = ui_bg_color(u)
+    pilot over_x = fsub(content_w, width(inner))
+    pilot over_y = fsub(content_h, height(inner))
+    pilot pr = intersect(inner, u.min_rect)
+    if 0.0 < off_y {
+        pilot c = gamma_multiply(bg, fmul(clamp01(fdiv(off_y, size)), strength))
+        painter_gradient(u.painter, rect(pr.x0, pr.y0, pr.x1, fadd(pr.y0, size)), c, c, TRANSPARENT, TRANSPARENT)
+    }
+    pilot from_bottom = fsub(over_y, off_y)
+    if 0.0 < from_bottom {
+        pilot c = gamma_multiply(bg, fmul(clamp01(fdiv(from_bottom, size)), strength))
+        painter_gradient(u.painter, rect(pr.x0, fsub(pr.y1, size), pr.x1, pr.y1), TRANSPARENT, TRANSPARENT, c, c)
+    }
+    if 0.0 < off_x {
+        pilot c = gamma_multiply(bg, fmul(clamp01(fdiv(off_x, size)), strength))
+        painter_gradient(u.painter, rect(pr.x0, pr.y0, fadd(pr.x0, size), pr.y1), c, TRANSPARENT, c, TRANSPARENT)
+    }
+    pilot from_right = fsub(over_x, off_x)
+    if 0.0 < from_right {
+        pilot c = gamma_multiply(bg, fmul(clamp01(fdiv(from_right, size)), strength))
+        painter_gradient(u.painter, rect(fsub(pr.x1, size), pr.y0, pr.x1, pr.y1), TRANSPARENT, c, TRANSPARENT, c)
+    }
+}
+
+task clamp01(x: num) -> num {
+    if x < 0.0 { give back 0.0 }
+    if x > 1.0 { give back 1.0 }
+    give back x
+}
