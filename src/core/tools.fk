@@ -1,0 +1,894 @@
+-- acms::tools: the built-in tools, and the dispatch over every kind of tool. Port of the
+-- tools of acms-core/src/tool.rs (pencil, eraser, eyedropper) and acms-core/src/tools.rs
+-- (shapes, bucket, gradient, selection, move, tile stamp, slice).
+--
+-- A tool is a heap record (T_* slots) of a TOOL_* kind. Rust's `dyn Tool` becomes the
+-- tool_* tasks here, which look at the kind. The painting ones draw through a stroke, so
+-- they get the brush, alpha lock, the selection mask and one-step undo the same way the
+-- pencil does. Custom tools (TOOL_CUSTOM, added by scripts) do nothing themselves: their
+-- pointer events wait in an inbox for whoever runs them.
+use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_free, hp_clone, hp_clear, hp_truncate, hp_last, hp_with_capacity}
+use self::geom::{Rect, Point, point, rect, rect_empty, rect_union, rect_intersect, rect_contains, rect_is_empty, rect_right, rect_bottom, rect_translated}
+use self::color::{COLOR_TRANSPARENT, rgb, color_a}
+use self::image::{Image, img_get, img_free}
+use self::table::{wt_new, wt_get, wt_free}
+use self::line::{pts_new, pts_push, pts_len, pts_x, pts_y, line_points}
+use self::selection::{Mask, COMBINE_REPLACE, mask_none, mask_empty, mask_clone, mask_free, mask_bounds, mask_contains, mask_similar, mask_combined, mask_from_rect, mask_from_polygon, mask_translated}
+use self::tiles::{tileset_tile_width, tileset_tile_height, tileset_tile, slice_new, slice_rect}
+use self::sprite::{sprite_bounds, sprite_width, sprite_height, sprite_selection, sprite_has_selection, sprite_read_region, sprite_tileset_of, sprite_grid_width, sprite_grid_height, sprite_slices}
+use self::document::{doc_sprite, doc_begin, doc_end, doc_active_layer, doc_active_frame, doc_add_damage, doc_set_active_slice, tx_set_selection, tx_set_tiles, tx_add_slice}
+use self::compositor::{compose_rect}
+use self::strokebuf::{sb_new, sb_free, sb_bounds}
+use self::stroke::{brush_default, ink_simple, ink_erase, stroke_begin, stroke_layer, stroke_frame, stroke_buffer, stroke_reset, stroke_extend_to, stroke_stamp, stroke_stamp_line, stroke_fill, stroke_plot, stroke_plot_unmasked, stroke_covered, stroke_commit, stroke_apply, stroke_cancel}
+use self::edit::{edit_region}
+use self::tool::{PointerEvent, BUTTON_PRIMARY, OPT_TILE, OPT_SHAPE_FILLED, OPT_FILL_CONTIGUOUS, OPT_TOLERANCE, OPT_GRADIENT_DITHER, OPTION_BRUSH, OPTION_INK, OPTION_PIXEL_PERFECT, OPTION_SYMMETRY, OPTION_TILES, OPTION_SLICES, OPTION_SHAPE_FILL, OPTION_SIMILARITY, OPTION_GRADIENT, OPTION_SELECTION_MODE, CURSOR_BRUSH, CURSOR_PIXEL, OUTLINE_PATH, STROKE_FREEHAND, STROKE_SHAPE, STROKE_PLAIN, outline_rect, ctx_doc, ctx_options, ctx_primary, ctx_secondary, ctx_set_primary, ctx_set_secondary, ink_for, begin_stroke, rect_between, squared, in_ellipse, gradient_color, combine_for}
+
+pilot TOOL_PENCIL = 0
+pilot TOOL_ERASER = 1
+pilot TOOL_EYEDROPPER = 2
+pilot TOOL_LINE = 3
+pilot TOOL_RECTANGLE = 4
+pilot TOOL_ELLIPSE = 5
+pilot TOOL_BUCKET = 6
+pilot TOOL_GRADIENT = 7
+pilot TOOL_MOVE = 8
+pilot TOOL_SELECT_RECTANGLE = 9
+pilot TOOL_LASSO = 10
+pilot TOOL_MAGIC_WAND = 11
+pilot TOOL_TILE_STAMP = 12
+pilot TOOL_SLICE = 13
+-- How many built-in kinds there are; they are registered in this order.
+pilot TOOL_BUILT_IN = 14
+pilot TOOL_CUSTOM = 14
+
+pilot T_KIND = 0
+-- The stroke being drawn (0 for none), and the preview buffer kept between strokes so
+-- it is not reallocated for each one (0 until one is needed).
+pilot T_STROKE = 1
+pilot T_SPARE = 2
+-- Where a drag began.
+pilot T_SX = 3
+pilot T_SY = 4
+-- The gradient's two colours.
+pilot T_C1 = 5
+pilot T_C2 = 6
+-- The COMBINE_* of a selection being made, and the points dragged through so far (a
+-- point list; empty when idle).
+pilot T_HOW = 7
+pilot T_POINTS = 8
+-- How far the move tool has moved its pixels.
+pilot T_OFFX = 9
+pilot T_OFFY = 10
+-- The pixels being moved, as they were when the drag began: their mask (v 0 = none)
+-- and picture.
+pilot T_MASK_V = 11
+pilot T_MASK_W = 12
+pilot T_MASK_H = 13
+pilot T_IMG_PX = 14
+pilot T_IMG_W = 15
+pilot T_IMG_H = 16
+pilot T_HAD_SELECTION = 17
+-- The cells of a tile stamp drag: (column, row, tile) triples.
+pilot T_CELLS = 18
+-- Where the pointer was last, to fill in the cells a fast drag jumps over.
+pilot T_HAS_LAST = 19
+pilot T_LAST_X = 20
+pilot T_LAST_Y = 21
+-- A slice drag: whether there is one, and where it is now (it began at T_SX, T_SY).
+pilot T_DRAG = 22
+pilot T_EX = 23
+pilot T_EY = 24
+-- A custom tool's id and name (word-table handles), whether it paints, and its inbox.
+pilot T_ID = 25
+pilot T_NAME = 26
+pilot T_PAINTS = 27
+pilot T_INBOX = 28
+pilot T_SIZE = 29
+
+-- What waits in a custom tool's inbox: (phase, x, y, button, modifiers) for each event,
+-- modifiers being shift + 2 ctrl + 4 alt.
+pilot INBOX_STRIDE = 5
+pilot PHASE_DOWN = 0
+pilot PHASE_MOVE = 1
+pilot PHASE_UP = 2
+pilot PHASE_CANCEL = 3
+
+-- Colour new slices get.
+pilot SLICE_COLOR = 0x3C82F0FF
+
+task tool_new(kind: int) -> int {
+    pilot t = hp_new(T_SIZE, 0)
+    hp_set(t, T_KIND, kind)
+    hp_set(t, T_POINTS, pts_new())
+    hp_set(t, T_CELLS, hp_with_capacity(12))
+    give back t
+}
+
+-- A tool added from outside (a script), known by its id and name. Its pointer events are
+-- kept in its inbox (tool_inbox) for its owner to act on.
+task tool_custom(id: word, name: word, paints: bool) -> int {
+    pilot t = tool_new(TOOL_CUSTOM)
+    hp_set(t, T_ID, wt_new(id))
+    hp_set(t, T_NAME, wt_new(name))
+    if paints { hp_set(t, T_PAINTS, 1) }
+    hp_set(t, T_INBOX, hp_with_capacity(INBOX_STRIDE * 8))
+    give back t
+}
+
+-- Gives back a tool that is not in the middle of anything (cancel it first).
+task tool_free(t: int) -> void {
+    sb_free(hp_get(t, T_SPARE))
+    hp_free(hp_get(t, T_POINTS))
+    hp_free(hp_get(t, T_CELLS))
+    if hp_get(t, T_KIND) == TOOL_CUSTOM {
+        wt_free(hp_get(t, T_ID))
+        wt_free(hp_get(t, T_NAME))
+        hp_free(hp_get(t, T_INBOX))
+    }
+    hp_free(t)
+}
+
+task tool_kind(t: int) -> int {
+    give back hp_get(t, T_KIND)
+}
+
+-- Stable id, used in command ids (tool.<id>) and by scripts.
+task tool_id(t: int) -> word {
+    pilot k = hp_get(t, T_KIND)
+    if k == TOOL_PENCIL { give back "pencil" }
+    if k == TOOL_ERASER { give back "eraser" }
+    if k == TOOL_EYEDROPPER { give back "eyedropper" }
+    if k == TOOL_LINE { give back "line" }
+    if k == TOOL_RECTANGLE { give back "rectangle" }
+    if k == TOOL_ELLIPSE { give back "ellipse" }
+    if k == TOOL_BUCKET { give back "bucket" }
+    if k == TOOL_GRADIENT { give back "gradient" }
+    if k == TOOL_MOVE { give back "move" }
+    if k == TOOL_SELECT_RECTANGLE { give back "select_rectangle" }
+    if k == TOOL_LASSO { give back "lasso" }
+    if k == TOOL_MAGIC_WAND { give back "magic_wand" }
+    if k == TOOL_TILE_STAMP { give back "tile_stamp" }
+    if k == TOOL_SLICE { give back "slice" }
+    give back wt_get(hp_get(t, T_ID))
+}
+
+-- Name shown in the UI.
+task tool_name(t: int) -> word {
+    pilot k = hp_get(t, T_KIND)
+    if k == TOOL_PENCIL { give back "Pencil" }
+    if k == TOOL_ERASER { give back "Eraser" }
+    if k == TOOL_EYEDROPPER { give back "Eyedropper" }
+    if k == TOOL_LINE { give back "Line" }
+    if k == TOOL_RECTANGLE { give back "Rectangle" }
+    if k == TOOL_ELLIPSE { give back "Ellipse" }
+    if k == TOOL_BUCKET { give back "Bucket Fill" }
+    if k == TOOL_GRADIENT { give back "Gradient" }
+    if k == TOOL_MOVE { give back "Move" }
+    if k == TOOL_SELECT_RECTANGLE { give back "Rectangle Select" }
+    if k == TOOL_LASSO { give back "Lasso" }
+    if k == TOOL_MAGIC_WAND { give back "Magic Wand" }
+    if k == TOOL_TILE_STAMP { give back "Tile Stamp" }
+    if k == TOOL_SLICE { give back "Slice" }
+    give back wt_get(hp_get(t, T_NAME))
+}
+
+-- What the viewport draws around the pointer while this tool is active (a CURSOR_*).
+task tool_cursor_hint(t: int) -> int {
+    pilot k = hp_get(t, T_KIND)
+    if k == TOOL_PENCIL or k == TOOL_ERASER or k == TOOL_LINE or k == TOOL_RECTANGLE or k == TOOL_ELLIPSE { give back CURSOR_BRUSH }
+    give back CURSOR_PIXEL
+}
+
+-- Whether the tool paints on the layer, and so cannot work on a locked or hidden one.
+task tool_paints(t: int) -> bool {
+    pilot k = hp_get(t, T_KIND)
+    if k == TOOL_EYEDROPPER or k == TOOL_SELECT_RECTANGLE or k == TOOL_LASSO or k == TOOL_MAGIC_WAND or k == TOOL_SLICE { give back false }
+    if k == TOOL_CUSTOM { give back hp_get(t, T_PAINTS) != 0 }
+    give back true
+}
+
+-- The settings this tool uses: a vector of OPTION_* (the caller frees it).
+task tool_options(t: int) -> int {
+    pilot k = hp_get(t, T_KIND)
+    pilot o = hp_with_capacity(4)
+    if k == TOOL_PENCIL or k == TOOL_ERASER {
+        hp_push(o, OPTION_BRUSH)
+        if k == TOOL_PENCIL { hp_push(o, OPTION_INK) }
+        hp_push(o, OPTION_PIXEL_PERFECT)
+        hp_push(o, OPTION_SYMMETRY)
+    } else if k == TOOL_LINE {
+        hp_push(o, OPTION_BRUSH)
+        hp_push(o, OPTION_INK)
+        hp_push(o, OPTION_SYMMETRY)
+    } else if k == TOOL_RECTANGLE or k == TOOL_ELLIPSE {
+        hp_push(o, OPTION_BRUSH)
+        hp_push(o, OPTION_SHAPE_FILL)
+        hp_push(o, OPTION_INK)
+        hp_push(o, OPTION_SYMMETRY)
+    } else if k == TOOL_BUCKET {
+        hp_push(o, OPTION_SIMILARITY)
+    } else if k == TOOL_GRADIENT {
+        hp_push(o, OPTION_GRADIENT)
+    } else if k == TOOL_SELECT_RECTANGLE or k == TOOL_LASSO {
+        hp_push(o, OPTION_SELECTION_MODE)
+    } else if k == TOOL_MAGIC_WAND {
+        hp_push(o, OPTION_SELECTION_MODE)
+        hp_push(o, OPTION_SIMILARITY)
+    } else if k == TOOL_TILE_STAMP {
+        hp_push(o, OPTION_TILES)
+    } else if k == TOOL_SLICE {
+        hp_push(o, OPTION_SLICES)
+    }
+    give back o
+}
+
+-- The stroke being drawn, for the compositor to show on top of the sprite; 0 for none.
+task tool_overlay(t: int) -> int {
+    give back hp_get(t, T_STROKE)
+}
+
+-- The shape being dragged out (see OUTLINE_* in tool.fk), or 0. The caller frees it.
+task tool_outline(t: int) -> int {
+    pilot k = hp_get(t, T_KIND)
+    if k == TOOL_SELECT_RECTANGLE or k == TOOL_LASSO or k == TOOL_MAGIC_WAND {
+        pilot pts = hp_get(t, T_POINTS)
+        pilot n = pts_len(pts)
+        if n == 0 { give back 0 }
+        if k == TOOL_LASSO {
+            pilot o = hp_with_capacity(1 + 2 * n)
+            hp_push(o, OUTLINE_PATH)
+            for each i in 0..n {
+                hp_push(o, pts_x(pts, i))
+                hp_push(o, pts_y(pts, i))
+            }
+            give back o
+        }
+        give back outline_rect(rect_between(pts_x(pts, 0), pts_y(pts, 0), pts_x(pts, n - 1), pts_y(pts, n - 1)))
+    }
+    if k == TOOL_MOVE {
+        if hp_get(t, T_MASK_V) == 0 { give back 0 }
+        pilot b = mask_bounds(tool_lifted_mask(t))
+        give back outline_rect(rect_translated(b, hp_get(t, T_OFFX), hp_get(t, T_OFFY)))
+    }
+    if k == TOOL_SLICE {
+        if hp_get(t, T_DRAG) == 0 { give back 0 }
+        if hp_get(t, T_SX) == hp_get(t, T_EX) and hp_get(t, T_SY) == hp_get(t, T_EY) { give back 0 }
+        give back outline_rect(rect_between(hp_get(t, T_SX), hp_get(t, T_SY), hp_get(t, T_EX), hp_get(t, T_EY)))
+    }
+    give back 0
+}
+
+-- A custom tool's pointer events so far (see INBOX_STRIDE); read and clear it.
+task tool_inbox(t: int) -> int {
+    give back hp_get(t, T_INBOX)
+}
+
+task tool_note(t: int, phase: int, e: PointerEvent) -> void {
+    pilot inbox = hp_get(t, T_INBOX)
+    pilot mut mods = 0
+    if e.shift { mods = mods + 1 }
+    if e.ctrl { mods = mods + 2 }
+    if e.alt { mods = mods + 4 }
+    hp_push(inbox, phase)
+    hp_push(inbox, e.x)
+    hp_push(inbox, e.y)
+    hp_push(inbox, e.button)
+    hp_push(inbox, mods)
+}
+
+------------------------------------------------------------------------------------------
+-- Strokes the tools keep.
+
+task tool_take_spare(t: int) -> int {
+    pilot mut b = hp_get(t, T_SPARE)
+    if b <= 0 { b = sb_new() }
+    hp_set(t, T_SPARE, 0)
+    give back b
+}
+
+task tool_keep_spare(t: int, b: int) -> void {
+    if b <= 0 { give back }
+    sb_free(hp_get(t, T_SPARE))
+    hp_set(t, T_SPARE, b)
+}
+
+-- Commits the tool's stroke as one undo step called `name`.
+task tool_commit_stroke(t: int, c: int, name: word) -> void {
+    pilot st = hp_get(t, T_STROKE)
+    if st == 0 { give back }
+    hp_set(t, T_STROKE, 0)
+    pilot d = ctx_doc(c)
+    pilot covered = stroke_covered(st)
+    -- The layer was drawable when the stroke began, so no error is expected here.
+    tool_keep_spare(t, stroke_commit(st, d, name))
+    doc_add_damage(d, covered)
+}
+
+-- Abandons the tool's stroke.
+task tool_cancel_stroke(t: int, c: int) -> void {
+    pilot st = hp_get(t, T_STROKE)
+    if st == 0 { give back }
+    hp_set(t, T_STROKE, 0)
+    pilot covered = stroke_covered(st)
+    tool_keep_spare(t, stroke_cancel(st))
+    doc_add_damage(ctx_doc(c), covered)
+}
+
+------------------------------------------------------------------------------------------
+-- Pencil and eraser: both drag a brush across the canvas, with a different ink.
+
+task brush_tool_down(t: int, c: int, e: PointerEvent) -> void {
+    tool_cancel(t, c)
+    pilot mut ink = ink_erase()
+    if hp_get(t, T_KIND) == TOOL_PENCIL { ink = ink_for(c, e.button) }
+    pilot st = begin_stroke(c, ink, STROKE_FREEHAND, tool_take_spare(t))
+    if st == 0 { give back }
+    pilot d = ctx_doc(c)
+    doc_add_damage(d, stroke_extend_to(st, doc_sprite(d), e.x, e.y))
+    hp_set(t, T_STROKE, st)
+}
+
+task brush_tool_move(t: int, c: int, e: PointerEvent) -> void {
+    pilot st = hp_get(t, T_STROKE)
+    if st == 0 { give back }
+    pilot d = ctx_doc(c)
+    doc_add_damage(d, stroke_extend_to(st, doc_sprite(d), e.x, e.y))
+}
+
+-- Picks the colour under the pointer: into the primary colour with the primary button,
+-- the secondary colour with the other one.
+task eyedropper_pick(c: int, e: PointerEvent) -> void {
+    pilot d = ctx_doc(c)
+    pilot s = doc_sprite(d)
+    if not rect_contains(sprite_bounds(s), e.x, e.y) { give back }
+    -- What the user sees at that pixel, all layers combined.
+    pilot img = compose_rect(s, doc_active_frame(d), 0, 0, 0, rect(e.x, e.y, 1, 1))
+    pilot seen = img_get(img, 0, 0)
+    img_free(img)
+    -- Picking "nothing" would turn the pencil into an eraser without saying so.
+    if color_a(seen) == 0 { give back }
+    if e.button == BUTTON_PRIMARY {
+        ctx_set_primary(c, seen)
+    } else {
+        ctx_set_secondary(c, seen)
+    }
+}
+
+------------------------------------------------------------------------------------------
+-- Line, rectangle and ellipse: drag from one corner to the other.
+
+-- Draws the shape from the start point to `e` into the preview, from scratch.
+task shape_redraw(t: int, c: int, e: PointerEvent) -> void {
+    pilot st = hp_get(t, T_STROKE)
+    if st == 0 { give back }
+    pilot d = ctx_doc(c)
+    pilot s = doc_sprite(d)
+    pilot k = hp_get(t, T_KIND)
+    pilot before = stroke_reset(st)
+    pilot ax = hp_get(t, T_SX)
+    pilot ay = hp_get(t, T_SY)
+    pilot mut bx = e.x
+    pilot mut by = e.y
+    if e.shift and k != TOOL_LINE {
+        pilot sq = squared(ax, ay, bx, by)
+        bx = sq.x
+        by = sq.y
+    }
+    pilot bounds = rect_between(ax, ay, bx, by)
+    pilot filled = hp_get(ctx_options(c), OPT_SHAPE_FILLED) != 0
+    if k == TOOL_LINE {
+        stroke_stamp_line(st, s, ax, ay, bx, by)
+    } else if k == TOOL_RECTANGLE and filled {
+        for each y in bounds.y..rect_bottom(bounds) {
+            for each x in bounds.x..rect_right(bounds) { stroke_fill(st, s, x, y) }
+        }
+    } else if k == TOOL_RECTANGLE {
+        pilot l = bounds.x
+        pilot top = bounds.y
+        pilot r = rect_right(bounds) - 1
+        pilot bt = rect_bottom(bounds) - 1
+        stroke_stamp_line(st, s, l, top, r, top)
+        stroke_stamp_line(st, s, r, top, r, bt)
+        stroke_stamp_line(st, s, r, bt, l, bt)
+        stroke_stamp_line(st, s, l, bt, l, top)
+    } else {
+        for each y in bounds.y..rect_bottom(bounds) {
+            for each x in bounds.x..rect_right(bounds) {
+                if in_ellipse(bounds, x, y) {
+                    if filled {
+                        stroke_fill(st, s, x, y)
+                    } else {
+                        pilot edge = not in_ellipse(bounds, x + 1, y) or not in_ellipse(bounds, x - 1, y) or not in_ellipse(bounds, x, y + 1) or not in_ellipse(bounds, x, y - 1)
+                        if edge { stroke_stamp(st, s, x, y) }
+                    }
+                }
+            }
+        }
+    }
+    doc_add_damage(d, rect_union(before, sb_bounds(stroke_buffer(st))))
+}
+
+task shape_down(t: int, c: int, e: PointerEvent) -> void {
+    tool_cancel(t, c)
+    pilot ink = ink_for(c, e.button)
+    hp_set(t, T_STROKE, begin_stroke(c, ink, STROKE_SHAPE, tool_take_spare(t)))
+    hp_set(t, T_SX, e.x)
+    hp_set(t, T_SY, e.y)
+    shape_redraw(t, c, e)
+}
+
+------------------------------------------------------------------------------------------
+-- Bucket: fills the area of similar colour under the pointer.
+
+task bucket_down(t: int, c: int, e: PointerEvent) -> void {
+    pilot ink = ink_for(c, e.button)
+    pilot st = begin_stroke(c, ink, STROKE_PLAIN, tool_take_spare(t))
+    if st == 0 { give back }
+    pilot d = ctx_doc(c)
+    pilot s = doc_sprite(d)
+    pilot o = ctx_options(c)
+    -- The area is found on the layer being filled, as it is before the fill.
+    pilot layer = sprite_read_region(s, stroke_layer(st), stroke_frame(st), sprite_bounds(s))
+    pilot area = mask_similar(layer, e.x, e.y, hp_get(o, OPT_TOLERANCE), hp_get(o, OPT_FILL_CONTIGUOUS) != 0)
+    img_free(layer)
+    pilot b = mask_bounds(area)
+    for each y in b.y..rect_bottom(b) {
+        for each x in b.x..rect_right(b) {
+            if mask_contains(area, x, y) { stroke_fill(st, s, x, y) }
+        }
+    }
+    mask_free(area)
+    hp_set(t, T_STROKE, st)
+    tool_commit_stroke(t, c, "Bucket Fill")
+}
+
+------------------------------------------------------------------------------------------
+-- Gradient: drag from where the first colour starts to where the second one is reached.
+
+task gradient_redraw(t: int, c: int, ex: int, ey: int) -> void {
+    pilot st = hp_get(t, T_STROKE)
+    if st == 0 { give back }
+    pilot d = ctx_doc(c)
+    pilot s = doc_sprite(d)
+    pilot before = stroke_reset(st)
+    -- Everything that may be painted: the selection if there is one, else the canvas.
+    pilot mut area = sprite_bounds(s)
+    if sprite_has_selection(s) { area = mask_bounds(sprite_selection(s)) }
+    pilot ax = hp_get(t, T_SX).to_num()
+    pilot ay = hp_get(t, T_SY).to_num()
+    pilot dx = ex.to_num() - ax
+    pilot dy = ey.to_num() - ay
+    pilot length = dx * dx + dy * dy
+    pilot from = hp_get(t, T_C1)
+    pilot to = hp_get(t, T_C2)
+    pilot dither = hp_get(ctx_options(c), OPT_GRADIENT_DITHER) != 0
+    for each y in area.y..rect_bottom(area) {
+        for each x in area.x..rect_right(area) {
+            pilot mut at = 0.0
+            if length > 0.0 { at = ((x.to_num() - ax) * dx + (y.to_num() - ay) * dy) / length }
+            stroke_plot(st, s, x, y, ink_simple(gradient_color(from, to, at, x, y, dither)))
+        }
+    }
+    doc_add_damage(d, rect_union(before, sb_bounds(stroke_buffer(st))))
+}
+
+task gradient_down(t: int, c: int, e: PointerEvent) -> void {
+    tool_cancel(t, c)
+    if e.button == BUTTON_PRIMARY {
+        hp_set(t, T_C1, ctx_primary(c))
+        hp_set(t, T_C2, ctx_secondary(c))
+    } else {
+        hp_set(t, T_C1, ctx_secondary(c))
+        hp_set(t, T_C2, ctx_primary(c))
+    }
+    hp_set(t, T_STROKE, begin_stroke(c, ink_erase(), STROKE_PLAIN, tool_take_spare(t)))
+    hp_set(t, T_SX, e.x)
+    hp_set(t, T_SY, e.y)
+    gradient_redraw(t, c, e.x, e.y)
+}
+
+------------------------------------------------------------------------------------------
+-- The three selection tools. Shift adds, Alt subtracts, both together intersect.
+
+-- Applies a newly made selection (taken over) as one undo step.
+task apply_selection(c: int, fresh: Mask, how: int) -> void {
+    pilot d = ctx_doc(c)
+    pilot s = doc_sprite(d)
+    pilot mut current = mask_empty(sprite_width(s), sprite_height(s))
+    if sprite_has_selection(s) {
+        mask_free(current)
+        current = mask_clone(sprite_selection(s))
+    }
+    pilot combined = mask_combined(current, fresh, how)
+    mask_free(current)
+    mask_free(fresh)
+    -- A selection of the right size is never refused.
+    doc_begin(d)
+    doc_end(d, "Select", tx_set_selection(d, combined))
+}
+
+task select_down(t: int, c: int, e: PointerEvent) -> void {
+    hp_set(t, T_HOW, combine_for(e))
+    pilot pts = hp_get(t, T_POINTS)
+    hp_clear(pts)
+    if hp_get(t, T_KIND) != TOOL_MAGIC_WAND {
+        pts_push(pts, e.x, e.y)
+        give back
+    }
+    pilot d = ctx_doc(c)
+    pilot s = doc_sprite(d)
+    pilot o = ctx_options(c)
+    pilot layer = sprite_read_region(s, doc_active_layer(d), doc_active_frame(d), sprite_bounds(s))
+    pilot area = mask_similar(layer, e.x, e.y, hp_get(o, OPT_TOLERANCE), hp_get(o, OPT_FILL_CONTIGUOUS) != 0)
+    img_free(layer)
+    apply_selection(c, area, hp_get(t, T_HOW))
+}
+
+task select_move(t: int, e: PointerEvent) -> void {
+    pilot k = hp_get(t, T_KIND)
+    pilot pts = hp_get(t, T_POINTS)
+    pilot n = pts_len(pts)
+    if k == TOOL_MAGIC_WAND or n == 0 { give back }
+    if k == TOOL_SELECT_RECTANGLE {
+        hp_truncate(pts, 2)
+        pts_push(pts, e.x, e.y)
+        give back
+    }
+    if pts_x(pts, n - 1) != e.x or pts_y(pts, n - 1) != e.y { pts_push(pts, e.x, e.y) }
+}
+
+task select_up(t: int, c: int, e: PointerEvent) -> void {
+    select_move(t, e)
+    pilot pts = hp_get(t, T_POINTS)
+    hp_set(t, T_POINTS, pts_new())
+    pilot n = pts_len(pts)
+    pilot k = hp_get(t, T_KIND)
+    if n == 0 or k == TOOL_MAGIC_WAND {
+        hp_free(pts)
+        give back
+    }
+    pilot s = doc_sprite(ctx_doc(c))
+    pilot w = sprite_width(s)
+    pilot h = sprite_height(s)
+    pilot fx = pts_x(pts, 0)
+    pilot fy = pts_y(pts, 0)
+    pilot mut dragged = false
+    for each i in 0..n {
+        if pts_x(pts, i) != fx or pts_y(pts, i) != fy { dragged = true }
+    }
+    pilot how = hp_get(t, T_HOW)
+    pilot mut fresh = mask_none()
+    if not dragged and how == COMBINE_REPLACE {
+        -- A plain click, without dragging, means "select nothing".
+        fresh = mask_empty(w, h)
+    } else if k == TOOL_SELECT_RECTANGLE {
+        fresh = mask_from_rect(w, h, rect_between(fx, fy, pts_x(pts, n - 1), pts_y(pts, n - 1)))
+    } else {
+        fresh = mask_from_polygon(w, h, pts)
+    }
+    hp_free(pts)
+    apply_selection(c, fresh, how)
+}
+
+------------------------------------------------------------------------------------------
+-- Move: drags the selected pixels of the layer (or, without a selection, all of them)
+-- somewhere else. A selection moves along with its pixels.
+
+task tool_lifted_mask(t: int) -> Mask {
+    give back Mask { w: hp_get(t, T_MASK_W), h: hp_get(t, T_MASK_H), v: hp_get(t, T_MASK_V) }
+}
+
+task tool_lifted_image(t: int) -> Image {
+    give back Image { w: hp_get(t, T_IMG_W), h: hp_get(t, T_IMG_H), px: hp_get(t, T_IMG_PX) }
+}
+
+task tool_drop_lifted(t: int) -> void {
+    mask_free(tool_lifted_mask(t))
+    img_free(tool_lifted_image(t))
+    hp_set(t, T_MASK_V, 0)
+    hp_set(t, T_IMG_PX, 0)
+}
+
+task move_redraw(t: int, c: int, px: int, py: int) -> void {
+    pilot st = hp_get(t, T_STROKE)
+    if st == 0 or hp_get(t, T_MASK_V) == 0 { give back }
+    pilot m = tool_lifted_mask(t)
+    pilot pixels = tool_lifted_image(t)
+    pilot before = stroke_reset(st)
+    pilot dx = px - hp_get(t, T_SX)
+    pilot dy = py - hp_get(t, T_SY)
+    hp_set(t, T_OFFX, dx)
+    hp_set(t, T_OFFY, dy)
+    pilot b = mask_bounds(m)
+    -- Where the pixels land first, then holes where they came from: the first write to a
+    -- pixel wins, so a landing spot inside the old area keeps its new content.
+    for each y in b.y..rect_bottom(b) {
+        for each x in b.x..rect_right(b) {
+            if mask_contains(m, x, y) {
+                pilot color = img_get(pixels, x - b.x, y - b.y)
+                if color_a(color) != 0 { stroke_plot_unmasked(st, x + dx, y + dy, color) }
+            }
+        }
+    }
+    for each y in b.y..rect_bottom(b) {
+        for each x in b.x..rect_right(b) {
+            if mask_contains(m, x, y) { stroke_plot_unmasked(st, x, y, COLOR_TRANSPARENT) }
+        }
+    }
+    doc_add_damage(ctx_doc(c), rect_union(before, sb_bounds(stroke_buffer(st))))
+}
+
+task move_down(t: int, c: int, e: PointerEvent) -> void {
+    tool_cancel(t, c)
+    pilot st = begin_stroke(c, ink_erase(), STROKE_PLAIN, tool_take_spare(t))
+    if st == 0 { give back }
+    pilot s = doc_sprite(ctx_doc(c))
+    pilot m = edit_region(s, stroke_layer(st), stroke_frame(st))
+    if m.v == 0 {
+        tool_keep_spare(t, stroke_cancel(st))
+        give back
+    }
+    pilot pixels = sprite_read_region(s, stroke_layer(st), stroke_frame(st), mask_bounds(m))
+    pilot mut had = 0
+    if sprite_has_selection(s) { had = 1 }
+    hp_set(t, T_HAD_SELECTION, had)
+    hp_set(t, T_MASK_V, m.v)
+    hp_set(t, T_MASK_W, m.w)
+    hp_set(t, T_MASK_H, m.h)
+    hp_set(t, T_IMG_PX, pixels.px)
+    hp_set(t, T_IMG_W, pixels.w)
+    hp_set(t, T_IMG_H, pixels.h)
+    hp_set(t, T_STROKE, st)
+    hp_set(t, T_SX, e.x)
+    hp_set(t, T_SY, e.y)
+    hp_set(t, T_OFFX, 0)
+    hp_set(t, T_OFFY, 0)
+}
+
+task move_up(t: int, c: int, e: PointerEvent) -> void {
+    move_redraw(t, c, e.x, e.y)
+    pilot st = hp_get(t, T_STROKE)
+    if st == 0 or hp_get(t, T_MASK_V) == 0 { give back }
+    hp_set(t, T_STROKE, 0)
+    pilot d = ctx_doc(c)
+    pilot covered = stroke_covered(st)
+    pilot mut moved = mask_none()
+    if hp_get(t, T_HAD_SELECTION) != 0 { moved = mask_translated(tool_lifted_mask(t), hp_get(t, T_OFFX), hp_get(t, T_OFFY)) }
+    tool_drop_lifted(t)
+    doc_begin(d)
+    pilot buffer = stroke_apply(st, d)
+    pilot mut outcome = buffer
+    if buffer > 0 and moved.v != 0 {
+        pilot r = tx_set_selection(d, moved)
+        if r < 0 { outcome = r }
+    } else {
+        mask_free(moved)
+    }
+    doc_end(d, "Move", outcome)
+    if outcome > 0 {
+        tool_keep_spare(t, buffer)
+    } else if buffer > 0 {
+        sb_free(buffer)
+    }
+    doc_add_damage(d, covered)
+}
+
+------------------------------------------------------------------------------------------
+-- Tile stamp: places tiles on a tilemap layer, the selected tile with the primary button,
+-- none with the secondary one. A drag is one undo step.
+
+task tile_floor_div(a: int, b: int) -> int {
+    if a >= 0 { give back a / b }
+    give back 0 - ((b - 1 - a) / b)
+}
+
+task stamp_place_at(t: int, c: int, px: int, py: int, button: int) -> void {
+    pilot st = hp_get(t, T_STROKE)
+    if st == 0 { give back }
+    pilot d = ctx_doc(c)
+    pilot s = doc_sprite(d)
+    pilot ts = sprite_tileset_of(s, stroke_layer(st))
+    if ts == 0 { give back }
+    pilot tw = tileset_tile_width(ts)
+    pilot th = tileset_tile_height(ts)
+    pilot cx = tile_floor_div(px, tw)
+    pilot cy = tile_floor_div(py, th)
+    if cx < 0 or cy < 0 or cx >= sprite_grid_width(s, ts) or cy >= sprite_grid_height(s, ts) { give back }
+    pilot mut tile = 0
+    if button == BUTTON_PRIMARY { tile = hp_get(ctx_options(c), OPT_TILE) }
+    pilot cells = hp_get(t, T_CELLS)
+    pilot mut i = 0
+    while i < hp_len(cells) {
+        if hp_get(cells, i) == cx and hp_get(cells, i + 1) == cy { give back }
+        i = i + 3
+    }
+    hp_push(cells, cx)
+    hp_push(cells, cy)
+    hp_push(cells, tile)
+    pilot picture = tileset_tile(ts, tile)
+    for each y in 0..th {
+        for each x in 0..tw {
+            pilot mut color = COLOR_TRANSPARENT
+            if picture.px != 0 { color = img_get(picture, x, y) }
+            stroke_plot_unmasked(st, cx * tw + x, cy * th + y, color)
+        }
+    }
+    doc_add_damage(d, rect(cx * tw, cy * th, tw, th))
+}
+
+-- Places tiles in every cell between the last pointer position and this one.
+task stamp_place(t: int, c: int, e: PointerEvent) -> void {
+    pilot mut fx = e.x
+    pilot mut fy = e.y
+    if hp_get(t, T_HAS_LAST) != 0 {
+        fx = hp_get(t, T_LAST_X)
+        fy = hp_get(t, T_LAST_Y)
+    }
+    hp_set(t, T_HAS_LAST, 1)
+    hp_set(t, T_LAST_X, e.x)
+    hp_set(t, T_LAST_Y, e.y)
+    pilot pts = line_points(fx, fy, e.x, e.y)
+    for each i in 0..pts_len(pts) { stamp_place_at(t, c, pts_x(pts, i), pts_y(pts, i), e.button) }
+    hp_free(pts)
+}
+
+task stamp_down(t: int, c: int, e: PointerEvent) -> void {
+    tool_cancel(t, c)
+    pilot d = ctx_doc(c)
+    pilot s = doc_sprite(d)
+    pilot layer = doc_active_layer(d)
+    if sprite_tileset_of(s, layer) == 0 { give back }
+    pilot st = stroke_begin(s, layer, doc_active_frame(d), brush_default(), ink_erase(), tool_take_spare(t))
+    if st > 0 { hp_set(t, T_STROKE, st) }
+    hp_set(t, T_HAS_LAST, 0)
+    stamp_place(t, c, e)
+}
+
+task stamp_up(t: int, c: int, e: PointerEvent) -> void {
+    stamp_place(t, c, e)
+    pilot st = hp_get(t, T_STROKE)
+    if st == 0 { give back }
+    hp_set(t, T_STROKE, 0)
+    pilot layer = stroke_layer(st)
+    pilot frame = stroke_frame(st)
+    pilot covered = stroke_covered(st)
+    tool_keep_spare(t, stroke_cancel(st))
+    pilot cells = hp_get(t, T_CELLS)
+    pilot d = ctx_doc(c)
+    -- The layer was a tilemap that could be drawn on when the drag began.
+    doc_begin(d)
+    doc_end(d, "Tile Stamp", tx_set_tiles(d, layer, frame, cells))
+    hp_clear(cells)
+    doc_add_damage(d, covered)
+}
+
+------------------------------------------------------------------------------------------
+-- Slice: drag to make a slice; click a slice to select it.
+
+task slice_up(t: int, c: int, e: PointerEvent) -> void {
+    if hp_get(t, T_DRAG) == 0 { give back }
+    hp_set(t, T_DRAG, 0)
+    pilot sx = hp_get(t, T_SX)
+    pilot sy = hp_get(t, T_SY)
+    pilot d = ctx_doc(c)
+    pilot s = doc_sprite(d)
+    pilot slices = sprite_slices(s)
+    if sx == e.x and sy == e.y {
+        -- The slice made last is drawn on top, so it is the one a click picks.
+        pilot mut hit = -1
+        for each i in 0..hp_len(slices) {
+            if rect_contains(slice_rect(hp_get(slices, i)), sx, sy) { hit = i }
+        }
+        doc_set_active_slice(d, hit)
+        give back
+    }
+    pilot r = rect_intersect(rect_between(sx, sy, e.x, e.y), sprite_bounds(s))
+    pilot number = hp_len(slices) + 1
+    pilot sl = slice_new("Slice {number}", r, SLICE_COLOR)
+    -- A drag that lies wholly outside the canvas makes nothing.
+    doc_begin(d)
+    pilot index = doc_end(d, "New Slice", tx_add_slice(d, sl))
+    if index >= 0 { doc_set_active_slice(d, index) }
+}
+
+------------------------------------------------------------------------------------------
+-- Dispatch.
+
+task tool_pointer_down(t: int, c: int, e: PointerEvent) -> void {
+    pilot k = hp_get(t, T_KIND)
+    if k == TOOL_PENCIL or k == TOOL_ERASER {
+        brush_tool_down(t, c, e)
+    } else if k == TOOL_EYEDROPPER {
+        eyedropper_pick(c, e)
+    } else if k == TOOL_LINE or k == TOOL_RECTANGLE or k == TOOL_ELLIPSE {
+        shape_down(t, c, e)
+    } else if k == TOOL_BUCKET {
+        bucket_down(t, c, e)
+    } else if k == TOOL_GRADIENT {
+        gradient_down(t, c, e)
+    } else if k == TOOL_MOVE {
+        move_down(t, c, e)
+    } else if k == TOOL_SELECT_RECTANGLE or k == TOOL_LASSO or k == TOOL_MAGIC_WAND {
+        select_down(t, c, e)
+    } else if k == TOOL_TILE_STAMP {
+        stamp_down(t, c, e)
+    } else if k == TOOL_SLICE {
+        hp_set(t, T_DRAG, 1)
+        hp_set(t, T_SX, e.x)
+        hp_set(t, T_SY, e.y)
+        hp_set(t, T_EX, e.x)
+        hp_set(t, T_EY, e.y)
+    } else {
+        tool_note(t, PHASE_DOWN, e)
+    }
+}
+
+-- Called while the button from tool_pointer_down is held.
+task tool_pointer_move(t: int, c: int, e: PointerEvent) -> void {
+    pilot k = hp_get(t, T_KIND)
+    if k == TOOL_PENCIL or k == TOOL_ERASER {
+        brush_tool_move(t, c, e)
+    } else if k == TOOL_EYEDROPPER {
+        eyedropper_pick(c, e)
+    } else if k == TOOL_LINE or k == TOOL_RECTANGLE or k == TOOL_ELLIPSE {
+        shape_redraw(t, c, e)
+    } else if k == TOOL_GRADIENT {
+        gradient_redraw(t, c, e.x, e.y)
+    } else if k == TOOL_MOVE {
+        move_redraw(t, c, e.x, e.y)
+    } else if k == TOOL_SELECT_RECTANGLE or k == TOOL_LASSO or k == TOOL_MAGIC_WAND {
+        select_move(t, e)
+    } else if k == TOOL_TILE_STAMP {
+        stamp_place(t, c, e)
+    } else if k == TOOL_SLICE {
+        if hp_get(t, T_DRAG) != 0 {
+            hp_set(t, T_EX, e.x)
+            hp_set(t, T_EY, e.y)
+        }
+    } else if k == TOOL_CUSTOM {
+        tool_note(t, PHASE_MOVE, e)
+    }
+}
+
+task tool_pointer_up(t: int, c: int, e: PointerEvent) -> void {
+    pilot k = hp_get(t, T_KIND)
+    if k == TOOL_PENCIL or k == TOOL_ERASER {
+        brush_tool_move(t, c, e)
+        tool_commit_stroke(t, c, tool_name(t))
+    } else if k == TOOL_EYEDROPPER {
+        eyedropper_pick(c, e)
+    } else if k == TOOL_LINE or k == TOOL_RECTANGLE or k == TOOL_ELLIPSE {
+        shape_redraw(t, c, e)
+        tool_commit_stroke(t, c, tool_name(t))
+    } else if k == TOOL_GRADIENT {
+        gradient_redraw(t, c, e.x, e.y)
+        tool_commit_stroke(t, c, "Gradient")
+    } else if k == TOOL_MOVE {
+        move_up(t, c, e)
+    } else if k == TOOL_SELECT_RECTANGLE or k == TOOL_LASSO or k == TOOL_MAGIC_WAND {
+        select_up(t, c, e)
+    } else if k == TOOL_TILE_STAMP {
+        stamp_up(t, c, e)
+    } else if k == TOOL_SLICE {
+        if hp_get(t, T_DRAG) != 0 {
+            hp_set(t, T_EX, e.x)
+            hp_set(t, T_EY, e.y)
+        }
+        slice_up(t, c, e)
+    } else if k == TOOL_CUSTOM {
+        tool_note(t, PHASE_UP, e)
+    }
+}
+
+-- Abandons whatever is in progress, leaving the document as it was.
+task tool_cancel(t: int, c: int) -> void {
+    pilot k = hp_get(t, T_KIND)
+    if k == TOOL_MOVE { tool_drop_lifted(t) }
+    if k == TOOL_SELECT_RECTANGLE or k == TOOL_LASSO or k == TOOL_MAGIC_WAND { hp_clear(hp_get(t, T_POINTS)) }
+    if k == TOOL_TILE_STAMP { hp_clear(hp_get(t, T_CELLS)) }
+    if k == TOOL_SLICE { hp_set(t, T_DRAG, 0) }
+    if k == TOOL_CUSTOM {
+        tool_note(t, PHASE_CANCEL, PointerEvent { x: 0, y: 0, button: 0, shift: false, ctrl: false, alt: false })
+    }
+    tool_cancel_stroke(t, c)
+}
