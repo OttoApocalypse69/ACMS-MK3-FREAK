@@ -1,11 +1,13 @@
 -- Port of the tests in acms-core/src/document.rs.
 use std::test::{test_assert, test_assert_int, test_assert_word}
-use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_free, hp_with_capacity}
-use self::geom::{Rect, rect, rect_text, rect_is_empty}
-use self::image::{Image, img_new, img_filled, img_free, img_get, img_set}
-use self::layer::{Slot, slot, slot_eq, layer_id, layer_name, layer_opacity, layer_is_group, layer_visible, walk_len, walk_layer, props_set_image, props_blend, props_locked, props_alpha_lock, props_set_visible}
-use self::sprite::{SE_UNKNOWN_LAYER, SE_SIZE_MISMATCH, sp_err_a, sprite_new, sprite_clone, sprite_free, sprite_equal, sprite_layer, sprite_slot_of, sprite_walk, sprite_cel, sprite_cel_count, sprite_read_region, cel_rect}
-use self::document::{OP_OVERHEAD, doc_new, doc_sprite, doc_begin, doc_end, doc_end_merging, doc_undo, doc_redo, doc_can_undo, doc_can_redo, doc_history_len, doc_history_name, doc_history_cursor, doc_jump_to, doc_revision, doc_history_bytes, doc_set_history_limit, doc_take_damage, doc_add_damage, doc_active_layer, doc_active_frame, doc_set_active_layer, doc_set_active_frame, doc_begin_group, doc_end_group, doc_abort_group, doc_in_group, doc_replay_begin, doc_replay_show, doc_replay_end, doc_layer_props, tx_set_pixels, tx_add_layer, tx_add_frame, tx_update_layer}
+use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_free, hp_clone, hp_with_capacity}
+use self::geom::{Rect, rect, rect_text, rect_is_empty, rect_empty}
+use self::palette::{pal_clone, pal_equal, pal_from_colors, pal_push_ramp}
+use self::compositor::{compose}
+use self::image::{Image, img_new, img_filled, img_free, img_get, img_set, img_equal}
+use self::layer::{Slot, slot, slot_eq, BLEND_NORMAL, BLEND_MULTIPLY, BLEND_SCREEN, BLEND_ADD, SYM_RADIAL, layer_id, layer_name, layer_opacity, layer_blend, layer_locked, layer_alpha_lock, layer_collapsed, layer_child_count, layer_child, layer_ref_rect, layer_has_pixels, layer_is_reference, layer_is_group, layer_visible, walk_len, walk_layer, props_set_image, props_opacity, props_blend, props_locked, props_alpha_lock, props_set_visible, props_set_name, props_clear_image, props_set_ref}
+use self::sprite::{SE_UNKNOWN_LAYER, SE_SIZE_MISMATCH, SE_INVALID_SLOT, SE_NOT_A_GROUP, SE_LAST_LAYER, SE_INTO_ITSELF, SE_LAYER_LOCKED, SE_NOT_AN_IMAGE_LAYER, SE_NOTHING_BELOW, SE_EMPTY_IMAGE, sp_err_a, sprite_layers, sprite_pixel, sprite_palette, sprite_symmetry, sprite_symmetry_count, sprite_fitted, sprite_check_drawable, sprite_new, sprite_clone, sprite_free, sprite_equal, sprite_layer, sprite_slot_of, sprite_walk, sprite_cel, sprite_cel_count, sprite_read_region, cel_rect}
+use self::document::{OP_OVERHEAD, doc_new, doc_sprite, doc_begin, doc_end, doc_end_merging, doc_undo, doc_redo, doc_can_undo, doc_can_redo, doc_history_len, doc_history_name, doc_history_cursor, doc_jump_to, doc_revision, doc_history_bytes, doc_set_history_limit, doc_take_damage, doc_add_damage, doc_active_layer, doc_active_frame, doc_set_active_layer, doc_set_active_frame, doc_begin_group, doc_end_group, doc_abort_group, doc_in_group, doc_replay_begin, doc_replay_show, doc_replay_end, doc_layer_props, doc_set_group_collapsed, doc_set_symmetry, tx_set_pixels, tx_add_layer, tx_add_frame, tx_update_layer, tx_remove_layer, tx_duplicate_layer, tx_move_layer, tx_merge_down, tx_flatten, tx_set_palette, tx_add_reference_layer, tx_resize_canvas, tx_scale_sprite}
 
 pilot RED = 0xFF0000FF
 pilot BLUE = 0x0000FFFF
@@ -73,6 +75,71 @@ task set_opacity(d: int, opacity: int) -> void {
     pilot props = doc_layer_props(d, L1)
     props_set_image(props, opacity, props_blend(props), props_locked(props), props_alpha_lock(props))
     doc_end_merging(d, "Layer Opacity", 7, tx_update_layer(d, L1, props))
+}
+
+-- check_undo_redo, in two halves around the edit: cu_begin opens the transaction and
+-- remembers the sprite; cu_end closes it as "Edit" and checks that it was exactly one
+-- step that undo takes back and redo brings back exactly. Gives back the edit's result.
+task cu_begin(d: int) -> int {
+    pilot saved = hp_new(2, 0)
+    hp_set(saved, 0, sprite_clone(doc_sprite(d)))
+    hp_set(saved, 1, doc_history_len(d))
+    doc_begin(d)
+    give back saved
+}
+
+task cu_end(d: int, saved: int, label: word, r: int) -> int {
+    pilot outcome = doc_end(d, "Edit", r)
+    test_assert("{label}: edit ok", outcome >= 0)
+    pilot before = hp_get(saved, 0)
+    pilot after = sprite_clone(doc_sprite(d))
+    test_assert("{label}: the edit changed something", not sprite_equal(before, after))
+    test_assert_int("{label}: one undo step", hp_get(saved, 1) + 1, doc_history_len(d))
+    test_assert("{label}: undo", doc_undo(d))
+    test_assert("{label}: undo restores", sprite_equal(doc_sprite(d), before))
+    test_assert("{label}: redo", doc_redo(d))
+    test_assert("{label}: redo restores", sprite_equal(doc_sprite(d), after))
+    sprite_free(before)
+    sprite_free(after)
+    hp_free(saved)
+    give back outcome
+}
+
+-- One transaction around a single edit result.
+task add_layer(d: int, at: Slot, name: word, group: bool) -> int {
+    doc_begin(d)
+    give back doc_end(d, "Add", tx_add_layer(d, at, name, group))
+}
+
+task lock(d: int, id: int) -> void {
+    doc_begin(d)
+    pilot props = doc_layer_props(d, id)
+    props_set_image(props, props_opacity(props), props_blend(props), true, props_alpha_lock(props))
+    doc_end(d, "Lock", tx_update_layer(d, id, props))
+}
+
+task set_image_props(d: int, id: int, opacity: int, mode: int) -> void {
+    doc_begin(d)
+    pilot props = doc_layer_props(d, id)
+    props_set_image(props, opacity, mode, false, false)
+    doc_end(d, "Props", tx_update_layer(d, id, props))
+}
+
+task hide(d: int, id: int) -> void {
+    doc_begin(d)
+    pilot props = doc_layer_props(d, id)
+    props_set_visible(props, false)
+    doc_end(d, "Hide", tx_update_layer(d, id, props))
+}
+
+task pixel(d: int, layer: int, frame: int, x: int, y: int) -> int {
+    give back sprite_pixel(doc_sprite(d), layer, frame, x, y)
+}
+
+task looks_same(label: word, d: int, look: Image) -> void {
+    pilot now = compose(doc_sprite(d), 0)
+    test_assert(label, img_equal(now, look))
+    img_free(now)
 }
 
 task replaying_shows_every_state_and_puts_everything_back() -> void {
@@ -373,6 +440,496 @@ task damage_accumulates_until_taken() -> void {
     check_rect("clipped", rect(0, 0, 16, 16), doc_take_damage(d))
 }
 
+task adding_layers_and_groups() -> void {
+    pilot d = document()
+    pilot mut cu = cu_begin(d)
+    pilot layer = cu_end(d, cu, "add layer", tx_add_layer(d, top(1), "Ink", false))
+    cu = cu_begin(d)
+    pilot group = cu_end(d, cu, "add group", tx_add_layer(d, top(2), "Folder", true))
+    cu = cu_begin(d)
+    pilot inner = cu_end(d, cu, "add inside", tx_add_layer(d, slot(group, 0), "Inside", false))
+    test_assert_word("order", "1,{layer},{group},{inner}", order(d))
+    test_assert_word("name", "Ink", layer_name(sprite_layer(doc_sprite(d), layer)))
+    test_assert("is group", layer_is_group(sprite_layer(doc_sprite(d), group)))
+    test_assert("slot", slot_eq(slot(group, 0), sprite_slot_of(doc_sprite(d), inner)))
+    -- Places that do not exist are refused.
+    test_assert_int("slot 9", -SE_INVALID_SLOT, add_layer(d, top(9), "X", false))
+    test_assert_int("slot 9 index", 9, sp_err_a)
+    test_assert_int("not a group", -SE_NOT_A_GROUP, add_layer(d, slot(layer, 0), "X", false))
+    test_assert_int("not a group id", layer, sp_err_a)
+    test_assert_int("unknown", -SE_UNKNOWN_LAYER, add_layer(d, slot(77, 0), "X", false))
+    test_assert_int("unknown id", 77, sp_err_a)
+}
+
+task layer_ids_are_never_reused() -> void {
+    pilot d = document()
+    pilot first = add_layer(d, top(1), "A", false)
+    doc_undo(d)
+    pilot second = add_layer(d, top(1), "B", false)
+    test_assert("new id", first != second)
+}
+
+task deleting_a_layer_takes_its_pixels_and_undo_brings_them_back() -> void {
+    pilot d = document()
+    pilot upper = add_layer(d, top(1), "Upper", false)
+    paint_on(d, upper, "Paint", rect(3, 3, 2, 2), BLUE)
+    paint(d, "Paint", rect(0, 0, 2, 2), RED)
+    doc_take_damage(d)
+    pilot cu = cu_begin(d)
+    cu_end(d, cu, "remove", tx_remove_layer(d, upper))
+    test_assert_word("only 1", "1", order(d))
+    test_assert("no cel", sprite_cel(doc_sprite(d), upper, 0) == 0)
+    -- Removing it changed how its area looks.
+    check_rect("removed damage", rect(3, 3, 2, 2), doc_take_damage(d))
+    doc_undo(d)
+    test_assert_int("back", BLUE, pixel(d, upper, 0, 4, 4))
+}
+
+task the_last_layer_cannot_be_deleted() -> void {
+    pilot d = document()
+    doc_begin(d)
+    test_assert_int("last", -SE_LAST_LAYER, doc_end(d, "Delete", tx_remove_layer(d, L1)))
+    -- With a second layer either may go, but not both.
+    pilot other = add_layer(d, top(1), "B", false)
+    doc_begin(d)
+    test_assert_int("first goes", 0, doc_end(d, "Delete", tx_remove_layer(d, L1)))
+    doc_begin(d)
+    test_assert_int("second stays", -SE_LAST_LAYER, doc_end(d, "Delete", tx_remove_layer(d, other)))
+    doc_begin(d)
+    test_assert_int("unknown", -SE_UNKNOWN_LAYER, doc_end(d, "Delete", tx_remove_layer(d, 50)))
+    test_assert_int("unknown 50", 50, sp_err_a)
+}
+
+task deleting_a_group_deletes_everything_in_it() -> void {
+    pilot d = document()
+    pilot group = add_layer(d, top(1), "G", true)
+    pilot inner = add_layer(d, slot(group, 0), "In", false)
+    paint_on(d, inner, "Paint", rect(5, 5, 1, 1), BLUE)
+    pilot cu = cu_begin(d)
+    cu_end(d, cu, "remove group", tx_remove_layer(d, group))
+    test_assert_word("only 1", "1", order(d))
+    test_assert_int("no cels", 0, sprite_cel_count(doc_sprite(d)))
+    doc_undo(d)
+    test_assert_int("inner back", BLUE, pixel(d, inner, 0, 5, 5))
+}
+
+task duplicating_copies_pixels_and_properties_under_new_ids() -> void {
+    pilot d = document()
+    paint(d, "Paint", rect(1, 1, 2, 2), RED)
+    set_image_props(d, L1, 90, BLEND_SCREEN)
+    pilot cu = cu_begin(d)
+    pilot twin = cu_end(d, cu, "duplicate", tx_duplicate_layer(d, L1))
+    test_assert("new id", twin != L1)
+    test_assert_word("order", "1,{twin}", order(d))
+    pilot original = sprite_layer(doc_sprite(d), L1)
+    pilot duplicate = sprite_layer(doc_sprite(d), twin)
+    test_assert_word("name", "Layer 1 copy", layer_name(duplicate))
+    test_assert_int("opacity", layer_opacity(original), layer_opacity(duplicate))
+    test_assert_int("blend", layer_blend(original), layer_blend(duplicate))
+    test_assert_int("pixel", RED, pixel(d, twin, 0, 2, 2))
+    -- The copy is independent: painting on it leaves the original alone.
+    paint_on(d, twin, "Paint", rect(1, 1, 1, 1), BLUE)
+    test_assert_int("original", RED, pixel(d, L1, 0, 1, 1))
+    test_assert_int("copy", BLUE, pixel(d, twin, 0, 1, 1))
+}
+
+task duplicating_a_group_copies_its_whole_content() -> void {
+    pilot d = document()
+    pilot group = add_layer(d, top(1), "G", true)
+    pilot inner = add_layer(d, slot(group, 0), "In", false)
+    paint_on(d, inner, "Paint", rect(5, 5, 1, 1), BLUE)
+    pilot cu = cu_begin(d)
+    pilot twin = cu_end(d, cu, "duplicate group", tx_duplicate_layer(d, group))
+    pilot copied = sprite_layer(doc_sprite(d), twin)
+    test_assert_int("one child", 1, layer_child_count(copied))
+    pilot copied_inner = layer_id(layer_child(copied, 0))
+    test_assert("new inner id", copied_inner != inner)
+    test_assert_int("inner pixel", BLUE, pixel(d, copied_inner, 0, 5, 5))
+    test_assert("slot 2", slot_eq(top(2), sprite_slot_of(doc_sprite(d), twin)))
+}
+
+task try_move(d: int, id: int, to: Slot) -> int {
+    doc_begin(d)
+    give back doc_end(d, "Move", tx_move_layer(d, id, to))
+}
+
+task moving_layers_around_the_tree() -> void {
+    pilot d = document()
+    pilot a = add_layer(d, top(1), "A", false)
+    pilot group = add_layer(d, top(2), "G", true)
+    pilot b = add_layer(d, slot(group, 0), "B", false)
+    test_assert_word("start", "1,{a},{group},{b}", order(d))
+    -- Reorder at the top level.
+    pilot mut cu = cu_begin(d)
+    cu_end(d, cu, "reorder", tx_move_layer(d, a, top(0)))
+    test_assert_word("reordered", "{a},1,{group},{b}", order(d))
+    -- Into a group.
+    cu = cu_begin(d)
+    cu_end(d, cu, "into", tx_move_layer(d, L1, slot(group, 1)))
+    test_assert_word("into", "{a},{group},{b},1", order(d))
+    -- Out of it again.
+    cu = cu_begin(d)
+    cu_end(d, cu, "out", tx_move_layer(d, b, top(2)))
+    test_assert_word("out", "{a},{group},1,{b}", order(d))
+    -- Moving to where it already is changes nothing and leaves no undo step.
+    pilot steps = doc_history_len(d)
+    try_move(d, b, top(2))
+    test_assert_int("no step", steps, doc_history_len(d))
+    test_assert_int("into itself", -SE_INTO_ITSELF, try_move(d, group, slot(group, 0)))
+    test_assert_int("slot 3", -SE_INVALID_SLOT, try_move(d, a, top(3)))
+    test_assert_int("slot 3 index", 3, sp_err_a)
+    test_assert_int("not a group", -SE_NOT_A_GROUP, try_move(d, a, slot(b, 0)))
+    -- The last valid index is one less when the layer is already in that list.
+    test_assert("last index", try_move(d, a, top(2)) >= 0)
+}
+
+task a_group_cannot_be_moved_deeper_into_itself() -> void {
+    pilot d = document()
+    pilot outer = add_layer(d, top(1), "Outer", true)
+    pilot inner = add_layer(d, slot(outer, 0), "Inner", true)
+    test_assert_int("deeper", -SE_INTO_ITSELF, try_move(d, outer, slot(inner, 0)))
+}
+
+task property_changes_undo_and_groups_keep_no_image_properties() -> void {
+    pilot d = document()
+    pilot mut cu = cu_begin(d)
+    pilot mut props = doc_layer_props(d, L1)
+    props_set_name(props, "Sky")
+    cu_end(d, cu, "name", tx_update_layer(d, L1, props))
+    cu = cu_begin(d)
+    props = doc_layer_props(d, L1)
+    props_set_visible(props, false)
+    cu_end(d, cu, "visible", tx_update_layer(d, L1, props))
+    cu = cu_begin(d)
+    props = doc_layer_props(d, L1)
+    props_set_image(props, 128, BLEND_ADD, true, true)
+    cu_end(d, cu, "image", tx_update_layer(d, L1, props))
+    pilot layer = sprite_layer(doc_sprite(d), L1)
+    test_assert_word("Sky", "Sky", layer_name(layer))
+    test_assert("hidden", not layer_visible(layer))
+    test_assert_int("opacity", 128, layer_opacity(layer))
+    test_assert_int("blend", BLEND_ADD, layer_blend(layer))
+    test_assert("locked", layer_locked(layer))
+    test_assert("alpha lock", layer_alpha_lock(layer))
+    -- Setting the same value again is not a change.
+    pilot steps = doc_history_len(d)
+    hide(d, L1)
+    test_assert_int("same", steps, doc_history_len(d))
+    -- An image layer cannot lose its image properties, a group cannot gain them.
+    doc_begin(d)
+    props = doc_layer_props(d, L1)
+    props_clear_image(props)
+    doc_end(d, "Odd", tx_update_layer(d, L1, props))
+    test_assert_int("kept opacity", 128, layer_opacity(sprite_layer(doc_sprite(d), L1)))
+    pilot group = add_layer(d, top(1), "G", true)
+    doc_begin(d)
+    props = doc_layer_props(d, group)
+    props_set_image(props, 255, BLEND_NORMAL, false, false)
+    test_assert_int("group odd", 0, doc_end(d, "Odd", tx_update_layer(d, group, props)))
+    test_assert("still group", layer_is_group(sprite_layer(doc_sprite(d), group)))
+}
+
+task set_opacity_merging(d: int, opacity: int, merge: int) -> void {
+    doc_begin(d)
+    pilot props = doc_layer_props(d, L1)
+    props_set_image(props, opacity, props_blend(props), props_locked(props), props_alpha_lock(props))
+    doc_end_merging(d, "Layer Opacity", merge, tx_update_layer(d, L1, props))
+}
+
+task a_dragged_value_is_one_undo_step() -> void {
+    pilot d = document()
+    pilot original = sprite_clone(doc_sprite(d))
+    -- One drag: many values, one token.
+    pilot revision = doc_revision(d)
+    for each value in [240, 200, 150, 90] { set_opacity_merging(d, value, 1) }
+    test_assert_word("one step", "Layer Opacity", history(d))
+    test_assert_int("90", 90, opacity_of(d))
+    test_assert("revision moved", doc_revision(d) != revision)
+    -- A second drag is a second step.
+    set_opacity_merging(d, 60, 2)
+    set_opacity_merging(d, 30, 2)
+    test_assert_int("two steps", 2, doc_history_len(d))
+    doc_undo(d)
+    test_assert_int("back to 90", 90, opacity_of(d))
+    doc_undo(d)
+    same("original", d, original)
+    doc_redo(d)
+    test_assert_int("redo 90", 90, opacity_of(d))
+    doc_redo(d)
+    test_assert_int("redo 30", 30, opacity_of(d))
+    -- Without a token nothing merges, and an undo in between ends a drag.
+    set_opacity_merging(d, 20, -1)
+    set_opacity_merging(d, 10, -1)
+    test_assert_int("four steps", 4, doc_history_len(d))
+    doc_undo(d)
+    set_opacity_merging(d, 5, 2)
+    test_assert_int("still four", 4, doc_history_len(d))
+}
+
+task only_property_changes_merge() -> void {
+    pilot d = document()
+    pilot red = img_filled(1, 1, RED)
+    -- Two strokes with the same token stay two steps.
+    for each x in 0..2 {
+        doc_begin(d)
+        doc_end_merging(d, "Dot", 7, tx_set_pixels(d, L1, 0, rect(x, 0, 1, 1), red))
+    }
+    test_assert_int("two", 2, doc_history_len(d))
+}
+
+task a_locked_layer_refuses_pixels() -> void {
+    pilot d = document()
+    lock(d, L1)
+    pilot red = img_filled(1, 1, RED)
+    doc_begin(d)
+    test_assert_int("locked", -SE_LAYER_LOCKED, doc_end(d, "Paint", tx_set_pixels(d, L1, 0, rect(0, 0, 1, 1), red)))
+    test_assert_int("locked 1", 1, sp_err_a)
+    pilot group = add_layer(d, top(1), "G", true)
+    doc_begin(d)
+    test_assert_int("group", -SE_NOT_AN_IMAGE_LAYER, doc_end(d, "Paint", tx_set_pixels(d, group, 0, rect(0, 0, 1, 1), red)))
+    test_assert_int("group id", group, sp_err_a)
+}
+
+task merging_down_keeps_the_look_and_removes_the_upper_layer() -> void {
+    pilot d = document()
+    paint(d, "Paint", rect(0, 0, 4, 1), RED)
+    pilot upper = add_layer(d, top(1), "Upper", false)
+    paint_on(d, upper, "Paint", rect(2, 0, 4, 1), 0x0000FF80)
+    pilot look = compose(doc_sprite(d), 0)
+    pilot cu = cu_begin(d)
+    pilot below = cu_end(d, cu, "merge", tx_merge_down(d, upper))
+    test_assert_int("below", L1, below)
+    test_assert_word("only 1", "1", order(d))
+    looks_same("same look", d, look)
+    test_assert_int("red", RED, pixel(d, L1, 0, 0, 0))
+    test_assert_int("blue", 0x0000FF80, pixel(d, L1, 0, 5, 0))
+}
+
+task merging_down_applies_opacity_and_blend_mode() -> void {
+    pilot d = document()
+    paint(d, "Paint", rect(0, 0, 2, 1), 0xC86432FF)
+    pilot upper = add_layer(d, top(1), "Upper", false)
+    paint_on(d, upper, "Paint", rect(0, 0, 2, 1), 0x808080FF)
+    set_image_props(d, upper, 128, BLEND_MULTIPLY)
+    pilot look = compose(doc_sprite(d), 0)
+    doc_begin(d)
+    doc_end(d, "Merge", tx_merge_down(d, upper))
+    looks_same("same look", d, look)
+    test_assert("changed", pixel(d, L1, 0, 0, 0) != 0xC86432FF)
+}
+
+task merge(d: int, id: int) -> int {
+    doc_begin(d)
+    give back doc_end(d, "Merge", tx_merge_down(d, id))
+}
+
+task merging_down_needs_an_unlocked_image_layer_right_below() -> void {
+    pilot d = document()
+    test_assert_int("bottom", -SE_NOTHING_BELOW, merge(d, L1))
+    pilot group = add_layer(d, top(1), "G", true)
+    pilot upper = add_layer(d, top(2), "Upper", false)
+    test_assert_int("group below", -SE_NOTHING_BELOW, merge(d, upper))
+    test_assert_int("group itself", -SE_NOT_AN_IMAGE_LAYER, merge(d, group))
+    -- Onto a locked layer: refused, and nothing is left half done.
+    try_move(d, upper, top(1))
+    paint_on(d, upper, "Paint", rect(0, 0, 1, 1), RED)
+    lock(d, L1)
+    pilot before = sprite_clone(doc_sprite(d))
+    test_assert_int("locked below", -SE_LAYER_LOCKED, merge(d, upper))
+    test_assert_int("locked 1", 1, sp_err_a)
+    same("untouched", d, before)
+}
+
+task flattening_leaves_one_layer_that_looks_the_same() -> void {
+    pilot d = document()
+    paint(d, "Paint", rect(0, 0, 6, 6), RED)
+    pilot group = add_layer(d, top(1), "G", true)
+    pilot inner = add_layer(d, slot(group, 0), "In", false)
+    paint_on(d, inner, "Paint", rect(3, 3, 6, 6), 0x0000FF64)
+    pilot hidden = add_layer(d, top(2), "Hidden", false)
+    paint_on(d, hidden, "Paint", rect(0, 0, 16, 16), WHITE)
+    hide(d, hidden)
+    pilot look = compose(doc_sprite(d), 0)
+    pilot cu = cu_begin(d)
+    pilot flat = cu_end(d, cu, "flatten", tx_flatten(d))
+    test_assert_word("only flat", "{flat}", order(d))
+    test_assert_word("name", "Flattened", layer_name(sprite_layer(doc_sprite(d), flat)))
+    looks_same("same look", d, look)
+    test_assert_int("one cel", 1, sprite_cel_count(doc_sprite(d)))
+    check_rect("cel", rect(0, 0, 9, 9), cel_rect(sprite_cel(doc_sprite(d), flat, 0)))
+}
+
+task the_active_layer_follows_what_exists() -> void {
+    pilot d = document()
+    test_assert_int("L1", L1, doc_active_layer(d))
+    pilot upper = add_layer(d, top(1), "Upper", false)
+    test_assert_int("still L1", L1, doc_active_layer(d))
+    test_assert("select upper", doc_set_active_layer(d, upper))
+    test_assert("no 99", not doc_set_active_layer(d, 99))
+    test_assert_int("upper", upper, doc_active_layer(d))
+    -- Undoing the layer's creation moves the selection to one that exists.
+    doc_undo(d)
+    test_assert_int("back to L1", L1, doc_active_layer(d))
+    doc_redo(d)
+    doc_set_active_layer(d, upper)
+    doc_begin(d)
+    doc_end(d, "Delete", tx_remove_layer(d, upper))
+    test_assert_int("L1 again", L1, doc_active_layer(d))
+    doc_begin(d)
+    pilot flat = doc_end(d, "Flatten", tx_flatten(d))
+    test_assert_int("flat", flat, doc_active_layer(d))
+}
+
+task collapsing_a_group_is_not_an_undo_step() -> void {
+    pilot d = document()
+    pilot group = add_layer(d, top(1), "G", true)
+    pilot steps = doc_history_len(d)
+    pilot revision = doc_revision(d)
+    test_assert("collapse", doc_set_group_collapsed(d, group, true))
+    test_assert("collapsed", layer_collapsed(sprite_layer(doc_sprite(d), group)))
+    test_assert("not a group", not doc_set_group_collapsed(d, L1, true))
+    test_assert_int("steps", steps, doc_history_len(d))
+    test_assert_int("revision", revision, doc_revision(d))
+}
+
+task palette_changes_are_undo_steps() -> void {
+    pilot d = document()
+    pilot original = pal_clone(sprite_palette(doc_sprite(d)))
+    pilot colors = hp_with_capacity(2)
+    hp_push(colors, RED)
+    hp_push(colors, BLUE)
+    pilot fresh = pal_from_colors(colors)
+    pal_push_ramp(fresh, hp_clone(colors))
+    doc_begin(d)
+    doc_end(d, "Palette", tx_set_palette(d, pal_clone(fresh)))
+    test_assert("new palette", pal_equal(sprite_palette(doc_sprite(d)), fresh))
+    test_assert_word("one step", "Palette", history(d))
+    -- Nothing is redrawn for a palette change.
+    test_assert("no damage", rect_is_empty(doc_take_damage(d)))
+    doc_undo(d)
+    test_assert("original", pal_equal(sprite_palette(doc_sprite(d)), original))
+    doc_redo(d)
+    test_assert("new again", pal_equal(sprite_palette(doc_sprite(d)), fresh))
+    -- Setting the palette it already has is not a step.
+    doc_begin(d)
+    doc_end(d, "Palette", tx_set_palette(d, pal_clone(fresh)))
+    test_assert_int("still one", 1, doc_history_len(d))
+}
+
+task symmetry_is_a_setting_not_an_undo_step() -> void {
+    pilot d = document()
+    pilot revision = doc_revision(d)
+    doc_set_symmetry(d, SYM_RADIAL, 6)
+    test_assert_int("radial", SYM_RADIAL, sprite_symmetry(doc_sprite(d)))
+    test_assert_int("six", 6, sprite_symmetry_count(doc_sprite(d)))
+    test_assert_int("revision", revision, doc_revision(d))
+    test_assert("no undo", not doc_can_undo(d))
+    -- Undoing something else leaves it alone.
+    paint(d, "Paint", rect(0, 0, 2, 2), RED)
+    doc_undo(d)
+    test_assert_int("still radial", SYM_RADIAL, sprite_symmetry(doc_sprite(d)))
+    test_assert_int("still six", 6, sprite_symmetry_count(doc_sprite(d)))
+}
+
+-- A 32x16 reference picture on top of a 16x16 document. Gives back the layer's id.
+task with_reference(d: int) -> int {
+    doc_begin(d)
+    give back doc_end(d, "Reference", tx_add_reference_layer(d, top(1), "Photo", img_filled(32, 16, BLUE)))
+}
+
+task reference_rect(d: int, id: int) -> Rect {
+    give back layer_ref_rect(sprite_layer(doc_sprite(d), id))
+}
+
+task a_reference_layer_is_fitted_shown_and_never_part_of_the_picture() -> void {
+    pilot d = document()
+    paint(d, "Paint", rect(0, 0, 2, 2), RED)
+    pilot before = sprite_clone(doc_sprite(d))
+    pilot flat = compose(doc_sprite(d), 0)
+    pilot id = with_reference(d)
+    pilot layer = sprite_layer(doc_sprite(d), id)
+    test_assert("reference shown", layer_is_reference(layer) and layer_visible(layer))
+    test_assert_int("opacity 128", 128, layer_opacity(layer))
+    -- Twice as wide as high: full width, half the height, in the middle.
+    check_rect("fitted", rect(0, 4, 16, 8), reference_rect(d, id))
+    looks_same("not in the picture", d, flat)
+    -- It has no pixels to draw on, select or merge.
+    test_assert_int("not drawable", SE_NOT_AN_IMAGE_LAYER, sprite_check_drawable(doc_sprite(d), id, 0))
+    test_assert_int("no merge", -SE_NOT_AN_IMAGE_LAYER, merge(d, id))
+    pilot upper = add_layer(d, top(2), "Upper", false)
+    test_assert_int("nothing below", -SE_NOTHING_BELOW, merge(d, upper))
+    doc_undo(d)
+    doc_undo(d)
+    same("before", d, before)
+    doc_redo(d)
+    test_assert("back", sprite_layer(doc_sprite(d), id) > 0)
+    doc_begin(d)
+    test_assert_int("empty image", -SE_EMPTY_IMAGE, doc_end(d, "Reference", tx_add_reference_layer(d, top(0), "Nothing", img_new(0, 0))))
+}
+
+task reference_properties_change_like_any_layer_property() -> void {
+    pilot d = document()
+    pilot id = with_reference(d)
+    pilot before = sprite_clone(doc_sprite(d))
+    doc_begin(d)
+    pilot props = doc_layer_props(d, id)
+    props_set_visible(props, false)
+    props_set_ref(props, 40, rect(1, 1, 4, 2))
+    -- A reference layer has no image properties to set.
+    props_set_image(props, 255, BLEND_NORMAL, false, false)
+    doc_end(d, "Opacity", tx_update_layer(d, id, props))
+    pilot layer = sprite_layer(doc_sprite(d), id)
+    test_assert("hidden, no image", not layer_visible(layer) and not layer_has_pixels(layer))
+    test_assert_int("opacity 40", 40, layer_opacity(layer))
+    check_rect("moved", rect(1, 1, 4, 2), reference_rect(d, id))
+    doc_undo(d)
+    same("before", d, before)
+    -- And an image layer cannot be given reference properties.
+    doc_begin(d)
+    pilot image_props = doc_layer_props(d, L1)
+    props_set_ref(image_props, 1, rect_empty())
+    doc_end(d, "Props", tx_update_layer(d, L1, image_props))
+    test_assert("still image", not layer_is_reference(sprite_layer(doc_sprite(d), L1)))
+    test_assert_int("opacity kept", 255, layer_opacity(sprite_layer(doc_sprite(d), L1)))
+}
+
+task a_reference_follows_the_canvas_and_survives_flattening() -> void {
+    pilot d = document()
+    paint(d, "Paint", rect(0, 0, 2, 2), RED)
+    pilot id = with_reference(d)
+    pilot before = sprite_clone(doc_sprite(d))
+    doc_begin(d)
+    doc_end(d, "Resize", tx_resize_canvas(d, 20, 20, 2, 3))
+    check_rect("resized", rect(2, 7, 16, 8), reference_rect(d, id))
+    doc_undo(d)
+    same("resize undone", d, before)
+    doc_begin(d)
+    doc_end(d, "Scale", tx_scale_sprite(d, 32, 48))
+    check_rect("scaled", rect(0, 12, 32, 24), reference_rect(d, id))
+    doc_undo(d)
+    same("scale undone", d, before)
+    doc_begin(d)
+    pilot twin = doc_end(d, "Copy", tx_duplicate_layer(d, id))
+    check_rect("copy", reference_rect(d, id), reference_rect(d, twin))
+    doc_begin(d)
+    pilot flat = doc_end(d, "Flatten", tx_flatten(d))
+    pilot layers = sprite_layers(doc_sprite(d))
+    test_assert_int("three left", 3, hp_len(layers))
+    test_assert_int("flat first", flat, layer_id(hp_get(layers, 0)))
+    test_assert_int("reference", id, layer_id(hp_get(layers, 1)))
+    test_assert_int("copy", twin, layer_id(hp_get(layers, 2)))
+    test_assert("kinds", not layer_is_reference(hp_get(layers, 0)) and layer_is_reference(hp_get(layers, 1)) and layer_is_reference(hp_get(layers, 2)))
+    test_assert_int("active flat", flat, doc_active_layer(d))
+}
+
+task pictures_are_fitted_inside_the_canvas() -> void {
+    pilot s = sprite_new(8, 8)
+    check_rect("wide", rect(0, 2, 8, 4), sprite_fitted(s, 16, 8))
+    check_rect("tall", rect(3, 0, 2, 8), sprite_fitted(s, 4, 16))
+    check_rect("small", rect(0, 0, 8, 8), sprite_fitted(s, 2, 2))
+    check_rect("thin", rect(0, 3, 8, 1), sprite_fitted(s, 1000, 1))
+}
+
 task main() {
     replaying_shows_every_state_and_puts_everything_back()
     a_group_folds_its_steps_into_one()
@@ -390,4 +947,29 @@ task main() {
     revision_follows_the_state()
     the_history_limit_drops_the_oldest_steps()
     damage_accumulates_until_taken()
+    adding_layers_and_groups()
+    layer_ids_are_never_reused()
+    deleting_a_layer_takes_its_pixels_and_undo_brings_them_back()
+    the_last_layer_cannot_be_deleted()
+    deleting_a_group_deletes_everything_in_it()
+    duplicating_copies_pixels_and_properties_under_new_ids()
+    duplicating_a_group_copies_its_whole_content()
+    moving_layers_around_the_tree()
+    a_group_cannot_be_moved_deeper_into_itself()
+    property_changes_undo_and_groups_keep_no_image_properties()
+    a_dragged_value_is_one_undo_step()
+    only_property_changes_merge()
+    a_locked_layer_refuses_pixels()
+    merging_down_keeps_the_look_and_removes_the_upper_layer()
+    merging_down_applies_opacity_and_blend_mode()
+    merging_down_needs_an_unlocked_image_layer_right_below()
+    flattening_leaves_one_layer_that_looks_the_same()
+    the_active_layer_follows_what_exists()
+    collapsing_a_group_is_not_an_undo_step()
+    palette_changes_are_undo_steps()
+    symmetry_is_a_setting_not_an_undo_step()
+    a_reference_layer_is_fitted_shown_and_never_part_of_the_picture()
+    reference_properties_change_like_any_layer_property()
+    a_reference_follows_the_canvas_and_survives_flattening()
+    pictures_are_fitted_inside_the_canvas()
 }
