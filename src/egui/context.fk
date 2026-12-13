@@ -1,0 +1,560 @@
+-- acms::context: the state egui's Context keeps between and during passes.
+--
+--   * ids: Id hashing (Id::new / Id::with). Ids only key memory, so any good 64-bit mix
+--     works; they need not equal egui's ahash values.
+--   * memory: per-id records (egui's IdTypeMap), in md_d. A record is found by its key
+--     (an id mixed with a type tag) and has a fixed number of slots.
+--   * layers: LayerId (order, id) and the area order they paint in.
+--   * paint lists: every shape a pass adds is a record in acms::shapes' sh_d; en_* keep
+--     which layer each belongs to, in the order they were added. A placeholder (Shape::Noop)
+--     is an entry with no record until painter_set fills it. ctx_end_pass puts the records
+--     in paint order (GraphicLayers::drain).
+--   * widgets: the WidgetRects of this pass and the last one, for interaction.
+--   * input: the RawInput of this pass.
+use self::emath::{ERect, rect, inf}
+use self::shapes::{sh_d, sh_reset}
+
+-- Order.
+pilot ORDER_BACKGROUND = 0
+pilot ORDER_MIDDLE = 1
+pilot ORDER_FOREGROUND = 2
+pilot ORDER_TOOLTIP = 3
+pilot ORDER_DEBUG = 4
+
+-- Sense flags.
+pilot SENSE_HOVER = 0
+pilot SENSE_CLICK = 1
+pilot SENSE_DRAG = 2
+pilot SENSE_FOCUSABLE = 4
+
+-- ---------------------------------------------------------------------------
+-- Ids.
+
+pilot ID_MUL = 0x1E3779B97F4A7C15
+pilot ID_MUL2 = 0x3F58476D1CE4E5B9
+
+task id_mix(x: int) -> int {
+    pilot mut z = x.wrapping_mul(ID_MUL)
+    z = z ^ z.shr_logical(31)
+    z = z.wrapping_mul(ID_MUL2)
+    z = z ^ z.shr_logical(29)
+    give back z
+}
+
+-- Id::new for an integer source.
+task id_new(x: int) -> int {
+    give back id_mix(x.wrapping_add(0x2545F4914F6CDD1D))
+}
+
+-- Id::with(salt).
+task id_with(id: int, salt: int) -> int {
+    give back id_mix(id.wrapping_mul(31).wrapping_add(salt).wrapping_add(0x0123456789ABCDEF))
+}
+
+-- The hash of a text salt (FNV-1a, then mixed).
+task id_word(w: word) -> int {
+    pilot mut h = 0x0BF29CE484222325
+    for each i in 0..w.byte_length() {
+        h = (h ^ w.byte_at(i)).wrapping_mul(0x100000001B3)
+    }
+    give back id_mix(h)
+}
+
+task id_with_word(id: int, w: word) -> int {
+    give back id_with(id, id_word(w))
+}
+
+-- ---------------------------------------------------------------------------
+-- Memory: an open-addressing table from keys to record starts in md_d.
+
+pilot mut mk_keys: List<int> = [0]
+pilot mut mk_vals: List<int> = [0]
+pilot mut mk_used = 0
+pilot mut md_d: List<num> = [0.0]
+pilot mut mem_ready = false
+
+pilot MK_EMPTY = 0
+pilot MK_DEAD = -1
+
+task mem_init() -> void {
+    if mem_ready { give back }
+    mem_ready = true
+    mk_keys.clear()
+    mk_vals.clear()
+    for each i in 0..1024 {
+        mk_keys.push(MK_EMPTY)
+        mk_vals.push(-1)
+    }
+    mk_used = 0
+    md_d.clear()
+}
+
+task mem_key(k: int) -> int {
+    -- 0 marks an empty slot.
+    if k == MK_EMPTY or k == MK_DEAD { give back 7 }
+    give back k
+}
+
+task mem_slot(k: int) -> int {
+    pilot n = mk_keys.length()
+    pilot mut i = (k ^ k.shr_logical(17)) & (n - 1)
+    pilot mut first_dead = -1
+    pilot mut searching = true
+    while searching {
+        pilot cur = mk_keys[i]
+        if cur == k { give back i }
+        if cur == MK_EMPTY {
+            searching = false
+        } else {
+            if cur == MK_DEAD and first_dead < 0 { first_dead = i }
+            i = (i + 1) & (n - 1)
+        }
+    }
+    if first_dead >= 0 { give back 0 - first_dead - 2 }
+    give back 0 - i - 2
+}
+
+-- The record of key k (in md_d), or -1.
+task mem_find(key: int) -> int {
+    mem_init()
+    pilot k = mem_key(key)
+    pilot s = mem_slot(k)
+    if s < 0 { give back -1 }
+    give back mk_vals[s]
+}
+
+task mem_grow() -> void {
+    -- Lists are references: copy the old table before clearing it.
+    pilot mut old_k: List<int> = []
+    pilot mut old_v: List<int> = []
+    for each i in 0..mk_keys.length() {
+        old_k.push(mk_keys[i])
+        old_v.push(mk_vals[i])
+    }
+    pilot n = old_k.length() * 2
+    mk_keys.clear()
+    mk_vals.clear()
+    for each i in 0..n {
+        mk_keys.push(MK_EMPTY)
+        mk_vals.push(-1)
+    }
+    mk_used = 0
+    for each i in 0..old_k.length() {
+        pilot k = old_k[i]
+        if k != MK_EMPTY and k != MK_DEAD {
+            pilot s = 0 - mem_slot(k) - 2
+            mk_keys[s] = k
+            mk_vals[s] = old_v[i]
+            mk_used = mk_used + 1
+        }
+    }
+}
+
+-- The record of key k, made with n zero slots if it is not there yet.
+task mem_get_or_insert(key: int, n: int) -> int {
+    mem_init()
+    pilot k = mem_key(key)
+    pilot s = mem_slot(k)
+    if s >= 0 { give back mk_vals[s] }
+    if (mk_used + 1) * 2 > mk_keys.length() {
+        mem_grow()
+        give back mem_get_or_insert(key, n)
+    }
+    pilot slot = 0 - s - 2
+    pilot at = md_d.length()
+    for each i in 0..n { md_d.push(0.0) }
+    mk_keys[slot] = k
+    mk_vals[slot] = at
+    mk_used = mk_used + 1
+    give back at
+}
+
+task mem_remove(key: int) -> void {
+    mem_init()
+    pilot k = mem_key(key)
+    pilot s = mem_slot(k)
+    if s >= 0 {
+        mk_keys[s] = MK_DEAD
+        mk_vals[s] = -1
+    }
+}
+
+-- ---------------------------------------------------------------------------
+-- Layers.
+
+pilot mut ly_order: List<int> = [0]
+pilot mut ly_id: List<int> = [0]
+-- Rank in the area order (Memory::areas); lower paints first.
+pilot mut ly_rank: List<int> = [0]
+pilot mut ly_next_rank = 0
+pilot mut ly_ready = false
+
+task ly_init() -> void {
+    if ly_ready { give back }
+    ly_ready = true
+    ly_order.clear()
+    ly_id.clear()
+    ly_rank.clear()
+    ly_next_rank = 0
+}
+
+-- The layer index of LayerId (order, id), made if new.
+task layer(order: int, id: int) -> int {
+    ly_init()
+    for each i in 0..ly_order.length() {
+        if ly_order[i] == order and ly_id[i] == id { give back i }
+    }
+    ly_order.push(order)
+    ly_id.push(id)
+    ly_rank.push(ly_next_rank)
+    ly_next_rank = ly_next_rank + 1
+    give back ly_order.length() - 1
+}
+
+pilot LAYER_BACKGROUND_ID = 0x0B4C6B9A
+
+task layer_background() -> int {
+    give back layer(ORDER_BACKGROUND, LAYER_BACKGROUND_ID)
+}
+
+-- Memory::move_to_top: the layer paints last within its order.
+task layer_move_to_top(l: int) -> void {
+    ly_rank[l] = ly_next_rank
+    ly_next_rank = ly_next_rank + 1
+}
+
+-- ---------------------------------------------------------------------------
+-- Paint lists.
+
+pilot mut en_layer: List<int> = [0]
+pilot mut en_rec: List<int> = [0]
+
+task en_reset() -> void {
+    en_layer.clear()
+    en_rec.clear()
+}
+
+-- Adds an entry for the record that starts at `start` in sh_d (-1 = Noop); its index.
+task en_add(l: int, start: int) -> int {
+    en_layer.push(l)
+    en_rec.push(start)
+    give back en_layer.length() - 1
+}
+
+task en_set(idx: int, start: int) -> void {
+    en_rec[idx] = start
+}
+
+-- GraphicLayers::drain: the records in paint order, back into sh_d.
+task drain_layers() -> void {
+    pilot mut out: List<num> = []
+    pilot mut done_layer: List<bool> = []
+    for each i in 0..ly_order.length() { done_layer.push(false) }
+    for each order in 0..5 {
+        pilot mut going = true
+        while going {
+            -- The undone layer of this order with the lowest rank.
+            pilot mut best = -1
+            for each i in 0..ly_order.length() {
+                if ly_order[i] == order and not done_layer[i] {
+                    if best < 0 or ly_rank[i] < ly_rank[best] { best = i }
+                }
+            }
+            if best < 0 {
+                going = false
+            } else {
+                done_layer[best] = true
+                for each e in 0..en_layer.length() {
+                    if en_layer[e] == best and en_rec[e] >= 0 {
+                        pilot at = en_rec[e]
+                        pilot n = sh_d[at + 1].to_int()
+                        for each k in 0..n { out.push(sh_d[at + k]) }
+                    }
+                }
+            }
+        }
+    }
+    sh_reset()
+    for each k in 0..out.length() { sh_d.push(out[k]) }
+}
+
+-- ---------------------------------------------------------------------------
+-- Input (RawInput + InputState) of this pass.
+
+pilot mut in_time = 0.0
+pilot mut in_dt = 0.0
+pilot mut in_screen_w = 1280.0
+pilot mut in_screen_h = 800.0
+pilot mut in_ppp = 1.0
+pilot mut in_has_pointer = false
+pilot mut in_px = 0.0
+pilot mut in_py = 0.0
+-- Primary button: down now, pressed / released this pass.
+pilot mut in_down = false
+pilot mut in_pressed = false
+pilot mut in_released = false
+pilot mut in_press_x = 0.0
+pilot mut in_press_y = 0.0
+pilot mut in_scroll_x = 0.0
+pilot mut in_scroll_y = 0.0
+pilot mut in_secondary_pressed = false
+
+task screen_rect() -> ERect {
+    give back rect(0.0, 0.0, in_screen_w, in_screen_h)
+}
+
+-- ---------------------------------------------------------------------------
+-- Widgets (WidgetRect) of this pass and the previous one.
+
+pilot mut wr_id: List<int> = [0]
+pilot mut wr_layer: List<int> = [0]
+pilot mut wr_x0: List<num> = [0.0]
+pilot mut wr_y0: List<num> = [0.0]
+pilot mut wr_x1: List<num> = [0.0]
+pilot mut wr_y1: List<num> = [0.0]
+pilot mut wr_ix0: List<num> = [0.0]
+pilot mut wr_iy0: List<num> = [0.0]
+pilot mut wr_ix1: List<num> = [0.0]
+pilot mut wr_iy1: List<num> = [0.0]
+pilot mut wr_sense: List<int> = [0]
+pilot mut wr_enabled: List<bool> = [false]
+
+pilot mut pw_id: List<int> = [0]
+pilot mut pw_layer: List<int> = [0]
+pilot mut pw_ix0: List<num> = [0.0]
+pilot mut pw_iy0: List<num> = [0.0]
+pilot mut pw_ix1: List<num> = [0.0]
+pilot mut pw_iy1: List<num> = [0.0]
+pilot mut pw_x0: List<num> = [0.0]
+pilot mut pw_y0: List<num> = [0.0]
+pilot mut pw_x1: List<num> = [0.0]
+pilot mut pw_y1: List<num> = [0.0]
+pilot mut pw_sense: List<int> = [0]
+pilot mut pw_enabled: List<bool> = [false]
+
+task wr_reset() -> void {
+    wr_id.clear()
+    wr_layer.clear()
+    wr_x0.clear()
+    wr_y0.clear()
+    wr_x1.clear()
+    wr_y1.clear()
+    wr_ix0.clear()
+    wr_iy0.clear()
+    wr_ix1.clear()
+    wr_iy1.clear()
+    wr_sense.clear()
+    wr_enabled.clear()
+}
+
+task wr_find(id: int) -> int {
+    pilot mut i = wr_id.length() - 1
+    while i >= 0 {
+        if wr_id[i] == id { give back i }
+        i = i - 1
+    }
+    give back -1
+}
+
+task pw_find(id: int) -> int {
+    pilot mut i = pw_id.length() - 1
+    while i >= 0 {
+        if pw_id[i] == id { give back i }
+        i = i - 1
+    }
+    give back -1
+}
+
+-- WidgetRects::insert: a widget seen again this pass keeps its place, with the new rects.
+task wr_insert(id: int, l: int, r: ERect, ir: ERect, sense: int, enabled: bool) -> void {
+    pilot at = wr_find(id)
+    if at >= 0 {
+        wr_layer[at] = l
+        wr_x0[at] = r.x0
+        wr_y0[at] = r.y0
+        wr_x1[at] = r.x1
+        wr_y1[at] = r.y1
+        wr_ix0[at] = ir.x0
+        wr_iy0[at] = ir.y0
+        wr_ix1[at] = ir.x1
+        wr_iy1[at] = ir.y1
+        wr_sense[at] = wr_sense[at] | sense
+        wr_enabled[at] = wr_enabled[at] or enabled
+        give back
+    }
+    wr_id.push(id)
+    wr_layer.push(l)
+    wr_x0.push(r.x0)
+    wr_y0.push(r.y0)
+    wr_x1.push(r.x1)
+    wr_y1.push(r.y1)
+    wr_ix0.push(ir.x0)
+    wr_iy0.push(ir.y0)
+    wr_ix1.push(ir.x1)
+    wr_iy1.push(ir.y1)
+    wr_sense.push(sense)
+    wr_enabled.push(enabled)
+}
+
+-- The previous pass's rect of a widget (Context::read_response), or false.
+pilot mut rr_rect = ERect { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+
+task read_widget_rect(id: int) -> bool {
+    pilot at = pw_find(id)
+    if at < 0 { give back false }
+    rr_rect = rect(pw_x0[at], pw_y0[at], pw_x1[at], pw_y1[at])
+    give back true
+}
+
+-- ---------------------------------------------------------------------------
+-- Interaction state, worked out at the start of a pass from the last pass's widgets.
+
+-- The widget under the pointer that senses clicks or drags (hit_test's `click`/`drag`).
+pilot mut ix_hover_click = 0
+pilot mut ix_has_hover_click = false
+-- The widget the primary button went down on, while it stays down.
+pilot mut ix_active = 0
+pilot mut ix_has_active = false
+-- Clicked this pass.
+pilot mut ix_clicked = 0
+pilot mut ix_has_clicked = false
+-- The top layer under the pointer.
+pilot mut ix_top_layer = -1
+
+task layer_paint_rank(l: int) -> int {
+    give back ly_order[l] * 1000000 + ly_rank[l]
+}
+
+task ix_begin_pass() -> void {
+    ix_has_hover_click = false
+    ix_has_clicked = false
+    ix_top_layer = -1
+    if in_has_pointer {
+        -- The top layer that has a widget under the pointer.
+        for each i in 0..pw_id.length() {
+            if pw_ix0[i] <= in_px and in_px <= pw_ix1[i] and pw_iy0[i] <= in_py and in_py <= pw_iy1[i] {
+                pilot l = pw_layer[i]
+                if ix_top_layer < 0 or layer_paint_rank(l) > layer_paint_rank(ix_top_layer) { ix_top_layer = l }
+            }
+        }
+        -- The last-added interactive widget there.
+        for each i in 0..pw_id.length() {
+            if pw_layer[i] == ix_top_layer and pw_enabled[i] and (pw_sense[i] & 3) != 0 {
+                if pw_ix0[i] <= in_px and in_px <= pw_ix1[i] and pw_iy0[i] <= in_py and in_py <= pw_iy1[i] {
+                    ix_hover_click = pw_id[i]
+                    ix_has_hover_click = true
+                }
+            }
+        }
+    }
+    if in_pressed {
+        ix_has_active = ix_has_hover_click
+        ix_active = ix_hover_click
+    }
+    if in_released {
+        if ix_has_active and ix_has_hover_click and ix_active == ix_hover_click {
+            ix_clicked = ix_active
+            ix_has_clicked = true
+        }
+    }
+}
+
+task ix_end_pass() -> void {
+    if in_released or not in_down { ix_has_active = false }
+}
+
+-- ---------------------------------------------------------------------------
+-- Passes.
+
+pilot mut pass_nr = 0
+pilot mut ctx_ready = false
+
+-- Context::begin_pass with the given input.
+task ctx_begin_pass(w: num, h: num, time: num) -> void {
+    if not ctx_ready {
+        ctx_ready = true
+        pw_id.clear()
+        pw_layer.clear()
+        pw_ix0.clear()
+        pw_iy0.clear()
+        pw_ix1.clear()
+        pw_iy1.clear()
+        pw_x0.clear()
+        pw_y0.clear()
+        pw_x1.clear()
+        pw_y1.clear()
+        pw_sense.clear()
+        pw_enabled.clear()
+        in_dt = 0.0
+    } else {
+        in_dt = time - in_time
+    }
+    in_screen_w = w
+    in_screen_h = h
+    in_time = time
+    sh_reset()
+    en_reset()
+    wr_reset()
+    ix_begin_pass()
+}
+
+task ctx_end_pass() -> void {
+    drain_layers()
+    -- Swap this pass's widget lists in as last pass's (lists are references), then
+    -- empty the old ones for the next pass.
+    pilot t_id = pw_id
+    pw_id = wr_id
+    wr_id = t_id
+    wr_id.clear()
+    pilot t_layer = pw_layer
+    pw_layer = wr_layer
+    wr_layer = t_layer
+    wr_layer.clear()
+    pilot t_x0 = pw_x0
+    pw_x0 = wr_x0
+    wr_x0 = t_x0
+    wr_x0.clear()
+    pilot t_y0 = pw_y0
+    pw_y0 = wr_y0
+    wr_y0 = t_y0
+    wr_y0.clear()
+    pilot t_x1 = pw_x1
+    pw_x1 = wr_x1
+    wr_x1 = t_x1
+    wr_x1.clear()
+    pilot t_y1 = pw_y1
+    pw_y1 = wr_y1
+    wr_y1 = t_y1
+    wr_y1.clear()
+    pilot t_ix0 = pw_ix0
+    pw_ix0 = wr_ix0
+    wr_ix0 = t_ix0
+    wr_ix0.clear()
+    pilot t_iy0 = pw_iy0
+    pw_iy0 = wr_iy0
+    wr_iy0 = t_iy0
+    wr_iy0.clear()
+    pilot t_ix1 = pw_ix1
+    pw_ix1 = wr_ix1
+    wr_ix1 = t_ix1
+    wr_ix1.clear()
+    pilot t_iy1 = pw_iy1
+    pw_iy1 = wr_iy1
+    wr_iy1 = t_iy1
+    wr_iy1.clear()
+    pilot t_sense = pw_sense
+    pw_sense = wr_sense
+    wr_sense = t_sense
+    wr_sense.clear()
+    pilot t_enabled = pw_enabled
+    pw_enabled = wr_enabled
+    wr_enabled = t_enabled
+    wr_enabled.clear()
+    ix_end_pass()
+    in_pressed = false
+    in_released = false
+    in_secondary_pressed = false
+    in_scroll_x = 0.0
+    in_scroll_y = 0.0
+    pass_nr = pass_nr + 1
+}
