@@ -20,6 +20,8 @@ use self::ui::{Ui, ui_new_root, ui_horizontal_begin, ui_scope_end, ui_with_layou
 use self::widgets::{rich, wt_weak, label, ui_label, ui_separator}
 use self::containers::{panel_top, panel_bottom, panel_begin, panel_end, central_begin, central_end, frame_new, frame_fill, menubar_begin, menubar_end, menu_button}
 use self::dock::{SPLIT_LEFT, SPLIT_RIGHT, SPLIT_BELOW, ds_a, ds_b, dock_new, dock_split, dock_tabs1, dock_tabs2, dock_tabs4, dock_tab_info, dock_tab_body_override, acms_dock_style, dock_begin, dock_next, dock_tab, dock_tab_ui, dock_leaf_end, dock_end}
+use self::appstate::{AppFlags, app_state_new}
+use self::timeline::{TimelineUi, timeline_ui_new, timeline}
 use self::panels::{ColourUi, colour_ui_new, no_sprite, tools, tool_options, colour, canvas_empty}
 
 -- The panels (acms-app Panel, in its order).
@@ -43,6 +45,8 @@ pilot MENUS: List<word> = ["File", "Edit", "Select", "Sprite", "Palette", "Layer
 pilot mut app_ed = 0
 pilot mut app_theme = THEME_DARK
 pilot mut app_colour = colour_ui_new()
+pilot mut app_flags = app_state_new()
+pilot mut app_timeline = timeline_ui_new()
 -- ViewState::zoom (1.0 = 100%).
 pilot mut app_zoom = 1.0
 pilot mut app_fit_pending = false
@@ -72,6 +76,8 @@ task app_init() -> void {
     app_ed = ed_new()
     app_theme = THEME_DARK
     app_colour = colour_ui_new()
+    app_flags = app_state_new()
+    app_timeline = timeline_ui_new()
     app_zoom = 1.0
     default_layout()
 }
@@ -158,7 +164,7 @@ task app_frame(time: num) -> void {
     pilot has_doc = ed_document(app_ed) != 0
     while dock_next(du) {
         pilot tab = dock_tab()
-        if tab == P_TIMELINE { no_sprite(dock_tab_ui()) }
+        if tab == P_TIMELINE { timeline(dock_tab_ui(), app_ed, app_flags, app_timeline) }
         if tab == P_COLOUR { colour(dock_tab_ui(), app_ed, app_colour) }
         if tab == P_CANVAS { canvas_empty(dock_tab_ui(), app_theme) }
         if tab == P_PALETTE or tab == P_LAYERS or tab == P_HISTORY { no_sprite(dock_tab_ui()) }

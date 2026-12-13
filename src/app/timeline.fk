@@ -1,0 +1,207 @@
+-- acms::timeline: the Timeline panel (acms-app timeline.rs): layers down, frames across, a
+-- cel where they meet.
+--
+--     timeline(u, ed, st, me)
+--
+-- The controls above the grid and the grid itself, painted like the Rust panel. Clicking,
+-- dragging and the duration field's edits run commands, which come with the command
+-- registry: until then the panel only shows.
+use self::heap::{hp_get, hp_len, hp_free}
+use self::layer::{walk_len, walk_layer, walk_depth, walk_shown, layer_id, layer_name, layer_has_pixels}
+use self::sprite::{MAX_FRAME_MS, sprite_frame_count, sprite_frame_duration, sprite_walk_top_down, sprite_cel, sprite_linked_frames, sprite_tags, tag_name, tag_from, tag_to, tag_color}
+use self::document::{doc_sprite, doc_active_layer, doc_active_frame}
+use self::editor::{ed_document}
+use self::emath::{ERect, ALIGN_MIN, ALIGN_CENTER, rect_from_min_size, union, shrink, shrink2, intersect, center_x, center_y}
+use self::fmath::{fadd, fsub, fmul, fdiv}
+use self::style::{TS_SMALL, TS_BODY, WHITE, text_color, weak_text_color}
+use self::context::{SENSE_CLICK, SENSE_DRAG, id_word}
+use self::shapes::{SK_INSIDE}
+use self::ui::{Ui, ui_horizontal_wrapped_begin, ui_scope_end, ui_style_mut, ui_add_space, ui_allocate_exact_size, ae_rect, painter_with_clip, painter_rect_filled, painter_rect_stroke, painter_circle, painter_hline, painter_galley, galley_h}
+use self::widgets::{rich, wt, wt_weak, label, button_new, button_small, button_enabled, checkbox, ui_separator, layout_no_wrap, painter_text}
+use self::drag_value::{dv_int, dv_suffix, dv_show}
+use self::combo_box::{combo_box}
+use self::appstate::{AppFlags, range_contains}
+
+-- Width of the column with the layer names.
+pilot NAMES = 110.0
+-- Size of one cel.
+pilot CELL = 22.0
+-- Rows above the layers: the tags, then the frame numbers.
+pilot HEADER_ROWS = 2
+
+-- What the panel keeps between frames: the duration being typed or dragged and the frame it
+-- is for (frame -1 for none). The drag in progress comes with input.
+shape TimelineUi {
+    duration_frame: int
+    duration_ms: int
+}
+
+task timeline_ui_new() -> TimelineUi {
+    give back TimelineUi { duration_frame: -1, duration_ms: 0 }
+}
+
+-- Command::is_enabled for the timeline's commands (anim_commands.rs): has_frames for the
+-- ones that need more than one frame, has_document for the rest.
+task command_enabled(ed: int, id: word) -> bool {
+    pilot d = ed_document(ed)
+    if d == 0 { give back false }
+    if id == "frame.new" or id == "frame.duplicate" or id == "tag.new" { give back true }
+    give back sprite_frame_count(doc_sprite(d)) > 1
+}
+
+task command_button(u: Ui, ed: int, id: word, text: word) -> void {
+    button_enabled(u, button_small(button_new(wt(text))), command_enabled(ed, id))
+}
+
+-- The row of buttons and settings above the grid.
+task controls(u: Ui, ed: int, st: AppFlags, me: TimelineUi) -> void {
+    pilot d = ed_document(ed)
+    pilot s = doc_sprite(d)
+    pilot frame = doc_active_frame(d)
+    pilot stored_ms = sprite_frame_duration(s, frame)
+    pilot h = ui_horizontal_wrapped_begin(u)
+    pilot hs = ui_style_mut(h)
+    hs.item_x = 4.0
+    hs.item_y = 4.0
+    pilot mut play = "Play"
+    if st.playing { play = "Stop" }
+    command_button(h, ed, "frame.first", "|<")
+    command_button(h, ed, "frame.previous", "<")
+    command_button(h, ed, "playback.toggle", play)
+    command_button(h, ed, "frame.next", ">")
+    command_button(h, ed, "frame.last", ">|")
+    -- Which frames Play goes through.
+    pilot mut shown = "All frames"
+    pilot tags = sprite_tags(s)
+    if st.play_tag >= 0 and st.play_tag < hp_len(tags) { shown = tag_name(hp_get(tags, st.play_tag)) }
+    combo_box(h, id_word("play_tag"), wt(shown), 96.0)
+    ui_separator(h)
+    command_button(h, ed, "frame.new", "+ Frame")
+    command_button(h, ed, "frame.duplicate", "Duplicate")
+    command_button(h, ed, "frame.delete", "Delete")
+    command_button(h, ed, "cel.link", "Link")
+    command_button(h, ed, "cel.unlink", "Unlink")
+    command_button(h, ed, "tag.new", "Tag…")
+    ui_separator(h)
+    pilot mut ms = stored_ms
+    if me.duration_frame == frame { ms = me.duration_ms }
+    pilot field = dv_show(h, dv_suffix(dv_int(ms, 1, MAX_FRAME_MS), " ms"))
+    ui_separator(h)
+    checkbox(h, st.onion_enabled, "Onion skin")
+    if st.onion_enabled {
+        dv_show(h, dv_int(st.onion_before, 0, 8))
+        dv_show(h, dv_int(st.onion_after, 0, 8))
+        pilot percent = math::floor(st.onion_opacity.to_num() / 255.0 * 100.0 + 0.5).to_int()
+        dv_show(h, dv_suffix(dv_int(percent, 5, 100), "%"))
+        checkbox(h, st.onion_tint, "Tint")
+    }
+    ui_scope_end(u, h)
+}
+
+-- The rect of the cel at a row and frame, both counted from 0.
+task cell_rect(ox: num, oy: num, row: int, frame: int) -> ERect {
+    give back rect_from_min_size(fadd(ox, fadd(NAMES, fmul(frame.to_num(), CELL))), fadd(oy, fmul(row.to_num(), CELL)), CELL, CELL)
+}
+
+-- Whether the cel at (layer, frame) is linked to cels in other frames.
+task is_linked(s: int, layer: int, frame: int) -> bool {
+    pilot v = sprite_linked_frames(s, layer, frame)
+    pilot linked = hp_len(v) > 0
+    hp_free(v)
+    give back linked
+}
+
+task grid(u: Ui, ed: int, st: AppFlags) -> void {
+    pilot d = ed_document(ed)
+    pilot s = doc_sprite(d)
+    pilot active_layer = doc_active_layer(d)
+    pilot active_frame = doc_active_frame(d)
+    pilot frames = sprite_frame_count(s)
+    pilot walk = sprite_walk_top_down(s)
+    pilot rows = walk_len(walk)
+    pilot w = fadd(NAMES, fmul(frames.to_num(), CELL))
+    pilot hgt = fmul((rows + HEADER_ROWS).to_num(), CELL)
+    ui_allocate_exact_size(u, w, hgt, SENSE_CLICK | SENSE_DRAG)
+    pilot area = ae_rect
+    pilot ox = area.x0
+    pilot oy = area.y0
+    pilot style = u.style
+    pilot p = painter_with_clip(u.painter, intersect(u.painter.clip, area))
+    pilot line_w = style.w_noninteractive.bg_stroke_w
+    pilot line_c = style.w_noninteractive.bg_stroke_c
+    pilot accent = style.selection_stroke_c
+    pilot text = text_color(style)
+    pilot weak = weak_text_color(style)
+    pilot tags = sprite_tags(s)
+    for each t in 0..hp_len(tags) {
+        pilot tag = hp_get(tags, t)
+        pilot bar = shrink2(union(cell_rect(ox, oy, 0, tag_from(tag)), cell_rect(ox, oy, 0, tag_to(tag))), 1.0, 3.0)
+        pilot c = tag_color(tag) | 255
+        painter_rect_filled(p, bar, 3, c)
+        pilot g = layout_no_wrap(tag_name(tag), style.ts_small, 0, WHITE)
+        pilot clipped = painter_with_clip(p, intersect(p.clip, intersect(bar, area)))
+        painter_galley(clipped, fadd(bar.x0, 4.0), fsub(center_y(bar), fdiv(galley_h(g), 2.0)), g, WHITE)
+    }
+    for each f in 0..frames {
+        pilot cell = cell_rect(ox, oy, 1, f)
+        pilot mut c = weak
+        if f == active_frame {
+            painter_rect_filled(p, shrink(cell, 1.0), 3, style.selection_bg)
+            c = text
+        }
+        pilot number = f + 1
+        painter_text(p, style, center_x(cell), center_y(cell), ALIGN_CENTER, ALIGN_CENTER, "{number}", TS_SMALL, c)
+    }
+    for each i in 0..rows {
+        pilot l = walk_layer(walk, i)
+        pilot id = layer_id(l)
+        pilot shown = walk_shown(walk, i)
+        pilot y = i + HEADER_ROWS
+        pilot names = rect_from_min_size(ox, fadd(oy, fmul(y.to_num(), CELL)), NAMES, CELL)
+        if id == active_layer { painter_rect_filled(p, shrink(names, 1.0), 3, style.selection_bg) }
+        pilot clipped = painter_with_clip(p, intersect(p.clip, intersect(names, area)))
+        pilot mut nc = weak
+        if shown { nc = text }
+        pilot nx = fadd(names.x0, fadd(6.0, fmul(walk_depth(walk, i).to_num(), 10.0)))
+        painter_text(clipped, style, nx, center_y(names), ALIGN_MIN, ALIGN_CENTER, layer_name(l), TS_BODY, nc)
+        if layer_has_pixels(l) {
+            for each f in 0..frames {
+                pilot cell = cell_rect(ox, oy, y, f)
+                if range_contains(st, id, f) { painter_rect_filled(p, cell, 0, style.selection_bg) }
+                painter_rect_stroke(p, cell, 0, line_w, line_c, SK_INSIDE)
+                pilot filled = sprite_cel(s, id, f) != 0
+                pilot mut color = weak
+                if shown { color = text }
+                -- Linked cels are joined by a line through them.
+                if is_linked(s, id, f) {
+                    pilot mut left = center_x(cell)
+                    if f > 0 and is_linked(s, id, f - 1) { left = cell.x0 }
+                    pilot mut right = center_x(cell)
+                    if f + 1 < frames and is_linked(s, id, f + 1) { right = cell.x1 }
+                    painter_hline(p, left, right, center_y(cell), 2.0, color)
+                }
+                if filled {
+                    painter_circle(p, center_x(cell), center_y(cell), 4.0, color, 0.0, 0)
+                } else {
+                    painter_circle(p, center_x(cell), center_y(cell), 3.0, 0, 1.0, weak)
+                }
+                if id == active_layer and f == active_frame {
+                    painter_rect_stroke(p, shrink(cell, 1.0), 2, 2.0, accent, SK_INSIDE)
+                }
+            }
+        }
+    }
+    hp_free(walk)
+}
+
+-- timeline.rs show.
+task timeline(u: Ui, ed: int, st: AppFlags, me: TimelineUi) -> void {
+    if ed_document(ed) == 0 {
+        me.duration_frame = -1
+        label(u, wt_weak(rich("No sprite open")))
+        give back
+    }
+    controls(u, ed, st, me)
+    ui_add_space(u, 2.0)
+    grid(u, ed, st)
+}

@@ -1,0 +1,38 @@
+-- acms::appstate: the parts of acms-app's AppState (state.rs) that the panels read and the
+-- commands change, besides the core editor.
+--
+--     pilot st = app_state_new()
+--     st.onion_enabled = true
+--
+-- One record, passed to the panels by reference. playing: whether an animation plays on the
+-- canvas (Playing's frames and clock are not ported yet); play_tag: the tag Play loops, -1
+-- for every frame; the onion skin (acms-core OnionSkin); cel_range: the cels selected in the
+-- timeline, layer -1 for none.
+shape AppFlags {
+    playing: bool
+    play_tag: int
+    onion_enabled: bool
+    onion_before: int
+    onion_after: int
+    onion_opacity: int
+    onion_tint: bool
+    range_layer: int
+    range_anchor: int
+    range_extent: int
+}
+
+task app_state_new() -> AppFlags {
+    give back AppFlags { playing: false, play_tag: -1, onion_enabled: false, onion_before: 1, onion_after: 1, onion_opacity: 96, onion_tint: true, range_layer: -1, range_anchor: 0, range_extent: 0 }
+}
+
+-- CelRange::contains.
+task range_contains(st: AppFlags, layer: int, frame: int) -> bool {
+    if st.range_layer < 0 or st.range_layer != layer { give back false }
+    pilot mut lo = st.range_anchor
+    pilot mut hi = st.range_extent
+    if hi < lo {
+        lo = st.range_extent
+        hi = st.range_anchor
+    }
+    give back frame >= lo and frame <= hi
+}
