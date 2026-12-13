@@ -1,0 +1,324 @@
+-- acms::cmd_tile: the commands for tilemap layers, tiles, slices and their exports
+-- (acms-app tile_commands.rs).
+use self::heap::{hp_get, hp_set, hp_len}
+use self::command::{PARAM_BOOL, PARAM_INT, PARAM_TEXT, PARAM_COLOR, ce_failed, cmd_new, cmd_param, cmd_optional_param, cmd_enabled_when, reg_register, params_has, params_int, params_bool, params_text, params_color, params_clone}
+use self::geom::{Rect, rect, rect_empty}
+use self::tiles::{MAX_TILE_SIZE, tileset_len, slice_new, slice_name, slice_rect, slice_has_center, slice_center, slice_set_center, slice_has_pivot, slice_pivot_x, slice_pivot_y, slice_set_pivot, slice_color}
+use self::tool::{OPT_TILE, OPT_TILE_AUTO}
+use self::layer::{Slot}
+use self::sprite::{sprite_tilesets, sprite_tileset_of, sprite_layers, sprite_slices}
+use self::editor::{ed_document, ed_document_mut, ed_options}
+use self::document::{doc_sprite, doc_active_layer, doc_active_frame, doc_set_active_layer, doc_active_slice, tx_add_tileset, tx_add_tilemap_layer, tx_set_slice, tx_remove_slice}
+use self::iofile::{io_status, io_message}
+use self::tiled::{export_tileset, export_tiled, export_csv}
+use self::appstate::{AppState, DLG_SIZE, DLG_SLICE, SIZE_NEW_TILEMAP, FR_EXPORT, dlg_open, fr_request, log_push}
+use self::cmdkit::{EN_HAS_DOCUMENT, no_document, tx_open, tx_close}
+
+-- Tile size offered by the New Tilemap Layer dialog.
+pilot DEFAULT_TILE_SIZE = 16
+
+pilot A_NEW_TILEMAP = 501
+pilot A_TILE_SELECT = 502
+pilot A_TILE_TOGGLE_MODE = 503
+pilot A_SLICE_EDIT = 504
+pilot A_SLICE_DELETE = 505
+pilot A_EXPORT_TILESET = 506
+pilot A_EXPORT_TILEMAP = 507
+pilot A_EXPORT_TILEMAP_CSV = 508
+
+pilot EN_HAS_TILEMAP = 501
+pilot EN_HAS_SLICE = 502
+
+task tile_owns(action: int) -> bool {
+    give back action >= 501 and action <= 508
+}
+
+task has_tilemap(st: AppState) -> bool {
+    pilot d = ed_document(st.ed)
+    give back d != 0 and hp_len(sprite_tilesets(doc_sprite(d))) > 0
+}
+
+task has_slice(st: AppState) -> bool {
+    pilot d = ed_document(st.ed)
+    give back d != 0 and doc_active_slice(d) >= 0
+}
+
+-- active_tileset: the selected layer's tileset if it is a tilemap, otherwise the sprite's
+-- first one; 0 for none.
+task active_tileset(st: AppState) -> int {
+    pilot d = ed_document(st.ed)
+    if d == 0 { give back 0 }
+    pilot s = doc_sprite(d)
+    pilot own = sprite_tileset_of(s, doc_active_layer(d))
+    if own != 0 { give back own }
+    pilot sets = sprite_tilesets(s)
+    if hp_len(sets) == 0 { give back 0 }
+    give back hp_get(sets, 0)
+}
+
+task side_u32(n: int) -> int {
+    if n < 0 or n > 4294967295 { give back 0 }
+    give back n
+}
+
+task new_tilemap(st: AppState, p: int) -> int {
+    pilot dd = ed_document(st.ed)
+    if not params_has(p, "width") or not params_has(p, "height") {
+        if dd == 0 { give back no_document() }
+        dlg_open(st, DLG_SIZE, DEFAULT_TILE_SIZE, DEFAULT_TILE_SIZE)
+        st.dlg_c = SIZE_NEW_TILEMAP
+        give back 0
+    }
+    pilot w = side_u32(params_int(p, "width", 0))
+    pilot h = side_u32(params_int(p, "height", 0))
+    if w < 1 or w > MAX_TILE_SIZE or h < 1 or h > MAX_TILE_SIZE {
+        give back ce_failed("A tile must be between 1 and {MAX_TILE_SIZE} pixels on each side.")
+    }
+    if dd == 0 { give back no_document() }
+    pilot s = doc_sprite(dd)
+    pilot top = Slot { parent: 0, index: hp_len(sprite_layers(s)) }
+    pilot number = hp_len(sprite_tilesets(s)) + 1
+    pilot d = tx_open(st)
+    pilot mut tileset = 0
+    if params_has(p, "tileset") {
+        pilot mut id = params_int(p, "tileset", 0)
+        if id < 0 or id > 4294967295 { id = 4294967295 }
+        tileset = id
+    } else {
+        tileset = tx_add_tileset(d, "Tileset {number}", w, h)
+    }
+    pilot mut outcome = tileset
+    if tileset >= 0 { outcome = tx_add_tilemap_layer(d, top, "Tilemap {number}", tileset) }
+    pilot layer = tx_close(d, "New Tilemap Layer", outcome)
+    if layer < 0 { give back layer }
+    pilot dm = ed_document_mut(st.ed)
+    if dm != 0 { doc_set_active_layer(dm, layer) }
+    give back 0
+}
+
+task tile_select(st: AppState, p: int) -> int {
+    pilot set = active_tileset(st)
+    pilot mut count = 0
+    if set != 0 { count = tileset_len(set) }
+    pilot tile = params_int(p, "tile", 0)
+    if tile < 0 or tile > count { give back ce_failed("There is no tile {tile}.") }
+    hp_set(ed_options(st.ed), OPT_TILE, tile)
+    give back 0
+}
+
+-- active_slice: the position of the selected slice, or a negative failure.
+task active_slice_index(st: AppState) -> int {
+    pilot d = ed_document(st.ed)
+    if d == 0 { give back no_document() }
+    pilot index = doc_active_slice(d)
+    if index < 0 { give back ce_failed("No slice is selected: click one with the Slice tool first.") }
+    give back index
+}
+
+task clamp_i32(v: int) -> int {
+    if v < -2147483648 { give back -2147483648 }
+    if v > 2147483647 { give back 2147483647 }
+    give back v
+}
+
+task size_u32(v: int) -> int {
+    if v < 0 { give back 0 }
+    if v > 4294967295 { give back 4294967295 }
+    give back v
+}
+
+-- A rect from the `<prefix>x`, `y`, `width` and `height` arguments, `current` for those
+-- left out.
+task rect_args(p: int, prefix: word, current: Rect) -> Rect {
+    pilot x = clamp_i32(params_int(p, prefix + "x", current.x))
+    pilot y = clamp_i32(params_int(p, prefix + "y", current.y))
+    pilot w = size_u32(params_int(p, prefix + "width", current.w))
+    pilot h = size_u32(params_int(p, prefix + "height", current.h))
+    give back rect(x, y, w, h)
+}
+
+task slice_edit(st: AppState, p: int) -> int {
+    pilot index = active_slice_index(st)
+    if index < 0 { give back index }
+    pilot sl = hp_get(sprite_slices(doc_sprite(ed_document(st.ed))), index)
+    if not params_has(p, "name") {
+        pilot r = slice_rect(sl)
+        dlg_open(st, DLG_SLICE, r.x, r.y)
+        st.dlg_c = r.w
+        st.dlg_d = r.h
+        st.dlg_p = slice_has_center(sl)
+        pilot c = slice_center(sl)
+        st.dlg_e = c.x
+        st.dlg_f = c.y
+        st.dlg_g = c.w
+        st.dlg_h = c.h
+        st.dlg_q = slice_has_pivot(sl)
+        st.dlg_i = slice_pivot_x(sl)
+        st.dlg_j = slice_pivot_y(sl)
+        st.dlg_text = slice_name(sl)
+        give back 0
+    }
+    pilot name = params_text(p, "name", "").trim()
+    pilot edited = slice_new(name, rect_args(p, "", slice_rect(sl)), params_color(p, "color", slice_color(sl)))
+    -- `nine` and `pivot` switch the two optional parts on and off; without them they stay.
+    pilot mut has_center = slice_has_center(sl)
+    pilot mut center = slice_center(sl)
+    if params_has(p, "nine") {
+        if params_bool(p, "nine", false) {
+            pilot mut old = rect_empty()
+            if slice_has_center(sl) { old = slice_center(sl) }
+            center = rect_args(p, "center_", old)
+            has_center = true
+        } else {
+            has_center = false
+        }
+    }
+    slice_set_center(edited, has_center, center)
+    pilot mut has_pivot = slice_has_pivot(sl)
+    pilot mut px = slice_pivot_x(sl)
+    pilot mut py = slice_pivot_y(sl)
+    if params_has(p, "pivot") {
+        if params_bool(p, "pivot", false) {
+            pilot mut ox = 0
+            pilot mut oy = 0
+            if slice_has_pivot(sl) {
+                ox = slice_pivot_x(sl)
+                oy = slice_pivot_y(sl)
+            }
+            px = clamp_i32(params_int(p, "pivot_x", ox))
+            py = clamp_i32(params_int(p, "pivot_y", oy))
+            has_pivot = true
+        } else {
+            has_pivot = false
+        }
+    }
+    slice_set_pivot(edited, has_pivot, px, py)
+    pilot d = tx_open(st)
+    give back tx_close(d, "Edit Slice", tx_set_slice(d, index, edited))
+}
+
+task slice_delete(st: AppState) -> int {
+    pilot index = active_slice_index(st)
+    if index < 0 { give back index }
+    pilot d = tx_open(st)
+    give back tx_close(d, "Delete Slice", tx_remove_slice(d, index))
+}
+
+-- path_or_ask: whether the export was given a path; otherwise asks for one.
+task path_or_ask(st: AppState, p: int, command: word, type_name: word, type_ext: word) -> bool {
+    if params_has(p, "path") { give back true }
+    fr_request(st, FR_EXPORT)
+    st.fr_command = command
+    st.fr_params = params_clone(p)
+    st.fr_type_name = type_name
+    st.fr_type_ext = type_ext
+    give back false
+}
+
+task could_not_export_tile(path: word, code: int) -> int {
+    pilot why = io_message(code)
+    give back ce_failed("Could not export {path}: {why}")
+}
+
+task export_tileset_cmd(st: AppState, p: int) -> int {
+    if not path_or_ask(st, p, "file.export_tileset", "PNG image", "png") { give back 0 }
+    pilot path = params_text(p, "path", "")
+    pilot set = active_tileset(st)
+    if set == 0 { give back ce_failed("The sprite has no tileset.") }
+    pilot r = export_tileset(set, path)
+    if r < 0 { give back could_not_export_tile(path, r) }
+    pilot count = tileset_len(set)
+    log_push("Exported {path} ({count} tiles)")
+    give back 0
+}
+
+-- The last part of a path.
+task leaf_name(path: word) -> word {
+    pilot n = path.length()
+    pilot mut start = 0
+    for each i in 0..n {
+        pilot ch = path.substring(i, i + 1)
+        if ch == "/" or ch == "\\" { start = i + 1 }
+    }
+    give back path.substring(start, n)
+}
+
+-- export_map: exports the tilemap layers of the frame shown (csv: as CSV, otherwise for
+-- Tiled) and logs the files.
+task export_map(st: AppState, path: word, csv: bool) -> int {
+    pilot d = ed_document(st.ed)
+    if d == 0 { give back no_document() }
+    pilot mut files: List<word> = []
+    if csv {
+        files = export_csv(doc_sprite(d), doc_active_frame(d), path)
+    } else {
+        files = export_tiled(doc_sprite(d), doc_active_frame(d), path)
+    }
+    if io_status < 0 { give back could_not_export_tile(path, io_status) }
+    pilot mut names = ""
+    for each i in 0..files.length() {
+        pilot leaf = leaf_name(files[i])
+        if leaf.length() > 0 {
+            if names.length() > 0 { names = names + ", " }
+            names = names + leaf
+        }
+    }
+    log_push("Exported {names}")
+    give back 0
+}
+
+task flag_on(b: bool) -> int {
+    if b { give back 1 }
+    give back 0
+}
+
+task tile_enabled(st: AppState, code: int) -> bool {
+    if code == EN_HAS_TILEMAP { give back has_tilemap(st) }
+    if code == EN_HAS_SLICE { give back has_slice(st) }
+    give back false
+}
+
+task tile_run(st: AppState, action: int, p: int) -> int {
+    if action == A_NEW_TILEMAP { give back new_tilemap(st, p) }
+    if action == A_TILE_SELECT { give back tile_select(st, p) }
+    if action == A_TILE_TOGGLE_MODE {
+        pilot o = ed_options(st.ed)
+        hp_set(o, OPT_TILE_AUTO, flag_on(params_bool(p, "auto", hp_get(o, OPT_TILE_AUTO) == 0)))
+        give back 0
+    }
+    if action == A_SLICE_EDIT { give back slice_edit(st, p) }
+    if action == A_SLICE_DELETE { give back slice_delete(st) }
+    if action == A_EXPORT_TILESET { give back export_tileset_cmd(st, p) }
+    if action == A_EXPORT_TILEMAP {
+        if not path_or_ask(st, p, "file.export_tilemap", "Tiled map", "tmj") { give back 0 }
+        give back export_map(st, params_text(p, "path", ""), false)
+    }
+    if action == A_EXPORT_TILEMAP_CSV {
+        if not path_or_ask(st, p, "file.export_tilemap_csv", "CSV", "csv") { give back 0 }
+        give back export_map(st, params_text(p, "path", ""), true)
+    }
+    give back 0
+}
+
+pilot SLICE_KEYS: List<word> = ["x", "y", "width", "height", "center_x", "center_y", "center_width", "center_height", "pivot_x", "pivot_y"]
+
+task tile_register(r: int) -> void {
+    pilot nt = cmd_new("layer.new_tilemap", "New Tilemap Layer…", A_NEW_TILEMAP)
+    cmd_optional_param(nt, "width", PARAM_INT)
+    cmd_optional_param(nt, "height", PARAM_INT)
+    cmd_optional_param(nt, "tileset", PARAM_INT)
+    reg_register(r, cmd_enabled_when(nt, EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_param(cmd_new("tile.select", "Select Tile", A_TILE_SELECT), "tile", PARAM_INT), EN_HAS_TILEMAP))
+    reg_register(r, cmd_optional_param(cmd_new("tile.toggle_mode", "Toggle Tilemap Mode (Stamp / Auto)", A_TILE_TOGGLE_MODE), "auto", PARAM_BOOL))
+    pilot ed = cmd_new("slice.edit", "Edit Slice…", A_SLICE_EDIT)
+    cmd_optional_param(ed, "name", PARAM_TEXT)
+    cmd_optional_param(ed, "color", PARAM_COLOR)
+    cmd_optional_param(ed, "nine", PARAM_BOOL)
+    cmd_optional_param(ed, "pivot", PARAM_BOOL)
+    for each i in 0..SLICE_KEYS.length() { cmd_optional_param(ed, SLICE_KEYS[i], PARAM_INT) }
+    reg_register(r, cmd_enabled_when(ed, EN_HAS_SLICE))
+    reg_register(r, cmd_enabled_when(cmd_new("slice.delete", "Delete Slice", A_SLICE_DELETE), EN_HAS_SLICE))
+    reg_register(r, cmd_enabled_when(cmd_optional_param(cmd_new("file.export_tileset", "Export Tileset…", A_EXPORT_TILESET), "path", PARAM_TEXT), EN_HAS_TILEMAP))
+    reg_register(r, cmd_enabled_when(cmd_optional_param(cmd_new("file.export_tilemap", "Export Tilemap for Tiled…", A_EXPORT_TILEMAP), "path", PARAM_TEXT), EN_HAS_TILEMAP))
+    reg_register(r, cmd_enabled_when(cmd_optional_param(cmd_new("file.export_tilemap_csv", "Export Tilemap as CSV…", A_EXPORT_TILEMAP_CSV), "path", PARAM_TEXT), EN_HAS_TILEMAP))
+}
