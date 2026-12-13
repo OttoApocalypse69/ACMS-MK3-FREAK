@@ -1,0 +1,300 @@
+-- acms::color_picker: egui's colour picker widgets (egui 0.36.2 widgets/color_picker.rs).
+--
+-- The colours are Hsva shapes the widgets change in place. Not ported yet: the Linear
+-- numeric colour space (the "U8" button shows but does not toggle), copying the values
+-- (the clipboard button shows), the Blending radio buttons of Alpha::BlendOrAdditive,
+-- color_edit_button_* (needs popups) and the colour cache.
+use self::fmath::{fround, f32r, fadd, fsub, fmul, fdiv, to_u8, c32, c32_r, c32_g, c32_b, c32_a}
+use self::emath::{ERect, rect, rect_from_min_size, width, height, shrink, is_positive, center_x, center_y, remap_clamp, lerp, round_ui}
+use self::style::{Style, WV, style_wv}
+use self::context::{en_add, in_px, in_py, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG}
+use self::shapes::{sh_d, sh_begin, sh_int, sh_end, SH_MESH, SK_INSIDE, SK_MIDDLE}
+use self::mesh::{TEX_FONT, sm_vertex, sm_index, sm_vertex_count, sm_index_count}
+use self::ui::{Ui, Painter, Response, response_state, ui_allocate_response, ui_is_rect_visible, ui_horizontal_begin, ui_vertical_begin, ui_scope_end, painter_rect_filled, painter_rect_stroke, painter_circle, painter_path, painter_skip, pc}
+use self::widgets::{ui_button}
+use self::drag_value::{DragValue, dv_int, dv_speed, dv_prefix, dv_show}
+use self::ecolor::{Hsva, hsva, hsva_copy, hsva_eq, hsva_from_hsvag, hsvag_from_hsva, hsva_to_srgba_unmultiplied, hsva_from_srgba_unmultiplied, hsvag_to_color32, color32_from_rgba_unmultiplied, color32_intensity, color32_to_opaque}
+
+-- Alpha.
+pilot ALPHA_OPAQUE = 0
+pilot ALPHA_ONLY_BLEND = 1
+pilot ALPHA_BLEND_OR_ADDITIVE = 2
+
+-- The number of steps of the gradient meshes.
+pilot N = 36
+
+pilot WHITE = 0xFFFFFFFF
+pilot BLACK = 0x000000FF
+
+task contrast_color(c: int) -> int {
+    if color32_intensity(c) < 0.5 { give back WHITE }
+    give back BLACK
+}
+
+-- Shape::mesh of the sub-mesh vertices from v0 and indices from i0 up to the pool's end.
+task painter_sub_mesh(p: Painter, v0: int, i0: int) -> int {
+    if painter_skip(p) { give back en_add(p.layer, -1) }
+    pilot start = sh_d.length()
+    sh_begin(SH_MESH, p.clip.x0, p.clip.y0, p.clip.x1, p.clip.y1)
+    sh_int(TEX_FONT)
+    sh_int(v0)
+    sh_int(sm_vertex_count() - v0)
+    sh_int(i0)
+    sh_int(sm_index_count() - i0)
+    sh_end()
+    give back en_add(p.layer, start)
+}
+
+-- Mesh::add_colored_rect: vertices left-top, right-top, left-bottom, right-bottom.
+task mesh_colored_rect(v0: int, r: ERect, c: int) -> void {
+    pilot b = sm_vertex_count() - v0
+    sm_index(b)
+    sm_index(b + 1)
+    sm_index(b + 2)
+    sm_index(b + 2)
+    sm_index(b + 1)
+    sm_index(b + 3)
+    sm_vertex(r.x0, r.y0, 0.0, 0.0, c)
+    sm_vertex(r.x1, r.y0, 0.0, 0.0, c)
+    sm_vertex(r.x0, r.y1, 0.0, 0.0, c)
+    sm_vertex(r.x1, r.y1, 0.0, 0.0, c)
+}
+
+task background_checkers(p: Painter, r0: ERect) -> void {
+    pilot r = shrink(r0, 0.5)
+    if not is_positive(r) { give back }
+    pilot dark = c32(32, 32, 32, 255)
+    pilot bright = c32(128, 128, 128, 255)
+    pilot cs = fdiv(height(r), 2.0)
+    pilot n = to_u8_count(fdiv(width(r), cs))
+    pilot v0 = sm_vertex_count()
+    pilot i0 = sm_index_count()
+    mesh_colored_rect(v0, r, dark)
+    pilot mut top = true
+    for each i in 0..n {
+        pilot x = lerp(r.x0, r.x1, fdiv(i.to_num(), n.to_num()))
+        if top {
+            mesh_colored_rect(v0, rect_from_min_size(x, r.y0, cs, cs), bright)
+        } else {
+            mesh_colored_rect(v0, rect_from_min_size(x, center_y(r), cs, cs), bright)
+        }
+        top = not top
+    }
+    painter_sub_mesh(p, v0, i0)
+}
+
+-- `x.round() as u32`.
+task to_u8_count(x: num) -> int {
+    if not (x > 0.0) { give back 0 }
+    give back fround(x).to_int()
+}
+
+task show_color_at(p: Painter, color: int, r: ERect) -> void {
+    if c32_a(color) == 255 {
+        painter_rect_filled(p, r, 0, color)
+        give back
+    }
+    background_checkers(p, r)
+    if color != 0 {
+        painter_rect_filled(p, rect(r.x0, r.y0, center_x(r), r.y1), 0, color)
+        painter_rect_filled(p, rect(center_x(r), r.y0, r.x1, r.y1), 0, color32_to_opaque(color))
+    }
+}
+
+-- show_srgba_unmultiplied_at, the colour packed 0xRRGGBBAA unmultiplied.
+task show_srgba_unmultiplied_at(p: Painter, c: int, r: ERect) -> void {
+    pilot opaque = c32(c32_r(c), c32_g(c), c32_b(c), 255)
+    if c32_a(c) == 255 {
+        painter_rect_filled(p, r, 0, opaque)
+        give back
+    }
+    background_checkers(p, r)
+    painter_rect_filled(p, rect(r.x0, r.y0, center_x(r), r.y1), 0, color32_from_rgba_unmultiplied(c32_r(c), c32_g(c), c32_b(c), c32_a(c)))
+    painter_rect_filled(p, rect(center_x(r), r.y0, r.x1, r.y1), 0, opaque)
+}
+
+task show_srgba_unmultiplied(u: Ui, c: int, w: num, h: num) -> Response {
+    pilot resp = ui_allocate_response(u, w, h, SENSE_HOVER)
+    if ui_is_rect_visible(u, resp.rect) { show_srgba_unmultiplied_at(u.painter, c, resp.rect) }
+    give back resp
+}
+
+-- The colours the 1D sliders show.
+pilot SL_HUE = 0
+pilot SL_ALPHA = 1
+
+task slider_color_at(kind: int, g: Hsva, t: num) -> int {
+    if kind == SL_HUE { give back hsvag_to_color32(t, 1.0, 1.0, 1.0) }
+    give back hsvag_to_color32(g.h, g.s, g.v, t)
+}
+
+-- color_slider_1d: the new value of `value` (in sl_value).
+pilot mut sl_value = 0.0
+
+task color_slider_1d(u: Ui, value: num, kind: int, g: Hsva) -> Response {
+    sl_value = value
+    pilot resp = ui_allocate_response(u, u.style.slider_width, u.style.interact_y, SENSE_CLICK | SENSE_DRAG)
+    pilot r = resp.rect
+    if resp.pointer_down_on { sl_value = remap_clamp(in_px, r.x0, r.x1, 0.0, 1.0) }
+    if ui_is_rect_visible(u, r) {
+        pilot v = style_wv(u.style, response_state(resp))
+        background_checkers(u.painter, r)
+        pilot v0 = sm_vertex_count()
+        pilot i0 = sm_index_count()
+        for each i in 0..(N + 1) {
+            pilot t = fdiv(i.to_num(), N.to_num())
+            pilot c = slider_color_at(kind, g, t)
+            pilot x = lerp(r.x0, r.x1, t)
+            sm_vertex(x, r.y0, 0.0, 0.0, c)
+            sm_vertex(x, r.y1, 0.0, 0.0, c)
+            if i < N {
+                sm_index(2 * i)
+                sm_index(2 * i + 1)
+                sm_index(2 * i + 2)
+                sm_index(2 * i + 1)
+                sm_index(2 * i + 2)
+                sm_index(2 * i + 3)
+            }
+        }
+        painter_sub_mesh(u.painter, v0, i0)
+        painter_rect_stroke(u.painter, r, 0, v.bg_stroke_w, v.bg_stroke_c, SK_INSIDE)
+        pilot x = lerp(r.x0, r.x1, sl_value)
+        pilot rr = fdiv(height(r), 4.0)
+        pilot picked = slider_color_at(kind, g, sl_value)
+        pilot mut pts: List<num> = []
+        pts.push(x)
+        pts.push(center_y(r))
+        pts.push(fadd(x, rr))
+        pts.push(r.y1)
+        pts.push(fsub(x, rr))
+        pts.push(r.y1)
+        painter_path(u.painter, pts, true, picked, v.fg_stroke_w, contrast_color(picked), SK_MIDDLE)
+    }
+    give back resp
+}
+
+-- color_slider_2d over saturation (x) and value (y): the new values in sl_x/sl_y.
+pilot mut sl_x = 0.0
+pilot mut sl_y = 0.0
+
+task color_slider_2d(u: Ui, g: Hsva) -> Response {
+    sl_x = g.s
+    sl_y = g.v
+    pilot side = u.style.slider_width
+    pilot resp = ui_allocate_response(u, side, side, SENSE_CLICK | SENSE_DRAG)
+    pilot r = resp.rect
+    if resp.pointer_down_on {
+        sl_x = remap_clamp(in_px, r.x0, r.x1, 0.0, 1.0)
+        sl_y = remap_clamp(in_py, r.y1, r.y0, 0.0, 1.0)
+    }
+    if ui_is_rect_visible(u, r) {
+        pilot v = style_wv(u.style, response_state(resp))
+        pilot v0 = sm_vertex_count()
+        pilot i0 = sm_index_count()
+        for each xi in 0..(N + 1) {
+            for each yi in 0..(N + 1) {
+                pilot xt = fdiv(xi.to_num(), N.to_num())
+                pilot yt = fdiv(yi.to_num(), N.to_num())
+                pilot c = hsvag_to_color32(g.h, xt, yt, 1.0)
+                sm_vertex(lerp(r.x0, r.x1, xt), lerp(r.y1, r.y0, yt), 0.0, 0.0, c)
+                if xi < N and yi < N {
+                    pilot tl = yi * (N + 1) + xi
+                    sm_index(tl)
+                    sm_index(tl + 1)
+                    sm_index(tl + N + 1)
+                    sm_index(tl + 1)
+                    sm_index(tl + N + 1)
+                    sm_index(tl + N + 2)
+                }
+            }
+        }
+        painter_sub_mesh(u.painter, v0, i0)
+        painter_rect_stroke(u.painter, r, 0, v.bg_stroke_w, v.bg_stroke_c, SK_INSIDE)
+        pilot picked = hsvag_to_color32(g.h, sl_x, sl_y, 1.0)
+        painter_circle(u.painter, lerp(r.x0, r.x1, sl_x), lerp(r.y1, r.y0, sl_y), fdiv(width(r), 12.0), picked, v.fg_stroke_w, contrast_color(picked))
+    }
+    give back resp
+}
+
+-- srgba_edit_ui: the U8 and copy buttons and R/G/B/A DragValues. Changes c (0xRRGGBBAA
+-- unmultiplied, in se_srgba) and says whether it was edited.
+pilot mut se_srgba = 0
+
+task channel_edit(h: Ui, value: int, prefix: word) -> int {
+    pilot d = dv_prefix(dv_speed(dv_int(value, 0, 255), 0.5), prefix)
+    dv_show(h, d)
+    give back to_u8(d.value)
+}
+
+task srgba_edit_ui(u: Ui, c: int, alpha: int) -> bool {
+    pilot h = ui_horizontal_begin(u)
+    ui_button(h, "U8")
+    ui_button(h, "📋")
+    pilot r = channel_edit(h, c32_r(c), "R ")
+    pilot g = channel_edit(h, c32_g(c), "G ")
+    pilot b = channel_edit(h, c32_b(c), "B ")
+    pilot mut a = c32_a(c)
+    if alpha != ALPHA_OPAQUE { a = channel_edit(h, a, "A ") }
+    ui_scope_end(u, h)
+    se_srgba = c32(r, g, b, a)
+    give back se_srgba != c
+}
+
+-- color_picker_hsvag_2d on the gamma-space colour g (changed in place).
+task color_picker_hsvag_2d(u: Ui, g: Hsva, alpha: int) -> void {
+    pilot mut alpha_control = alpha
+    if g.a < 0.0 { alpha_control = ALPHA_OPAQUE }
+    pilot srgba = hsva_to_srgba_unmultiplied(hsva_from_hsvag(g))
+    if srgba_edit_ui(u, srgba, alpha_control) {
+        if g.a < 0.0 {
+            -- Additive: keep the alpha.
+            pilot keep = g.a
+            pilot n = hsvag_from_hsva(hsva_from_srgba_unmultiplied(se_srgba | 255))
+            g.h = n.h
+            g.s = n.s
+            g.v = n.v
+            g.a = keep
+        } else {
+            pilot n = hsvag_from_hsva(hsva_from_srgba_unmultiplied(se_srgba))
+            g.h = n.h
+            g.s = n.s
+            g.v = n.v
+            g.a = n.a
+        }
+    }
+    show_srgba_unmultiplied(u, hsva_to_srgba_unmultiplied(hsva_from_hsvag(g)), u.style.slider_width, u.style.interact_y)
+    color_slider_2d(u, g)
+    g.s = sl_x
+    g.v = sl_y
+    color_slider_1d(u, g.h, SL_HUE, g)
+    g.h = sl_value
+    if alpha == ALPHA_OPAQUE {
+        g.a = 1.0
+    } else {
+        if alpha == ALPHA_ONLY_BLEND {
+            if g.a < 0.0 { g.a = 0.5 }
+            color_slider_1d(u, g.a, SL_ALPHA, g)
+            g.a = sl_value
+        } else {
+            if g.a >= 0.0 {
+                color_slider_1d(u, g.a, SL_ALPHA, g)
+                g.a = sl_value
+            }
+        }
+    }
+}
+
+-- color_picker_hsva_2d: changes c in place, says whether it changed.
+task color_picker_hsva_2d(u: Ui, c: Hsva, alpha: int) -> bool {
+    pilot g = hsvag_from_hsva(c)
+    pilot v = ui_vertical_begin(u)
+    color_picker_hsvag_2d(v, g, alpha)
+    ui_scope_end(u, v)
+    pilot n = hsva_from_hsvag(g)
+    if hsva_eq(c, n) { give back false }
+    c.h = n.h
+    c.s = n.s
+    c.v = n.v
+    c.a = n.a
+    give back true
+}
