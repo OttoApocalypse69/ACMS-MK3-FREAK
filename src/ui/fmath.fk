@@ -102,10 +102,10 @@ task round_to_pixel_center(x: num, ppp: num) -> num {
     give back fdiv(fadd(fround(fsub(fmul(x, ppp), 0.5)), 0.5), ppp)
 }
 
--- emath::remap: x from [a0, a1] to [b0, b1], all in f32.
+-- emath::remap: x from [a0, a1] to [b0, b1], all in f32 (lerp: (1 - t) * b0 + t * b1).
 task fremap(x: num, a0: num, a1: num, b0: num, b1: num) -> num {
     pilot t = fdiv(fsub(x, a0), fsub(a1, a0))
-    give back fadd(b0, fmul(t, fsub(b1, b0)))
+    give back fadd(fmul(fsub(1.0, t), b0), fmul(t, b1))
 }
 
 -- Colours are packed 0xRRGGBBAA (premultiplied, as egui's Color32).

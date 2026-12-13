@@ -309,7 +309,7 @@ task remap_clamp(x: num, a0: num, a1: num, b0: num, b1: num) -> num {
     if a1 <= x { give back b1 }
     pilot t = fdiv(fsub(x, a0), fsub(a1, a0))
     if 1.0 <= t { give back b1 }
-    give back fadd(b0, fmul(t, fsub(b1, b0)))
+    give back lerp(b0, b1, t)
 }
 
 -- emath::lerp in f32.
