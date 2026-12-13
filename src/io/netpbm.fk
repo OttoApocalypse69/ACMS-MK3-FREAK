@@ -1,0 +1,528 @@
+-- acms::netpbm: Netpbm images. Port of acms-io/src/netpbm.rs: PBM (black and white), PGM
+-- (grey), PPM (colour), in their plain (text) and raw (binary) forms, and PAM, which can
+-- also hold transparency.
+--
+-- Reading follows the Netpbm specifications (https://netpbm.sourceforge.net/doc/):
+--   PBM P1 / P4: 1 is black, 0 is white. P4 packs eight pixels to a byte, most significant
+--     bit first, each row starting on a new byte.
+--   PGM P2 / P5 and PPM P3 / P6: samples from 0 to a maximum value of at most 65535; raw
+--     samples take one byte, or two (most significant first) if the maximum is over 255.
+--   PAM P7: a header of WIDTH, HEIGHT, DEPTH, MAXVAL, TUPLTYPE lines ending in ENDHDR, then
+--     raw samples. Depth 1 is grey (or black and white, where 1 is white), 2 grey and alpha,
+--     3 colour, 4 colour and alpha. Alpha is not premultiplied.
+--   Comments (# to the end of the line) may sit between any two parts of a header.
+--   A file may hold several images one after the other; they become frames.
+--
+-- Writing makes raw files with a maximum of 255. Only PAM keeps transparency: the others
+-- have none, so the picture is put on white first, and PGM and PBM then lose colour.
+use self::heap::{hp_get, hp_set, hp_len, hp_push, hp_free, hp_with_capacity}
+use self::color::{rgb, rgba, color_r, color_g, color_b, color_a, color_normalized, color_over}
+use self::image::{Image, img_new, img_free, img_none, img_byte_size, img_to_rgba_bytes}
+use self::palette::{pal_from_image, pal_len, pal_free, pal_default}
+use self::layer::{layer_image}
+use self::sprite::{MAX_SPRITE_SIZE, sprite_from_parts, sprite_frame_count, cel_sources_new, cel_sources_push}
+use self::compositor::{compose}
+use self::iofile::{io_status, io_invalid, io_unsupported, io_sprite, io_read_file, io_write_atomically, io_notes_clear, io_note, io_note_once}
+use self::palfile::{pf_extension}
+
+-- The four kinds of Netpbm image ACMS writes.
+pilot NETPBM_PBM = 0
+pilot NETPBM_PGM = 1
+pilot NETPBM_PPM = 2
+pilot NETPBM_PAM = 3
+
+pilot NB_BLACK = 0x000000FF
+pilot NB_WHITE = 0xFFFFFFFF
+
+-- Most pictures of one file that become frames.
+pilot NB_MAX_IMAGES = 4096
+-- Most bytes the pictures of one file may take together, once read.
+pilot NB_MAX_DECODED_BYTES = 1073741824
+
+-- The kind a file name asks for, by its extension, or -1. .pnm means "any of the three",
+-- and is written as colour.
+task netpbm_kind_from_path(path: word) -> int {
+    pilot ext = pf_extension(path)
+    if ext == "pbm" { give back NETPBM_PBM }
+    if ext == "pgm" { give back NETPBM_PGM }
+    if ext == "ppm" or ext == "pnm" { give back NETPBM_PPM }
+    if ext == "pam" { give back NETPBM_PAM }
+    give back -1
+}
+
+task netpbm_kind_extension(kind: int) -> word {
+    if kind == NETPBM_PBM { give back "pbm" }
+    if kind == NETPBM_PGM { give back "pgm" }
+    if kind == NETPBM_PPM { give back "ppm" }
+    give back "pam"
+}
+
+-- Whether a file name looks like a Netpbm image.
+task is_netpbm_path(path: word) -> bool {
+    give back netpbm_kind_from_path(path) >= 0
+}
+
+-- Reading through a file: nb_at is where the reader is.
+pilot mut nb_at = 0
+
+task nb_is_space(c: int) -> bool {
+    give back c == 32 or c == 9 or c == 10 or c == 13 or c == 11 or c == 12
+}
+
+-- Skips white space and comments.
+task nb_skip(b: ByteBuffer) -> void {
+    pilot n = b.length()
+    while nb_at < n {
+        pilot c = b.byte_at(nb_at)
+        if nb_is_space(c) {
+            nb_at = nb_at + 1
+        } else if c == 35 {
+            while nb_at < n and b.byte_at(nb_at) != 10 { nb_at = nb_at + 1 }
+        } else {
+            give back
+        }
+    }
+}
+
+task nb_at_end(b: ByteBuffer) -> bool {
+    nb_skip(b)
+    give back nb_at >= b.length()
+}
+
+-- Where the last nb_word starts; it ends at nb_at.
+pilot mut nb_word_start = 0
+
+-- Moves over the next run of characters that are not white space.
+task nb_word(b: ByteBuffer) -> void {
+    nb_skip(b)
+    nb_word_start = nb_at
+    pilot n = b.length()
+    while nb_at < n and not nb_is_space(b.byte_at(nb_at)) and b.byte_at(nb_at) != 35 { nb_at = nb_at + 1 }
+}
+
+task nb_word_is(b: ByteBuffer, text: word) -> bool {
+    if nb_at - nb_word_start != text.byte_length() { give back false }
+    for each i in 0..text.byte_length() {
+        if b.byte_at(nb_word_start + i) != text.byte_at(i) { give back false }
+    }
+    give back true
+}
+
+task nb_text(b: ByteBuffer, from: int, to: int) -> word {
+    pilot part = b.slice(from, to - from)
+    pilot w = part.to_word()
+    part.release()
+    give back w
+}
+
+-- The next whole number (a u32), or -IOE_INVALID. `what` names it in the error.
+task nb_number(b: ByteBuffer, what: word) -> int {
+    nb_word(b)
+    if nb_at == nb_word_start { give back io_invalid("the {what} is missing or not a number") }
+    pilot mut value = 0
+    for each i in nb_word_start..nb_at {
+        pilot c = b.byte_at(i)
+        if c < 48 or c > 57 { give back io_invalid("the {what} is missing or not a number") }
+        if value <= 4294967295 { value = value * 10 + c - 48 }
+    }
+    if value > 4294967295 { give back io_invalid("the {what} is too large") }
+    give back value
+}
+
+-- The single white-space character between a raw header and its pixels: 0 or -IOE_INVALID.
+task nb_end_of_header(b: ByteBuffer) -> int {
+    if nb_at < b.length() and nb_is_space(b.byte_at(nb_at)) {
+        nb_at = nb_at + 1
+        give back 0
+    }
+    give back io_invalid("the header does not end where it should")
+}
+
+-- Takes `count` bytes: where they start, or -IOE_INVALID if the file ends first.
+task nb_take(b: ByteBuffer, count: int) -> int {
+    if count > b.length() - nb_at { give back io_invalid("the file ends before the picture does") }
+    pilot start = nb_at
+    nb_at = nb_at + count
+    give back start
+}
+
+task nb_check_size(w: int, h: int) -> int {
+    if w == 0 or h == 0 { give back io_invalid("the picture has no pixels") }
+    if w > MAX_SPRITE_SIZE or h > MAX_SPRITE_SIZE { give back io_unsupported("the picture is {w} × {h}; ACMS takes at most {MAX_SPRITE_SIZE} × {MAX_SPRITE_SIZE}") }
+    give back 0
+}
+
+task nb_check_maxval(maxval: int) -> int {
+    if maxval >= 1 and maxval <= 65535 { give back 0 }
+    give back io_invalid("the largest value is {maxval}; it must be 1 to 65535")
+}
+
+-- A sample on a scale of 0 to `maxval`, on a scale of 0 to 255.
+task nb_scaled(value: int, maxval: int) -> int {
+    give back (value * 255 + maxval / 2) / maxval
+}
+
+-- A pixel from `channels` samples: grey (1), grey and alpha (2), colour (3) or colour and
+-- alpha (4).
+task nb_pixel(s: List<int>, channels: int, maxval: int) -> int {
+    pilot a = nb_scaled(s[0], maxval)
+    if channels == 1 { give back rgb(a, a, a) }
+    if channels == 2 { give back color_normalized(rgba(a, a, a, nb_scaled(s[1], maxval))) }
+    pilot g = nb_scaled(s[1], maxval)
+    pilot bl = nb_scaled(s[2], maxval)
+    if channels == 3 { give back rgb(a, g, bl) }
+    give back color_normalized(rgba(a, g, bl, nb_scaled(s[3], maxval)))
+}
+
+-- The pixels of a raw raster: `channels` samples a pixel, one byte each, or two if the
+-- maximum is over 255. Fills img; 0 or -IOE_INVALID.
+task nb_raw_pixels(b: ByteBuffer, img: Image, channels: int, maxval: int) -> int {
+    pilot count = img.w * img.h
+    pilot mut size = 1
+    if maxval > 255 { size = 2 }
+    pilot start = nb_take(b, count * channels * size)
+    if start < 0 { give back start }
+    pilot mut s = [0, 0, 0, 0]
+    pilot mut at = start
+    for each i in 0..count {
+        for each ch in 0..channels {
+            pilot mut v = b.byte_at(at)
+            if size == 2 { v = v * 256 + b.byte_at(at + 1) }
+            if v > maxval { give back io_invalid("a value is larger than the largest value allowed") }
+            s[ch] = v
+            at = at + size
+        }
+        hp_set(img.px, i, nb_pixel(s, channels, maxval))
+    }
+    give back 0
+}
+
+-- The pixels of a plain raster: numbers written out. Fills img; 0 or -IOE_INVALID.
+task nb_plain_pixels(b: ByteBuffer, img: Image, channels: int, maxval: int) -> int {
+    pilot count = img.w * img.h
+    pilot mut s = [0, 0, 0, 0]
+    for each i in 0..count {
+        for each ch in 0..channels {
+            pilot v = nb_number(b, "pixel value")
+            if v < 0 {
+                if nb_at >= b.length() { give back io_invalid("the file ends before the picture does") }
+                give back v
+            }
+            if v > maxval { give back io_invalid("a value is larger than the largest value allowed") }
+            s[ch] = v
+        }
+        hp_set(img.px, i, nb_pixel(s, channels, maxval))
+    }
+    give back 0
+}
+
+-- Reads one image of a PAM file, after its P7. On failure io_status is -IOE_* and the
+-- image is empty.
+task nb_read_pam(b: ByteBuffer) -> Image {
+    pilot mut w = -1
+    pilot mut h = -1
+    pilot mut depth = -1
+    pilot mut maxval = -1
+    pilot mut tupltype = ""
+    pilot mut reading = true
+    while reading {
+        nb_word(b)
+        pilot mut v = 0
+        if nb_word_is(b, "ENDHDR") {
+            reading = false
+        } else if nb_word_is(b, "WIDTH") {
+            v = nb_number(b, "width")
+            w = v
+        } else if nb_word_is(b, "HEIGHT") {
+            v = nb_number(b, "height")
+            h = v
+        } else if nb_word_is(b, "DEPTH") {
+            v = nb_number(b, "depth")
+            depth = v
+        } else if nb_word_is(b, "MAXVAL") {
+            v = nb_number(b, "largest value")
+            maxval = v
+        } else if nb_word_is(b, "TUPLTYPE") {
+            -- The rest of the line, which may hold spaces.
+            pilot n = b.length()
+            while nb_at < n and (b.byte_at(nb_at) == 32 or b.byte_at(nb_at) == 9) { nb_at = nb_at + 1 }
+            pilot start = nb_at
+            while nb_at < n and b.byte_at(nb_at) != 10 { nb_at = nb_at + 1 }
+            if tupltype != "" { tupltype = tupltype + " " }
+            tupltype = tupltype + nb_text(b, start, nb_at).trim()
+        } else if nb_at == nb_word_start {
+            io_invalid("the PAM header has no ENDHDR")
+            give back img_none()
+        } else {
+            pilot other = nb_text(b, nb_word_start, nb_at)
+            io_invalid("the PAM header has an unknown line \"{other}\"")
+            give back img_none()
+        }
+        if v < 0 { give back img_none() }
+    }
+    if w < 0 or h < 0 or depth < 0 or maxval < 0 {
+        io_invalid("the PAM header lacks its width, height, depth or largest value")
+        give back img_none()
+    }
+    if nb_end_of_header(b) < 0 or nb_check_size(w, h) < 0 or nb_check_maxval(maxval) < 0 { give back img_none() }
+    if depth < 1 or depth > 4 {
+        io_unsupported("PAM images with {depth} values per pixel cannot be read")
+        give back img_none()
+    }
+    pilot known = (depth == 1 and (tupltype == "BLACKANDWHITE" or tupltype == "GRAYSCALE")) or (depth == 2 and (tupltype == "BLACKANDWHITE_ALPHA" or tupltype == "GRAYSCALE_ALPHA")) or (depth == 3 and tupltype == "RGB") or (depth == 4 and tupltype == "RGB_ALPHA")
+    if not known {
+        pilot names = ["grey", "grey and transparency", "colour", "colour and transparency"]
+        pilot as_what = names[depth - 1]
+        io_note_once("The PAM image is of the kind \"{tupltype}\" with {depth} values per pixel; it was read as {as_what}.")
+    }
+    pilot img = img_new(w, h)
+    if nb_raw_pixels(b, img, depth, maxval) < 0 {
+        img_free(img)
+        give back img_none()
+    }
+    give back img
+}
+
+-- Reads one image, starting at its magic number. On failure io_status is -IOE_* and the
+-- image is empty.
+task nb_read_image(b: ByteBuffer) -> Image {
+    io_status = 0
+    pilot at = nb_take(b, 2)
+    pilot mut magic = at >= 0
+    if magic { magic = b.byte_at(at) == 80 and b.byte_at(at + 1) >= 49 and b.byte_at(at + 1) <= 55 }
+    if not magic {
+        io_invalid("not a Netpbm image")
+        give back img_none()
+    }
+    pilot kind = b.byte_at(at + 1) - 48
+    if kind == 7 { give back nb_read_pam(b) }
+    pilot w = nb_number(b, "width")
+    if w < 0 { give back img_none() }
+    pilot h = nb_number(b, "height")
+    if h < 0 { give back img_none() }
+    pilot mut maxval = 1
+    if kind != 1 and kind != 4 {
+        maxval = nb_number(b, "largest value")
+        if maxval < 0 { give back img_none() }
+    }
+    if nb_check_maxval(maxval) < 0 { give back img_none() }
+    if kind >= 4 and nb_end_of_header(b) < 0 { give back img_none() }
+    if nb_check_size(w, h) < 0 { give back img_none() }
+    pilot count = w * h
+    pilot img = img_new(w, h)
+    pilot mut code = 0
+    if kind == 1 {
+        -- Plain PBM: one digit per pixel, with or without space between them.
+        pilot mut i = 0
+        while i < count and code == 0 {
+            nb_skip(b)
+            if nb_at >= b.length() {
+                code = io_invalid("the file ends before the picture does")
+            } else {
+                pilot c = b.byte_at(nb_at)
+                if c == 48 {
+                    hp_set(img.px, i, NB_WHITE)
+                } else if c == 49 {
+                    hp_set(img.px, i, NB_BLACK)
+                } else {
+                    code = io_invalid("a plain PBM pixel is not 0 or 1")
+                }
+                nb_at = nb_at + 1
+            }
+            i = i + 1
+        }
+    } else if kind == 4 {
+        pilot row_bytes = (w + 7) / 8
+        pilot start = nb_take(b, row_bytes * h)
+        if start < 0 {
+            code = start
+        } else {
+            for each y in 0..h {
+                pilot row = start + y * row_bytes
+                for each x in 0..w {
+                    pilot bit = b.byte_at(row + x / 8) & (128 >> (x % 8))
+                    if bit != 0 { hp_set(img.px, y * w + x, NB_BLACK) } else { hp_set(img.px, y * w + x, NB_WHITE) }
+                }
+            }
+        }
+    } else {
+        pilot mut channels = 1
+        if kind == 3 or kind == 6 { channels = 3 }
+        if kind == 2 or kind == 3 { code = nb_plain_pixels(b, img, channels, maxval) } else { code = nb_raw_pixels(b, img, channels, maxval) }
+    }
+    if code < 0 {
+        img_free(img)
+        give back img_none()
+    }
+    give back img
+}
+
+-- Reads a Netpbm file: the sprite, or -IOE_*. Several images in one file become frames.
+-- What had to be left out is in the import notes (io_note_at).
+task import_netpbm(b: ByteBuffer) -> int {
+    io_notes_clear()
+    nb_at = 0
+    pilot images = hp_with_capacity(8)
+    pilot mut fw = 0
+    pilot mut fh = 0
+    pilot mut decoded = 0
+    pilot mut skipped = 0
+    pilot mut reading = true
+    while reading {
+        if hp_len(images) + skipped >= NB_MAX_IMAGES or decoded > NB_MAX_DECODED_BYTES {
+            pilot read = hp_len(images)
+            io_note("The file holds more pictures than ACMS opens; the first {read} were read.")
+            reading = false
+        } else {
+            pilot img = nb_read_image(b)
+            if img.px == 0 {
+                -- What follows a good image may be anything; the images before it stand.
+                if hp_len(images) == 0 {
+                    hp_free(images)
+                    give back io_status
+                }
+                pilot read = hp_len(images)
+                io_note("After {read} pictures the file holds something that is not one; the rest was left out.")
+                reading = false
+            } else {
+                -- A picture left out was read all the same: it counts.
+                decoded = decoded + img_byte_size(img)
+                if hp_len(images) == 0 {
+                    fw = img.w
+                    fh = img.h
+                }
+                if img.w != fw or img.h != fh {
+                    skipped = skipped + 1
+                    img_free(img)
+                } else {
+                    hp_push(images, img.px)
+                }
+                if nb_at_end(b) { reading = false }
+            }
+        }
+    }
+    io_status = 0
+    if skipped > 0 { io_note("{skipped} pictures in the file are not the size of the first, and were left out.") }
+
+    pilot first = Image { w: fw, h: fh, px: hp_get(images, 0) }
+    pilot mut palette = pal_from_image(first)
+    if pal_len(palette) == 0 {
+        pal_free(palette)
+        palette = pal_default()
+    }
+    pilot frames = hp_with_capacity(hp_len(images))
+    pilot sources = cel_sources_new()
+    for each i in 0..hp_len(images) {
+        hp_push(frames, 100)
+        cel_sources_push(sources, 1, i, 0, 0, Image { w: fw, h: fh, px: hp_get(images, i) })
+    }
+    pilot layers = hp_with_capacity(1)
+    hp_push(layers, layer_image(1, "Layer 1"))
+    pilot s = sprite_from_parts(fw, fh, palette, layers, frames, sources)
+    for each i in 0..hp_len(images) { hp_free(hp_get(images, i)) }
+    hp_free(images)
+    hp_free(sources)
+    if s < 0 { give back io_sprite(s) }
+    give back s
+}
+
+-- import_netpbm from a file.
+task import_netpbm_from_path(path: word) -> int {
+    pilot bytes = io_read_file(path)
+    if io_status < 0 {
+        bytes.release()
+        give back io_status
+    }
+    pilot s = import_netpbm(bytes)
+    bytes.release()
+    give back s
+}
+
+-- What became of the picture on its way into a Netpbm file: pixels that were partly or
+-- wholly transparent and were put on white, and pixels whose colour was lost (made grey
+-- for PGM, or black or white for PBM).
+pilot mut nb_on_white = 0
+pilot mut nb_changed = 0
+
+-- How light a colour looks, 0 to 255, by the weights PGM tools use (ITU-R BT.601).
+task nb_luminance(c: int) -> int {
+    give back (299 * color_r(c) + 587 * color_g(c) + 114 * color_b(c) + 500) / 1000
+}
+
+-- One frame of a sprite, flattened, as a Netpbm image of the given kind. On failure
+-- io_status is -IOE_* and the buffer is empty; nb_on_white and nb_changed report.
+task export_netpbm(s: int, frame: int, kind: int) -> ByteBuffer {
+    io_status = 0
+    nb_on_white = 0
+    nb_changed = 0
+    if frame < 0 or frame >= sprite_frame_count(s) {
+        pilot shown = frame + 1
+        io_unsupported("there is no frame {shown}")
+        give back ByteBuffer::new()
+    }
+    pilot picture = compose(s, frame)
+    pilot w = picture.w
+    pilot h = picture.h
+    pilot mut out = ByteBuffer::new()
+    if kind == NETPBM_PBM { out.write_word("P4\n{w} {h}\n") }
+    if kind == NETPBM_PGM { out.write_word("P5\n{w} {h}\n255\n") }
+    if kind == NETPBM_PPM { out.write_word("P6\n{w} {h}\n255\n") }
+    if kind == NETPBM_PAM {
+        out.write_word("P7\nWIDTH {w}\nHEIGHT {h}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n")
+        pilot raw = img_to_rgba_bytes(picture)
+        for each i in 0..raw.length() { out.write_byte(raw.byte_at(i)) }
+        raw.release()
+        img_free(picture)
+        give back out
+    }
+    for each y in 0..h {
+        pilot mut bits = 0
+        pilot mut nbits = 0
+        for each x in 0..w {
+            pilot pixel = hp_get(picture.px, y * w + x)
+            if color_a(pixel) != 255 { nb_on_white = nb_on_white + 1 }
+            pilot c = color_over(pixel, NB_WHITE)
+            if kind == NETPBM_PPM {
+                out.write_byte(color_r(c))
+                out.write_byte(color_g(c))
+                out.write_byte(color_b(c))
+            } else if kind == NETPBM_PGM {
+                if not (color_r(c) == color_g(c) and color_g(c) == color_b(c)) { nb_changed = nb_changed + 1 }
+                out.write_byte(nb_luminance(c))
+            } else {
+                if c != NB_BLACK and c != NB_WHITE { nb_changed = nb_changed + 1 }
+                bits = bits * 2
+                if nb_luminance(c) < 128 { bits = bits + 1 }
+                nbits = nbits + 1
+                if nbits == 8 {
+                    out.write_byte(bits)
+                    bits = 0
+                    nbits = 0
+                }
+            }
+        }
+        if kind == NETPBM_PBM and nbits > 0 {
+            while nbits < 8 {
+                bits = bits * 2
+                nbits = nbits + 1
+            }
+            out.write_byte(bits)
+        }
+    }
+    img_free(picture)
+    give back out
+}
+
+-- export_netpbm into a file, of the kind its name asks for: 0 or -IOE_*.
+task export_netpbm_to_path(s: int, frame: int, path: word) -> int {
+    pilot kind = netpbm_kind_from_path(path)
+    if kind < 0 { give back io_unsupported("the file name must end in .pbm, .pgm, .ppm, .pnm or .pam to say which kind to write") }
+    pilot bytes = export_netpbm(s, frame, kind)
+    if io_status < 0 {
+        bytes.release()
+        give back io_status
+    }
+    pilot r = io_write_atomically(path, bytes)
+    bytes.release()
+    give back r
+}

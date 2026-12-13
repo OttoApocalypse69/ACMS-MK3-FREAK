@@ -37,6 +37,7 @@ json = "src/io/json.fk"
 zip = "src/io/zip.fk"
 acms = "src/io/acms.fk"
 palfile = "src/io/palfile.fk"
+netpbm = "src/io/netpbm.fk"
 
 [tests]
 heap = "tests/heap_test.fk"
