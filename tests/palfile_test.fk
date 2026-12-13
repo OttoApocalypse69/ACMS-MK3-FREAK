@@ -1,0 +1,172 @@
+-- Port of the tests in acms-io/src/palette.rs: palette files.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::color::{rgb}
+use self::image::{img_new, img_set, img_free}
+use self::palette::{MAX_PALETTE_COLORS, pal_new, pal_push_named, pal_push, pal_len, pal_color, pal_has_name, pal_name, pal_equal, pal_free}
+use self::iofile::{IOE_IO, IOE_INVALID, IOE_UNSUPPORTED, io_message, io_write_atomically}
+use self::png::{png_encode}
+use self::palfile::{PALETTE_GPL, PALETTE_HEX, PALETTE_PAL, parse_palette, format_palette, load_palette, save_palette, palfile_truncated}
+use self::testkit::{testkit_temp_path, testkit_cleanup}
+
+pilot RED = 0xFF0000FF
+pilot TEAL = 0x2A9D9CFF
+pilot BLACK = 0x000000FF
+
+task sample() -> int {
+    pilot p = pal_new()
+    pal_push_named(p, RED, "Signal red")
+    pal_push(p, TEAL, 0)
+    pal_push(p, BLACK, 0)
+    give back p
+}
+
+task bytes_of(text: word) -> ByteBuffer {
+    pilot b = ByteBuffer::new()
+    b.write_word(text)
+    give back b
+}
+
+task parse(text: word, format: int) -> int {
+    pilot b = bytes_of(text)
+    pilot p = parse_palette(b, format)
+    b.release()
+    give back p
+}
+
+-- The colours of a palette as hex words, comma separated.
+task colors(p: int) -> word {
+    pilot mut out = ""
+    for each i in 0..pal_len(p) { out = out + "{pal_color(p, i)}," }
+    give back out
+}
+
+-- The message of a failed parse.
+task error_of(text: word, format: int) -> word {
+    pilot p = parse(text, format)
+    if p > 0 {
+        pal_free(p)
+        give back "no error"
+    }
+    give back io_message(p)
+}
+
+task every_format_round_trips_its_colours() -> void {
+    for each format in [PALETTE_GPL, PALETTE_HEX, PALETTE_PAL] {
+        pilot parsed = parse(format_palette(sample(), format, "Sample"), format)
+        test_assert("parsed {format}", parsed > 0)
+        test_assert_word("colours {format}", colors(sample()), colors(parsed))
+    }
+    -- Only GIMP palettes have names.
+    pilot gimp = parse(format_palette(sample(), PALETTE_GPL, "Sample"), PALETTE_GPL)
+    test_assert("names kept", pal_equal(sample(), gimp))
+}
+
+task the_files_look_like_other_programs_write_them() -> void {
+    test_assert_word("gpl", "GIMP Palette\nName: Sample\nColumns: 3\n#\n255   0   0\tSignal red\n 42 157 156\tUntitled\n  0   0   0\tUntitled\n", format_palette(sample(), PALETTE_GPL, "Sample"))
+    test_assert_word("hex", "ff0000\n2a9d9c\n000000\n", format_palette(sample(), PALETTE_HEX, "Sample"))
+    test_assert_word("pal", "JASC-PAL\n0100\n3\n255 0 0\n42 157 156\n0 0 0\n", format_palette(sample(), PALETTE_PAL, "Sample"))
+}
+
+task files_written_by_other_programs_are_read() -> void {
+    pilot gimp = parse("GIMP Palette\r\nName: Sunset\r\nColumns: 4\r\n# a comment\r\n\r\n255 0 0\tred\r\n  42\t157\t156\r\n0 0 0 Index 2\r\n", PALETTE_GPL)
+    test_assert_word("gimp colours", "{RED},{TEAL},{BLACK},", colors(gimp))
+    test_assert_word("red", "red", pal_name(gimp, 0))
+    test_assert("no name", not pal_has_name(gimp, 1))
+    test_assert_word("index 2", "Index 2", pal_name(gimp, 2))
+
+    pilot bom = ByteBuffer::new()
+    bom.write_byte(239)
+    bom.write_byte(187)
+    bom.write_byte(191)
+    bom.write_word("; from lospec\n#FF0000\n2a9d9c\n\n000000\n")
+    pilot hex = parse_palette(bom, PALETTE_HEX)
+    test_assert_word("hex colours", "{RED},{TEAL},{BLACK},", colors(hex))
+
+    pilot jasc = parse("JASC-PAL\n0100\n2\n255 0 0\n42 157 156\n", PALETTE_PAL)
+    test_assert_word("jasc colours", "{RED},{TEAL},", colors(jasc))
+}
+
+task broken_files_are_errors_that_say_where() -> void {
+    test_assert("gpl line 1", error_of("255 0 0", PALETTE_GPL).contains("line 1"))
+    test_assert("gpl line 3", error_of("GIMP Palette\n255 0 0\n300 0 0\n", PALETTE_GPL).contains("line 3"))
+    test_assert("hex line 2", error_of("ff0000\nnope\n", PALETTE_HEX).contains("line 2"))
+    test_assert("promises", error_of("JASC-PAL\n0100\n3\n1 2 3\n", PALETTE_PAL).contains("promises 3"))
+    test_assert("missing", error_of("JASC-PAL\n0100\n", PALETTE_PAL).contains("missing"))
+    test_assert("no colours", error_of("", PALETTE_HEX).contains("no colours"))
+
+    pilot mut many = ""
+    for each n in 0..300 { many = many + "0000" + format_palette_hex_byte(n) + "\n" }
+    test_assert_int("too many", 0 - IOE_UNSUPPORTED, parse(many, PALETTE_HEX))
+}
+
+-- Two hex digits of a number below 256, then the rest as the low byte: enough to give 300
+-- different lines.
+task format_palette_hex_byte(n: int) -> word {
+    pilot digits = "0123456789abcdef"
+    give back digits.substring((n >> 4) & 15, 1) + digits.substring(n & 15, 1)
+}
+
+task palettes_are_saved_and_loaded_by_extension() -> void {
+    for each extension in ["gpl", "hex", "PAL"] {
+        pilot path = testkit_temp_path("palette.{extension}")
+        test_assert_int("save {extension}", 0, save_palette(sample(), path))
+        pilot loaded = load_palette(path)
+        test_assert("loaded {extension}", loaded > 0)
+        test_assert_word("colours {extension}", colors(sample()), colors(loaded))
+        test_assert("not truncated", not palfile_truncated)
+        testkit_cleanup(path)
+    }
+
+    pilot path = testkit_temp_path("palette.txt")
+    test_assert_int("save txt", 0 - IOE_UNSUPPORTED, save_palette(sample(), path))
+    io_write_atomically(path, bytes_of("ff0000"))
+    test_assert_int("load txt", 0 - IOE_UNSUPPORTED, load_palette(path))
+    testkit_cleanup(path)
+    pilot missing = testkit_temp_path("missing.gpl")
+    test_assert_int("missing", 0 - IOE_IO, load_palette(missing))
+}
+
+task a_png_gives_its_colours() -> void {
+    pilot img = img_new(2, 2)
+    img_set(img, 0, 0, TEAL)
+    img_set(img, 1, 0, RED)
+    img_set(img, 1, 1, TEAL)
+    pilot path = testkit_temp_path("palette.png")
+    io_write_atomically(path, png_encode(img))
+    pilot loaded = load_palette(path)
+    test_assert_word("png colours", "{TEAL},{RED},", colors(loaded))
+
+    io_write_atomically(path, png_encode(img_new(2, 2)))
+    test_assert_int("empty picture", 0 - IOE_INVALID, load_palette(path))
+    testkit_cleanup(path)
+}
+
+task a_palette_with_more_colours_than_can_be_used_stops_at_the_first_too_many() -> void {
+    pilot mut hex = ""
+    for each i in 0..MAX_PALETTE_COLORS { hex = hex + "ff0000\n" }
+    pilot fits = parse(hex, PALETTE_HEX)
+    test_assert("256 fit", fits > 0)
+    test_assert_int("one too many", 0 - IOE_UNSUPPORTED, parse(hex + "ff0000\n", PALETTE_HEX))
+    -- A JASC header promising too many is refused at once.
+    test_assert_int("header", 0 - IOE_UNSUPPORTED, parse("JASC-PAL\n0100\n100000\n255 0 0\n", PALETTE_PAL))
+}
+
+task palette_files_are_read_only_up_to_a_size_no_palette_needs() -> void {
+    pilot path = testkit_temp_path("huge.hex")
+    pilot big = ByteBuffer::new()
+    repeat 2097152 times { big.write_byte(10) }
+    io_write_atomically(path, big)
+    test_assert_int("huge", 0 - IOE_UNSUPPORTED, load_palette(path))
+    testkit_cleanup(path)
+}
+
+task main() {
+    every_format_round_trips_its_colours()
+    the_files_look_like_other_programs_write_them()
+    files_written_by_other_programs_are_read()
+    broken_files_are_errors_that_say_where()
+    palettes_are_saved_and_loaded_by_extension()
+    a_png_gives_its_colours()
+    a_palette_with_more_colours_than_can_be_used_stops_at_the_first_too_many()
+    palette_files_are_read_only_up_to_a_size_no_palette_needs()
+}
