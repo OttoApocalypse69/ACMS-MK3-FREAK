@@ -14,6 +14,7 @@ mod shot {
         h: usize,
         px: Vec<[f32; 4]>,
         linear: bool,
+        repeat: bool,
     }
 
     fn apply(textures: &mut HashMap<TextureId, Tex>, delta: &egui::TexturesDelta) {
@@ -30,9 +31,10 @@ mod shot {
                 ),
             };
             let linear = d.options.magnification == egui::TextureFilter::Linear;
+            let repeat = d.options.wrap_mode == egui::TextureWrapMode::Repeat;
             match d.pos {
                 None => {
-                    textures.insert(*id, Tex { w, h, px: src, linear });
+                    textures.insert(*id, Tex { w, h, px: src, linear, repeat });
                 }
                 Some([x0, y0]) => {
                     let t = textures.get_mut(id).unwrap();
@@ -48,9 +50,13 @@ mod shot {
     }
 
     fn sample(t: &Tex, u: f32, v: f32) -> [f32; 4] {
+        // The sampler's address mode: clamp to the edge, or wrap around (Repeat).
+        let wrap = |i: i64, n: usize| -> usize {
+            if t.repeat { i.rem_euclid(n as i64) as usize } else { i.clamp(0, n as i64 - 1) as usize }
+        };
         if !t.linear {
-            let x = ((u * t.w as f32).floor() as i64).clamp(0, t.w as i64 - 1) as usize;
-            let y = ((v * t.h as f32).floor() as i64).clamp(0, t.h as i64 - 1) as usize;
+            let x = wrap((u * t.w as f32).floor() as i64, t.w);
+            let y = wrap((v * t.h as f32).floor() as i64, t.h);
             return t.px[y * t.w + x];
         }
         let px = u * t.w as f32 - 0.5;
@@ -60,9 +66,7 @@ mod shot {
         let x0 = px.floor() as i64;
         let y0 = py.floor() as i64;
         let get = |x: i64, y: i64| {
-            let x = x.clamp(0, t.w as i64 - 1) as usize;
-            let y = y.clamp(0, t.h as i64 - 1) as usize;
-            t.px[y * t.w + x]
+            t.px[wrap(y, t.h) * t.w + wrap(x, t.w)]
         };
         let (a, b, c, d) = (get(x0, y0), get(x0 + 1, y0), get(x0, y0 + 1), get(x0 + 1, y0 + 1));
         let mut out = [0.0; 4];
