@@ -1,0 +1,152 @@
+-- acms::panels: the dock panels of the app (acms-app panels.rs, canvas.rs, layers_panel.rs).
+--
+-- Each panel draws into the Ui egui_dock gives its tab. The editor is the core's (ed_*).
+-- Until the app's command registry is ported, panels change the editor directly where
+-- panels.rs runs a command (app_* seams below).
+use self::heap::{hp_get}
+use self::color::{color_to_hex, color_from_hex}
+use self::editor::{ed_primary, ed_secondary, ed_set_primary, ed_set_secondary, ed_swap_colors, ed_tool_count, ed_tool_id, ed_tool_name, ed_active_tool, ed_document}
+use self::emath::{ERect, height, intersect, ALIGN_MIN, ALIGN_CENTER}
+use self::fmath::{fmul, fclamp}
+use self::style::{Style, TS_MONOSPACE, WRAP_TRUNCATE, tokens}
+use self::context::{SENSE_CLICK, SENSE_DRAG}
+use self::shapes::{SK_INSIDE}
+use self::ui::{Ui, Response, ui_horizontal_begin, ui_scope_begin, ui_scope_end, ui_style_mut, ui_available_width, ui_available_rect_before_wrap, ui_allocate_exact_size, ae_rect, painter_with_clip, painter_rect_filled, painter_rect_stroke, ub_new, ub_max_rect, ui_with_layout_begin, layout_top_down, layout_top_down_justified, ui_add_space}
+use self::widgets::{WText, rich, wt_weak, label, ui_button, ui_heading, button_new, button_selected, button_frame, button_ui, Button}
+use self::text_edit::{te_singleline, te_font, te_desired_width, te_show}
+use self::ecolor::{Hsva, hsva_from_srgba_unmultiplied, hsva_to_srgba_unmultiplied}
+use self::color_picker::{color_picker_hsva_2d, ALPHA_ONLY_BLEND}
+
+-- panels.rs no_sprite.
+task no_sprite(u: Ui) -> void {
+    label(u, wt_weak(rich("No sprite open")))
+}
+
+-- ---------------------------------------------------------------------------
+-- Tools.
+
+-- Button::selectable.
+task selectable_label(u: Ui, selected: bool, text: word) -> Response {
+    pilot b = button_frame(button_selected(button_new(rich(text)), selected), true)
+    b.frame_when_inactive = selected
+    give back button_ui(u, b)
+}
+
+-- The clicked tool's id, or "" (the app runs tool.<id>).
+pilot mut tools_clicked = ""
+
+task tools(u: Ui, ed: int) -> void {
+    tools_clicked = ""
+    pilot active = ed_active_tool(ed)
+    pilot l = ui_with_layout_begin(u, layout_top_down_justified(ALIGN_MIN))
+    -- Compact rows: the whole list should fit without scrolling in the default layout.
+    pilot s = ui_style_mut(l)
+    s.item_y = 1.0
+    s.interact_y = 22.0
+    s.wrap_mode = WRAP_TRUNCATE
+    s.button_pad_y = 2.0
+    for each i in 0..ed_tool_count(ed) {
+        pilot id = ed_tool_id(ed, i)
+        if selectable_label(l, active == id, ed_tool_name(ed, i)).clicked { tools_clicked = id }
+    }
+    ui_scope_end(u, l)
+}
+
+-- ---------------------------------------------------------------------------
+-- Colour.
+
+pilot SLOT_PRIMARY = 0
+pilot SLOT_SECONDARY = 1
+
+shape ColourUi {
+    slot: int
+    hex: word
+    hex_edited: bool
+    hsva: Hsva
+    has_hsva_for: bool
+    hsva_for: int
+}
+
+task colour_ui_new() -> ColourUi {
+    give back ColourUi { slot: SLOT_PRIMARY, hex: "", hex_edited: false, hsva: hsva_from_srgba_unmultiplied(0), has_hsva_for: false, hsva_for: 0 }
+}
+
+task color_of(ed: int, slot: int) -> int {
+    if slot == SLOT_PRIMARY { give back ed_primary(ed) }
+    give back ed_secondary(ed)
+}
+
+-- color.set_primary / color.set_secondary.
+task app_set_colour(ed: int, slot: int, c: int) -> void {
+    if slot == SLOT_PRIMARY { ed_set_primary(ed, c) } else { ed_set_secondary(ed, c) }
+}
+
+-- panels.rs swatch (opaque colours only so far: the checkers of translucent ones TODO).
+task swatch(u: Ui, color: int, w: num, h: num, ring: bool) -> Response {
+    pilot resp = ui_allocate_exact_size(u, w, h, SENSE_CLICK | SENSE_DRAG)
+    pilot r = ae_rect
+    painter_rect_filled(u.painter, r, 0, color)
+    if ring {
+        painter_rect_stroke(u.painter, r, 2, 2.0, u.style.selection_stroke_c, SK_INSIDE)
+    } else {
+        painter_rect_stroke(u.painter, r, 2, 1.0, u.style.w_noninteractive.bg_stroke_c, SK_INSIDE)
+    }
+    give back resp
+}
+
+task colour(u: Ui, ed: int, panel: ColourUi) -> void {
+    pilot h = ui_horizontal_begin(u)
+    for each slot in 0..2 {
+        pilot resp = swatch(h, color_of(ed, slot), 36.0, 28.0, panel.slot == slot)
+        if resp.clicked and panel.slot != slot {
+            panel.slot = slot
+            panel.hex_edited = false
+        }
+    }
+    if ui_button(h, "Swap").clicked { ed_swap_colors(ed) }
+    -- The hex field shows the selected colour unless the user is typing in it.
+    if not panel.hex_edited { panel.hex = color_to_hex(color_of(ed, panel.slot)) }
+    pilot field = te_desired_width(te_font(te_singleline(panel.hex), TS_MONOSPACE), 84.0)
+    pilot resp = te_show(h, field)
+    panel.hex = field.text
+    if resp.changed { panel.hex_edited = true }
+    ui_scope_end(u, h)
+    -- Follow the colour when something else changed it (palette, eyedropper, swap, hex).
+    pilot current = color_of(ed, panel.slot)
+    if not panel.has_hsva_for or panel.hsva_for != current {
+        panel.hsva = hsva_from_srgba_unmultiplied(current)
+        panel.has_hsva_for = true
+        panel.hsva_for = current
+    }
+    pilot s = ui_style_mut(u)
+    s.slider_width = fclamp(ui_available_width(u), 100.0, 130.0)
+    if color_picker_hsva_2d(u, panel.hsva, ALPHA_ONLY_BLEND) {
+        pilot picked = hsva_to_srgba_unmultiplied(panel.hsva)
+        panel.hsva_for = picked
+        app_set_colour(ed, panel.slot, picked)
+    }
+}
+
+-- ---------------------------------------------------------------------------
+-- Canvas.
+
+-- canvas.rs empty_state: the Canvas panel with no sprite open. The surface fill is
+-- CanvasUi::show's, before it finds there is no document.
+task canvas_empty(u: Ui, theme: int) -> void {
+    pilot viewport = ui_available_rect_before_wrap(u)
+    painter_rect_filled(painter_with_clip(u.painter, intersect(u.painter.clip, viewport)), viewport, 0, tokens(theme).surface)
+    pilot sc = ui_scope_begin(u, ub_max_rect(ub_new(), viewport))
+    pilot v = ui_with_layout_begin(sc, layout_top_down(ALIGN_CENTER))
+    pilot mut space = fmul(height(viewport), 0.32)
+    if space < 12.0 { space = 12.0 }
+    ui_add_space(v, space)
+    ui_heading(v, "No sprite open")
+    ui_add_space(v, 4.0)
+    ui_button(v, "New Sprite…")
+    ui_button(v, "Open…")
+    ui_add_space(v, 4.0)
+    label(v, wt_weak(rich("Ctrl+Shift+P opens the command palette")))
+    label(v, wt_weak(rich("A file dropped on the window is opened")))
+    ui_scope_end(sc, v)
+    ui_scope_end(u, sc)
+}

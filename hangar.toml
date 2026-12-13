@@ -66,6 +66,7 @@ text_edit = "src/egui/text_edit.fk"
 drag_value = "src/egui/drag_value.fk"
 ecolor = "src/egui/ecolor.fk"
 color_picker = "src/egui/color_picker.fk"
+panels = "src/app/panels.fk"
 
 [tests]
 heap = "tests/heap_test.fk"
