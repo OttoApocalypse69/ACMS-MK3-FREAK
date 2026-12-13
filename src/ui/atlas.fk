@@ -1,0 +1,213 @@
+-- acms::atlas: the font texture. Port of epaint 0.36.2 texture_atlas.rs.
+--
+-- Glyphs and the pre-rasterized discs share one texture of premultiplied white pixels
+-- (alpha = coverage after the colour transfer function). Allocation follows epaint exactly
+-- (rows left to right, 1 px padding, the height doubles when it runs out), so glyphs end
+-- up at the same uv rects as in the Rust build.
+use std::math
+use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fsqrt, fceil, to_u8, trunc_int}
+
+-- FontColorTransferFunction.
+pilot TF_OFF = 0
+pilot TF_TWO_COVERAGE = 1
+
+pilot ATLAS_PADDING = 1
+pilot LARGEST_CIRCLE_RADIUS = 8.0
+
+pilot mut at_w = 0
+pilot mut at_h = 0
+pilot mut at_px: List<int> = [0]
+pilot mut at_cursor_x = 0
+pilot mut at_cursor_y = 0
+pilot mut at_row_height = 0
+pilot mut at_overflowed = false
+pilot mut at_transfer = TF_TWO_COVERAGE
+
+-- Dirty region since the last at_take_dirty (x0 = -1: nothing).
+pilot mut at_dirty_x0 = -1
+pilot mut at_dirty_y0 = 0
+pilot mut at_dirty_x1 = 0
+pilot mut at_dirty_y1 = 0
+
+-- Discs: radius in texels and their texel rects.
+pilot mut ad_r: List<num> = [0.0]
+pilot mut ad_x0: List<int> = [0]
+pilot mut ad_y0: List<int> = [0]
+pilot mut ad_x1: List<int> = [0]
+pilot mut ad_y1: List<int> = [0]
+
+-- Where at_allocate put the last rect.
+pilot mut at_ax = 0
+pilot mut at_ay = 0
+
+-- FontColorTransferFunction::alpha_from_coverage then linear_u8_from_linear_f32.
+task at_alpha8(coverage0: num) -> int {
+    pilot mut c = coverage0
+    if c < 0.0 { c = 0.0 }
+    if c > 1.0 { c = 1.0 }
+    pilot mut alpha = c
+    if at_transfer == TF_TWO_COVERAGE { alpha = fsub(fmul(2.0, c), fmul(c, c)) }
+    give back to_u8(fadd(fmul(alpha, 255.0), 0.5))
+}
+
+-- The atlas colour of a rasterizer coverage byte (to_atlas_color).
+task at_color_from_u8(a: int) -> int {
+    pilot mut v = a
+    if at_transfer == TF_TWO_COVERAGE {
+        pilot c = f32r(a.to_num() / 255.0)
+        v = to_u8(fadd(fmul(fsub(fmul(2.0, c), fmul(c, c)), 255.0), 0.5))
+    }
+    give back (v << 24) | (v << 16) | (v << 8) | v
+}
+
+task at_color_from_coverage(coverage: num) -> int {
+    pilot v = at_alpha8(coverage)
+    give back (v << 24) | (v << 16) | (v << 8) | v
+}
+
+task at_set(x: int, y: int, c: int) -> void {
+    at_px[y * at_w + x] = c
+}
+
+task at_get(x: int, y: int) -> int {
+    give back at_px[y * at_w + x]
+}
+
+task at_mark_dirty(x0: int, y0: int, x1: int, y1: int) -> void {
+    if at_dirty_x0 < 0 {
+        at_dirty_x0 = x0
+        at_dirty_y0 = y0
+        at_dirty_x1 = x1
+        at_dirty_y1 = y1
+        give back
+    }
+    if x0 < at_dirty_x0 { at_dirty_x0 = x0 }
+    if y0 < at_dirty_y0 { at_dirty_y0 = y0 }
+    if x1 > at_dirty_x1 { at_dirty_x1 = x1 }
+    if y1 > at_dirty_y1 { at_dirty_y1 = y1 }
+}
+
+task at_max_height() -> int {
+    if at_w > at_h { give back at_w }
+    give back at_h
+}
+
+-- TextureAtlas::allocate: puts a w x h rect at (at_ax, at_ay).
+task at_allocate(w: int, h: int) -> void {
+    if at_cursor_x + w > at_w {
+        at_cursor_x = 0
+        at_cursor_y = at_cursor_y + at_row_height + ATLAS_PADDING
+        at_row_height = 0
+    }
+    if h > at_row_height { at_row_height = h }
+    pilot required = at_cursor_y + at_row_height
+    if required > at_max_height() {
+        at_cursor_x = 0
+        at_cursor_y = at_h / 3
+        at_overflowed = true
+    } else {
+        pilot mut nh = at_h
+        while required >= nh { nh = nh * 2 }
+        if nh != at_h {
+            for each i in 0..at_w * (nh - at_h) { at_px.push(0) }
+            at_h = nh
+            at_mark_dirty(0, 0, at_w, at_h)
+        }
+    }
+    at_ax = at_cursor_x
+    at_ay = at_cursor_y
+    at_cursor_x = at_cursor_x + w + ATLAS_PADDING
+    at_mark_dirty(at_ax, at_ay, at_ax + w, at_ay + h)
+}
+
+-- TextureAtlas::new.
+task at_new(w: int, h: int, transfer: int) -> void {
+    at_w = w
+    at_h = h
+    at_transfer = transfer
+    at_px.clear()
+    for each i in 0..w * h { at_px.push(0) }
+    at_cursor_x = 0
+    at_cursor_y = 0
+    at_row_height = 0
+    at_overflowed = false
+    at_dirty_x0 = 0
+    at_dirty_y0 = 0
+    at_dirty_x1 = w
+    at_dirty_y1 = h
+    ad_r.clear()
+    ad_x0.clear()
+    ad_y0.clear()
+    ad_x1.clear()
+    ad_y1.clear()
+    at_allocate(1, 1)
+    at_set(0, 0, 0xFFFFFFFF)
+    pilot mut i = 0
+    pilot mut going = true
+    while going {
+        pilot r = f32r(math::pow(2.0, f32r(fsub(fdiv(i.to_num(), 2.0), 1.0))))
+        if r > LARGEST_CIRCLE_RADIUS {
+            going = false
+        } else {
+            pilot hw = trunc_int(fceil(fadd(r, 0.5)))
+            pilot dw = 2 * hw + 1
+            at_allocate(dw, dw)
+            pilot x = at_ax
+            pilot y = at_ay
+            for each ix in 0..dw {
+                pilot dx = ix - hw
+                for each iy in 0..dw {
+                    pilot dy = iy - hw
+                    pilot dist = fsqrt((dx * dx + dy * dy).to_num())
+                    at_set(x + hw + dx, y + hw + dy, at_color_from_coverage(disc_coverage(dist, r)))
+                }
+            }
+            ad_r.push(r)
+            ad_x0.push(x)
+            ad_y0.push(y)
+            ad_x1.push(x + dw)
+            ad_y1.push(y + dw)
+            i = i + 1
+        }
+    }
+}
+
+-- remap_clamp(distance, (r - 0.5)..=(r + 0.5), 1.0..=0.0)
+task disc_coverage(dist: num, r: num) -> num {
+    pilot a = fsub(r, 0.5)
+    pilot b = fadd(r, 0.5)
+    if dist <= a { give back 1.0 }
+    if b <= dist { give back 0.0 }
+    pilot t = fdiv(fsub(dist, a), fsub(b, a))
+    if 1.0 <= t { give back 0.0 }
+    give back fadd(fmul(fsub(1.0, t), 1.0), fmul(t, 0.0))
+}
+
+-- Number of discs and the fields of PreparedDisc k (r, w, uv rect normalized by size).
+task at_disc_count() -> int {
+    give back ad_r.length()
+}
+
+task at_disc_r(k: int) -> num {
+    give back ad_r[k]
+}
+
+task at_disc_w(k: int) -> num {
+    give back (ad_x1[k] - ad_x0[k]).to_num()
+}
+
+task at_disc_u0(k: int) -> num {
+    give back fmul(ad_x0[k].to_num(), fdiv(1.0, at_w.to_num()))
+}
+
+task at_disc_v0(k: int) -> num {
+    give back fmul(ad_y0[k].to_num(), fdiv(1.0, at_h.to_num()))
+}
+
+task at_disc_u1(k: int) -> num {
+    give back fmul(ad_x1[k].to_num(), fdiv(1.0, at_w.to_num()))
+}
+
+task at_disc_v1(k: int) -> num {
+    give back fmul(ad_y1[k].to_num(), fdiv(1.0, at_h.to_num()))
+}
