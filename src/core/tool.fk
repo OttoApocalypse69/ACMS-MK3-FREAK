@@ -1,0 +1,420 @@
+-- acms::tool: what tools share. Port of the framework half of acms-core/src/tool.rs.
+--
+-- A tool receives pointer events in canvas pixel coordinates and acts on the document
+-- through a tool context. It never knows about windows, zoom or panning. The tools
+-- themselves, and the dispatch over them, are in tools.fk.
+use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_free, hp_clone, hp_with_capacity, hp_retain, hp_release}
+use self::geom::{Rect, Point, point, rect, rect_from_edges, rect_contains}
+use self::color::{COLOR_BLACK, COLOR_WHITE, rgba, color_r, color_g, color_b, color_a}
+use self::image::{Image}
+use self::selection::{Mask, COMBINE_REPLACE, COMBINE_ADD, COMBINE_SUBTRACT, COMBINE_INTERSECT}
+use self::pattern::{Pattern, PATTERN_BAYER4}
+use self::palette::{pal_ramp_count, pal_ramp}
+use self::sprite::{sprite_palette, sprite_tileset_of}
+use self::document::{doc_sprite, doc_active_layer, doc_active_frame}
+use self::stroke::{Brush, Ink, StrokeSettings, brush_default, brush_clone, brush_free, ink_simple, ink_dither, ink_shade, ink_free, stroke_begin_with}
+use self::strokebuf::{sb_free}
+
+pilot BUTTON_PRIMARY = 0
+pilot BUTTON_SECONDARY = 1
+
+-- position: the canvas pixel under the pointer (it may lie outside the canvas). button:
+-- the BUTTON_* that started the interaction. The modifier keys held.
+shape PointerEvent {
+    x: int
+    y: int
+    button: int
+    shift: bool
+    ctrl: bool
+    alt: bool
+}
+
+task pointer_event(x: int, y: int, button: int) -> PointerEvent {
+    give back PointerEvent { x: x, y: y, button: button, shift: false, ctrl: false, alt: false }
+}
+
+task pointer_event_with(x: int, y: int, button: int, shift: bool, ctrl: bool, alt: bool) -> PointerEvent {
+    give back PointerEvent { x: x, y: y, button: button, shift: shift, ctrl: ctrl, alt: alt }
+}
+
+------------------------------------------------------------------------------------------
+-- Which ink the pencil and the shape tools draw with.
+
+-- The primary or secondary colour.
+pilot INK_KIND_SIMPLE = 0
+-- Both colours in a pattern.
+pilot INK_KIND_DITHER = 1
+-- One step along a palette ramp: forwards with the primary button, back with the other.
+pilot INK_KIND_SHADE = 2
+pilot INK_KIND_COUNT = 3
+
+-- Stable lower-case name, used in command arguments.
+task ink_kind_id(k: int) -> word {
+    if k == INK_KIND_DITHER { give back "dither" }
+    if k == INK_KIND_SHADE { give back "shade" }
+    give back "simple"
+}
+
+-- Name shown in the UI.
+task ink_kind_name(k: int) -> word {
+    if k == INK_KIND_DITHER { give back "Dither" }
+    if k == INK_KIND_SHADE { give back "Shade" }
+    give back "Simple"
+}
+
+-- The INK_KIND_* with this id, or -1.
+task ink_kind_from_id(id: word) -> int {
+    for each k in 0..INK_KIND_COUNT {
+        if ink_kind_id(k) == id { give back k }
+    }
+    give back -1
+}
+
+------------------------------------------------------------------------------------------
+-- Tool options: settings shared by the tools that are not about the brush. A heap record.
+
+pilot OPT_INK = 0
+-- The pattern of the dither ink (kind, and a share of the tile of a custom one).
+pilot OPT_PATTERN_KIND = 1
+pilot OPT_PATTERN_V = 2
+pilot OPT_PATTERN_W = 3
+pilot OPT_PATTERN_H = 4
+-- The share of the primary colour in a dither pattern, in percent.
+pilot OPT_DENSITY = 5
+-- Freehand lines lose the corner pixel of every L-shaped step.
+pilot OPT_PIXEL_PERFECT = 6
+-- Strokes that leave the canvas on one side come back in on the other.
+pilot OPT_TILED = 7
+-- The tile the tile stamp places; 0 is none.
+pilot OPT_TILE = 8
+-- Tilemaps are in auto mode: pixel tools draw on them and change their tiles. Off is
+-- stamp mode, where only the tile stamp touches a tilemap.
+pilot OPT_TILE_AUTO = 9
+-- Rectangle and ellipse are filled rather than outlined.
+pilot OPT_SHAPE_FILLED = 10
+-- Bucket and magic wand only take pixels connected to the one clicked.
+pilot OPT_FILL_CONTIGUOUS = 11
+-- How different a pixel may be (per channel) and still count as the same colour.
+pilot OPT_TOLERANCE = 12
+-- The gradient is made of the two colours in a dither pattern, not blended.
+pilot OPT_GRADIENT_DITHER = 13
+pilot OPT_SIZE = 14
+
+task opt_new() -> int {
+    pilot o = hp_new(OPT_SIZE, 0)
+    hp_set(o, OPT_INK, INK_KIND_SIMPLE)
+    hp_set(o, OPT_PATTERN_KIND, PATTERN_BAYER4)
+    hp_set(o, OPT_DENSITY, 50)
+    hp_set(o, OPT_TILE, 1)
+    hp_set(o, OPT_TILE_AUTO, 1)
+    hp_set(o, OPT_FILL_CONTIGUOUS, 1)
+    hp_set(o, OPT_GRADIENT_DITHER, 1)
+    give back o
+}
+
+task opt_free(o: int) -> void {
+    hp_release(hp_get(o, OPT_PATTERN_V))
+    hp_free(o)
+}
+
+task opt_clone(o: int) -> int {
+    pilot c = hp_clone(o)
+    hp_retain(hp_get(c, OPT_PATTERN_V))
+    give back c
+}
+
+task opt_equal(a: int, b: int) -> bool {
+    for each i in 0..OPT_SIZE {
+        if hp_get(a, i) != hp_get(b, i) { give back false }
+    }
+    give back true
+}
+
+task opt_get(o: int, slot: int) -> int {
+    give back hp_get(o, slot)
+}
+
+task opt_set(o: int, slot: int, v: int) -> void {
+    hp_set(o, slot, v)
+}
+
+task opt_flag(o: int, slot: int) -> bool {
+    give back hp_get(o, slot) != 0
+}
+
+task opt_set_flag(o: int, slot: int, on: bool) -> void {
+    if on { hp_set(o, slot, 1) } else { hp_set(o, slot, 0) }
+}
+
+-- The dither pattern (shared with the options: read it, never free it).
+task opt_pattern(o: int) -> Pattern {
+    pilot tile = Mask { w: hp_get(o, OPT_PATTERN_W), h: hp_get(o, OPT_PATTERN_H), v: hp_get(o, OPT_PATTERN_V) }
+    give back Pattern { kind: hp_get(o, OPT_PATTERN_KIND), tile: tile }
+}
+
+-- Sets the dither pattern, taking over one share of a custom tile.
+task opt_set_pattern(o: int, p: Pattern) -> void {
+    hp_release(hp_get(o, OPT_PATTERN_V))
+    hp_set(o, OPT_PATTERN_KIND, p.kind)
+    hp_set(o, OPT_PATTERN_V, p.tile.v)
+    hp_set(o, OPT_PATTERN_W, p.tile.w)
+    hp_set(o, OPT_PATTERN_H, p.tile.h)
+}
+
+------------------------------------------------------------------------------------------
+-- A group of settings a tool uses, for the Tool Options panel to show.
+
+pilot OPTION_BRUSH = 0
+-- Which ink, and the dither pattern.
+pilot OPTION_INK = 1
+pilot OPTION_PIXEL_PERFECT = 2
+-- Symmetry and wrap-around drawing.
+pilot OPTION_SYMMETRY = 3
+-- The tile to stamp and the tilemap mode.
+pilot OPTION_TILES = 4
+-- The selected slice.
+pilot OPTION_SLICES = 5
+pilot OPTION_SHAPE_FILL = 6
+pilot OPTION_SIMILARITY = 7
+pilot OPTION_GRADIENT = 8
+pilot OPTION_SELECTION_MODE = 9
+
+-- What the viewport draws around the pointer: the outline of the brush, or only the single
+-- pixel under the pointer.
+pilot CURSOR_BRUSH = 0
+pilot CURSOR_PIXEL = 1
+
+-- A shape a tool is dragging out, drawn by the view on top of the canvas, is a vector:
+-- [OUTLINE_RECT, x, y, w, h] or [OUTLINE_PATH, x0, y0, x1, y1, ...] (a closed path through
+-- pixel centres). 0 when there is none.
+pilot OUTLINE_RECT = 1
+pilot OUTLINE_PATH = 2
+
+task outline_rect(r: Rect) -> int {
+    pilot o = hp_with_capacity(5)
+    hp_push(o, OUTLINE_RECT)
+    hp_push(o, r.x)
+    hp_push(o, r.y)
+    hp_push(o, r.w)
+    hp_push(o, r.h)
+    give back o
+}
+
+------------------------------------------------------------------------------------------
+-- The tool context: what a tool may read and change. A heap record that the editor keeps
+-- and points at the document being edited.
+
+pilot CTX_DOC = 0
+pilot CTX_PRIMARY = 1
+pilot CTX_SECONDARY = 2
+pilot CTX_BRUSH_KIND = 3
+pilot CTX_BRUSH_SIZE = 4
+pilot CTX_BRUSH_IMG = 5
+pilot CTX_BRUSH_IMG_W = 6
+pilot CTX_BRUSH_IMG_H = 7
+pilot CTX_OPTIONS = 8
+pilot CTX_SIZE = 9
+
+-- A context with no document, black and white, the default brush and default options.
+task ctx_new() -> int {
+    pilot c = hp_new(CTX_SIZE, 0)
+    hp_set(c, CTX_PRIMARY, COLOR_BLACK)
+    hp_set(c, CTX_SECONDARY, COLOR_WHITE)
+    ctx_put_brush(c, brush_default())
+    hp_set(c, CTX_OPTIONS, opt_new())
+    give back c
+}
+
+task ctx_free(c: int) -> void {
+    brush_free(ctx_brush(c))
+    opt_free(hp_get(c, CTX_OPTIONS))
+    hp_free(c)
+}
+
+task ctx_doc(c: int) -> int {
+    give back hp_get(c, CTX_DOC)
+}
+
+task ctx_set_doc(c: int, d: int) -> void {
+    hp_set(c, CTX_DOC, d)
+}
+
+task ctx_primary(c: int) -> int {
+    give back hp_get(c, CTX_PRIMARY)
+}
+
+task ctx_secondary(c: int) -> int {
+    give back hp_get(c, CTX_SECONDARY)
+}
+
+task ctx_set_primary(c: int, color: int) -> void {
+    hp_set(c, CTX_PRIMARY, color)
+}
+
+task ctx_set_secondary(c: int, color: int) -> void {
+    hp_set(c, CTX_SECONDARY, color)
+}
+
+task ctx_options(c: int) -> int {
+    give back hp_get(c, CTX_OPTIONS)
+}
+
+-- The brush in use (shared with the context: brush_clone it to keep it).
+task ctx_brush(c: int) -> Brush {
+    pilot img = Image { w: hp_get(c, CTX_BRUSH_IMG_W), h: hp_get(c, CTX_BRUSH_IMG_H), px: hp_get(c, CTX_BRUSH_IMG) }
+    give back Brush { kind: hp_get(c, CTX_BRUSH_KIND), size: hp_get(c, CTX_BRUSH_SIZE), image: img }
+}
+
+task ctx_put_brush(c: int, b: Brush) -> void {
+    hp_set(c, CTX_BRUSH_KIND, b.kind)
+    hp_set(c, CTX_BRUSH_SIZE, b.size)
+    hp_set(c, CTX_BRUSH_IMG, b.image.px)
+    hp_set(c, CTX_BRUSH_IMG_W, b.image.w)
+    hp_set(c, CTX_BRUSH_IMG_H, b.image.h)
+}
+
+-- Changes the brush, taking over `b` and giving back the old one.
+task ctx_set_brush(c: int, b: Brush) -> void {
+    pilot old = ctx_brush(c)
+    ctx_put_brush(c, b)
+    brush_free(old)
+}
+
+-- The ink the settings ask for, for the button that was pressed: the two colours swap
+-- roles for the secondary button, and the shade ink steps the other way.
+task ink_for(c: int, button: int) -> Ink {
+    pilot mut first = ctx_primary(c)
+    pilot mut second = ctx_secondary(c)
+    if button == BUTTON_SECONDARY {
+        first = ctx_secondary(c)
+        second = ctx_primary(c)
+    }
+    pilot o = ctx_options(c)
+    pilot kind = hp_get(o, OPT_INK)
+    if kind == INK_KIND_DITHER { give back ink_dither(first, second, opt_pattern(o), hp_get(o, OPT_DENSITY)) }
+    if kind == INK_KIND_SHADE {
+        pilot palette = sprite_palette(doc_sprite(ctx_doc(c)))
+        pilot n = pal_ramp_count(palette)
+        pilot ramps = hp_with_capacity(n)
+        for each i in 0..n { hp_push(ramps, hp_clone(pal_ramp(palette, i))) }
+        pilot mut step = 1
+        if button != BUTTON_PRIMARY { step = -1 }
+        give back ink_shade(ramps, step)
+    }
+    give back ink_simple(first)
+}
+
+-- How a stroke is to go through the pipeline. Freehand: drawn by hand, pixel-perfect if
+-- that is on, and mirrored. Shape: mirrored. Plain: anything that fills an area or moves
+-- pixels, as it is.
+pilot STROKE_FREEHAND = 0
+pilot STROKE_SHAPE = 1
+pilot STROKE_PLAIN = 2
+
+-- Starts a stroke on the selected layer, taking over the ink and the buffer. 0 if it
+-- cannot be drawn on: the active layer and frame always exist, so that is a locked or
+-- hidden layer, or one without pixels (the ink and the buffer are then given back).
+task begin_stroke(c: int, ink: Ink, kind: int, buffer: int) -> int {
+    pilot d = ctx_doc(c)
+    pilot s = doc_sprite(d)
+    pilot o = ctx_options(c)
+    -- In stamp mode the tiles of a tilemap are not to be drawn on.
+    if sprite_tileset_of(s, doc_active_layer(d)) != 0 and hp_get(o, OPT_TILE_AUTO) == 0 {
+        ink_free(ink)
+        sb_free(buffer)
+        give back 0
+    }
+    pilot settings = StrokeSettings { brush: brush_clone(ctx_brush(c)), ink: ink, pixel_perfect: kind == STROKE_FREEHAND and hp_get(o, OPT_PIXEL_PERFECT) != 0, symmetric: kind != STROKE_PLAIN, tiled: hp_get(o, OPT_TILED) != 0 }
+    pilot st = stroke_begin_with(s, doc_active_layer(d), doc_active_frame(d), settings, buffer)
+    if st < 0 { give back 0 }
+    give back st
+}
+
+------------------------------------------------------------------------------------------
+-- Geometry the tools share.
+
+-- The rectangle with (ax, ay) and (bx, by) as opposite corner pixels, both included.
+task rect_between(ax: int, ay: int, bx: int, by: int) -> Rect {
+    pilot mut l = ax
+    pilot mut r = bx
+    if bx < ax {
+        l = bx
+        r = ax
+    }
+    pilot mut t = ay
+    pilot mut b = by
+    if by < ay {
+        t = by
+        b = ay
+    }
+    give back rect_from_edges(l, t, r + 1, b + 1)
+}
+
+task tool_sign(v: int) -> int {
+    if v < 0 { give back -1 }
+    give back 1
+}
+
+task tool_abs(v: int) -> int {
+    if v < 0 { give back 0 - v }
+    give back v
+}
+
+-- Moves b so that the box from a to b is square, keeping its direction.
+task squared(ax: int, ay: int, bx: int, by: int) -> Point {
+    pilot dx = bx - ax
+    pilot dy = by - ay
+    pilot mut side = tool_abs(dx)
+    if tool_abs(dy) > side { side = tool_abs(dy) }
+    give back point(ax + tool_sign(dx) * side, ay + tool_sign(dy) * side)
+}
+
+-- Whether a pixel lies in the ellipse that fits `bounds` exactly: with rx = w / 2 and
+-- dx = x - left + 0.5 - rx, inside when dx^2 / rx^2 + dy^2 / ry^2 <= 1. Times 4 w^2 h^2,
+-- in whole numbers: (2(x - left) + 1 - w)^2 h^2 + (2(y - top) + 1 - h)^2 w^2 <= w^2 h^2.
+task in_ellipse(bounds: Rect, x: int, y: int) -> bool {
+    if not rect_contains(bounds, x, y) { give back false }
+    pilot w = bounds.w
+    pilot h = bounds.h
+    pilot ex = 2 * (x - bounds.x) + 1 - w
+    pilot ey = 2 * (y - bounds.y) + 1 - h
+    if w > 40000 or h > 40000 {
+        -- Too large for the whole-number form to fit in 64 bits.
+        pilot fx = ex.to_num() / w.to_num()
+        pilot fy = ey.to_num() / h.to_num()
+        give back fx * fx + fy * fy <= 1.0
+    }
+    give back ex * ex * h * h + ey * ey * w * w <= w * w * h * h
+}
+
+-- 4x4 ordered-dither thresholds.
+task gradient_bayer(x: int, y: int) -> int {
+    pilot table = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5]
+    give back table[(y & 3) * 4 + (x & 3)]
+}
+
+task gradient_mix(a: int, b: int, t: num) -> int {
+    pilot v = a.to_num() + (b.to_num() - a.to_num()) * t
+    give back math::floor(v + 0.5).to_int()
+}
+
+-- The colour of a gradient from `from` to `to` at position t (0 to 1) for pixel (x, y).
+task gradient_color(from: int, to: int, t0: num, x: int, y: int, dither: bool) -> int {
+    pilot mut t = t0
+    if t < 0.0 { t = 0.0 }
+    if t > 1.0 { t = 1.0 }
+    if dither {
+        pilot threshold = gradient_bayer(x, y).to_num() + 0.5
+        if t * 16.0 > threshold { give back to }
+        give back from
+    }
+    give back rgba(gradient_mix(color_r(from), color_r(to), t), gradient_mix(color_g(from), color_g(to), t), gradient_mix(color_b(from), color_b(to), t), gradient_mix(color_a(from), color_a(to), t))
+}
+
+-- How the modifier keys held when a selection starts combine it with the existing one.
+task combine_for(e: PointerEvent) -> int {
+    if e.shift and e.alt { give back COMBINE_INTERSECT }
+    if e.shift { give back COMBINE_ADD }
+    if e.alt { give back COMBINE_SUBTRACT }
+    give back COMBINE_REPLACE
+}
