@@ -35,6 +35,7 @@ png = "src/io/png.fk"
 testkit = "src/io/testkit.fk"
 json = "src/io/json.fk"
 zip = "src/io/zip.fk"
+acms = "src/io/acms.fk"
 
 [tests]
 heap = "tests/heap_test.fk"

@@ -1,0 +1,1289 @@
+-- acms::acms: the .acms project file. Port of acms-io/src/acms.rs (see PLAN.md, 4.7).
+--
+-- A ZIP archive:
+--
+--   manifest.json     format version and the structure of the sprite
+--   cels/<n>.png      the pixels of each cel
+--   refs/<n>.png      the picture of each reference layer
+--   tiles/<id>.png    the tiles of each tileset, in one picture
+--   thumb.png         the first frame, flattened, for file browsers
+--
+-- Format versions (FORMAT_VERSION is the one this build writes; ac_migrate upgrades older
+-- manifests one step at a time):
+--   1  a flat list of image layers with an id and a name
+--   2  layers have visibility, opacity, blend mode, lock and alpha lock, and can be groups
+--   3  palette ramps, the symmetry setting, and reference layers (pictures under refs/)
+--   4  tags, and linked cels (which share one image)
+--   5  tilesets (under tiles/), tilemap layers with the tiles of their cels, and slices
+--
+-- The Rust version reads the manifest with serde. Here ac_check_manifest walks the parsed
+-- JSON first and refuses what serde would refuse (IOE_MANIFEST), before anything is built;
+-- then ac_build makes the sprite, with the same checks in the same order as read_acms.
+use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_free, hp_release, hp_with_capacity, hp_sort}
+use self::table::{im_new, im_has, im_get, im_put, im_free, wt_new, wt_get}
+use self::color::{color_from_hex, color_to_hex}
+use self::geom::{Rect, rect}
+use self::image::{Image, img_free, img_byte_size, img_none}
+use self::palette::{MAX_RAMPS, pal_new, pal_push, pal_len, pal_color, pal_has_name, pal_name, pal_ramp_count, pal_ramp, pal_set_ramps, pal_free}
+use self::layer::{LY_OPACITY, SYM_RADIAL, layer_image, layer_group, layer_reference, layer_tilemap, layer_id, layer_name, layer_visible, layer_set_visible, layer_set_image_props, layer_set_collapsed, layer_is_group, layer_is_reference, layer_is_tilemap, layer_opacity, layer_blend, layer_locked, layer_alpha_lock, layer_collapsed, layer_children, layer_tileset, layer_ref_image, layer_ref_rect, blend_id, blend_from_id, sym_id, sym_from_id, tree_free, walk_len, walk_layer}
+use self::sprite::{MAX_SPRITE_SIZE, MAX_LAYERS, MAX_FRAMES, MAX_TILESETS, MAX_LAYER_ID, KEY_FRAMES, key_layer, key_frame, cel_key, cel_x, cel_y, cel_image, cel_sources_new, cel_sources_push, sprite_from_parts, sprite_free, sprite_width, sprite_height, sprite_palette, sprite_symmetry, sprite_symmetry_count, sprite_set_symmetry, sprite_layers, sprite_walk, sprite_frames, sprite_cel, sprite_cel_keys, sprite_tileset_of, sprite_linked_frames, sprite_link_groups, sprite_with_links, sprite_tags, sprite_with_tags, sprite_tilesets, tilesets_find, sprite_grid_keys, sprite_grid, sprite_with_tiles, sprite_slices, sprite_set_slices, tag_new, tag_name, tag_from, tag_to, tag_direction, tag_color, tags_free, dir_id, dir_from_id, vec_free_with}
+use self::tiles::{MAX_TILE_SIZE, MAX_TILES, tileset_new, tileset_id, tileset_name, tileset_tile_width, tileset_tile_height, tileset_len, tileset_atlas_columns, tileset_atlas_width, tileset_atlas_height, tileset_atlas, tileset_fill_from_atlas, grid_new, grid_set, grid_width, grid_height, grid_cell, grid_cell_count, grid_is_empty, slice_new, slice_name, slice_rect, slice_has_center, slice_center, slice_set_center, slice_has_pivot, slice_pivot_x, slice_pivot_y, slice_set_pivot, slice_color}
+use self::compositor::{compose}
+use self::iofile::{IOE_MANIFEST, io_status, io_fail, io_invalid, io_unsupported, io_sprite, io_too_new, io_read_file, io_write_atomically}
+use self::json::{JS_NULL, JS_BOOL, JS_INT, JS_NUMBER, JS_STRING, JS_ARRAY, JS_OBJECT, js_error, js_parse, js_free, js_kind, js_is, js_int, js_bool, js_text, js_len, js_at, js_get, js_set, js_new_bool, js_new_int, js_new_text, js_new_array, js_new_object, jw_reset, jw_key, jw_int, jw_bool, jw_text, jw_begin_object, jw_end_object, jw_begin_array, jw_end_array}
+use self::zip::{zp_open, zp_close, zp_count, zp_read, zp_writer, zp_add, zp_finish}
+use self::png::{png_encode, png_decode, check_export_size}
+
+-- The version this build writes. Raise it whenever the manifest changes in a way older
+-- builds cannot read, and teach ac_migrate to upgrade the previous version.
+pilot FORMAT_VERSION = 5
+
+-- Most bytes the manifest of a file may unpack to.
+pilot MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+-- Most bytes one picture in a file may unpack to (still compressed as a PNG).
+pilot MAX_PICTURE_BYTES = 64 * 1024 * 1024
+-- Most bytes all the pictures of a file may take together once read.
+pilot MAX_DECODED_BYTES = 1073741824
+-- Most cels, and entries of other lists, a file may have.
+pilot MAX_CELS = 1048576
+pilot MAX_LISTED = 4096
+-- Most entries the archive may list.
+pilot MAX_ENTRIES = 2097152
+
+-- Ranges of the integer types the Rust manifest uses. A u64 too large for an int is read
+-- as AC_HUGE, which every later check refuses or leaves out, as Rust does with the value.
+pilot AC_HUGE = 9223372036854775807
+pilot U8_MOST = 255
+pilot U32_MOST = 4294967295
+pilot I32_LEAST = -2147483648
+pilot I32_MOST = 2147483647
+pilot I64_LEAST = -9223372036854775807
+
+task cel_path(n: int) -> word {
+    give back "cels/{n}.png"
+}
+
+task tileset_path(id: int) -> word {
+    give back "tiles/{id}.png"
+}
+
+task reference_path(n: int) -> word {
+    give back "refs/{n}.png"
+}
+
+-- Writing.
+
+-- The whole file for a sprite. On failure io_status is -IOE_* and the buffer is empty.
+task acms_write(s: int) -> ByteBuffer {
+    io_status = 0
+    -- A tileset picture larger than ACMS reads back would make a file that does not open.
+    pilot sets = sprite_tilesets(s)
+    for each i in 0..hp_len(sets) {
+        pilot set = hp_get(sets, i)
+        pilot cols = tileset_atlas_columns(set)
+        if check_export_size(tileset_atlas_width(set, cols), tileset_atlas_height(set, cols)) < 0 { give back ByteBuffer::new() }
+    }
+
+    -- Layer by layer, frame by frame, so that the same sprite always gives the same file.
+    -- The picture of a tilemap cel is made from its tiles, so it is not stored.
+    pilot walk = sprite_walk(s)
+    pilot position = im_new()
+    for each i in 0..walk_len(walk) { im_put(position, layer_id(walk_layer(walk, i)), i) }
+    pilot keys = sprite_cel_keys(s)
+    pilot order = hp_with_capacity(hp_len(keys) + 1)
+    for each i in 0..hp_len(keys) {
+        pilot k = hp_get(keys, i)
+        if sprite_tileset_of(s, key_layer(k)) == 0 {
+            hp_push(order, im_get(position, key_layer(k), 0) * KEY_FRAMES + key_frame(k))
+        }
+    }
+    hp_free(keys)
+    im_free(position)
+    hp_sort(order)
+    -- The cels as [layer, frame, image number]. A linked cel takes the number of the first
+    -- cel of its group, which is the only one whose image is written.
+    pilot cels = hp_with_capacity(hp_len(order) * 3 + 1)
+    pilot numbered = im_new()
+    pilot mut next_image = 1
+    for each i in 0..hp_len(order) {
+        pilot layer = layer_id(walk_layer(walk, hp_get(order, i) / KEY_FRAMES))
+        pilot frame = hp_get(order, i) % KEY_FRAMES
+        pilot linked = sprite_linked_frames(s, layer, frame)
+        pilot mut image = 0
+        if hp_len(linked) > 0 and hp_get(linked, 0) != frame {
+            image = im_get(numbered, cel_key(layer, hp_get(linked, 0)), 0)
+        }
+        hp_free(linked)
+        if image == 0 {
+            image = next_image
+            next_image = next_image + 1
+        }
+        im_put(numbered, cel_key(layer, frame), image)
+        hp_push(cels, layer)
+        hp_push(cels, frame)
+        hp_push(cels, image)
+    }
+    im_free(numbered)
+    hp_free(order)
+    hp_free(walk)
+
+    pilot manifest = ByteBuffer::new()
+    pilot pictures = hp_with_capacity(4)
+    ac_write_manifest(manifest, s, cels, pictures)
+
+    pilot out = ByteBuffer::new()
+    pilot w = zp_writer()
+    zp_add(w, out, "manifest.json", manifest, true)
+    manifest.release()
+    -- PNG data is already compressed.
+    pilot mut written = 0
+    pilot mut at = 0
+    while at < hp_len(cels) {
+        pilot image = hp_get(cels, at + 2)
+        if image > written {
+            written = image
+            pilot c = sprite_cel(s, hp_get(cels, at), hp_get(cels, at + 1))
+            ac_add_png(w, out, cel_path(image), cel_image(c))
+        }
+        at = at + 3
+    }
+    for each i in 0..hp_len(pictures) { ac_add_png(w, out, reference_path(i + 1), layer_ref_image(hp_get(pictures, i))) }
+    for each i in 0..hp_len(sets) {
+        pilot set = hp_get(sets, i)
+        pilot atlas = tileset_atlas(set, tileset_atlas_columns(set))
+        ac_add_png(w, out, tileset_path(tileset_id(set)), atlas)
+        img_free(atlas)
+    }
+    pilot thumb = compose(s, 0)
+    ac_add_png(w, out, "thumb.png", thumb)
+    img_free(thumb)
+    zp_finish(w, out)
+    hp_free(pictures)
+    hp_free(cels)
+    give back out
+}
+
+task ac_add_png(w: int, out: ByteBuffer, name: word, img: Image) -> void {
+    pilot png = png_encode(img)
+    zp_add(w, out, name, png, false)
+    png.release()
+}
+
+-- The manifest, laid out like serde_json::to_writer_pretty lays out the Rust Manifest.
+-- `pictures` collects the reference layers met on the way; each picture is stored under its
+-- position in that list, counted from 1.
+task ac_write_manifest(m: ByteBuffer, s: int, cels: int, pictures: int) -> void {
+    jw_reset()
+    jw_begin_object(m)
+    jw_key(m, "format_version")
+    jw_int(m, FORMAT_VERSION)
+    jw_key(m, "width")
+    jw_int(m, sprite_width(s))
+    jw_key(m, "height")
+    jw_int(m, sprite_height(s))
+
+    pilot p = sprite_palette(s)
+    jw_key(m, "palette")
+    jw_begin_array(m)
+    for each i in 0..pal_len(p) {
+        jw_begin_object(m)
+        jw_key(m, "color")
+        jw_text(m, color_to_hex(pal_color(p, i)))
+        if pal_has_name(p, i) {
+            jw_key(m, "name")
+            jw_text(m, pal_name(p, i))
+        }
+        jw_end_object(m)
+    }
+    jw_end_array(m)
+    jw_key(m, "ramps")
+    jw_begin_array(m)
+    for each i in 0..pal_ramp_count(p) {
+        pilot ramp = pal_ramp(p, i)
+        jw_begin_array(m)
+        for each j in 0..hp_len(ramp) { jw_text(m, color_to_hex(hp_get(ramp, j))) }
+        jw_end_array(m)
+    }
+    jw_end_array(m)
+
+    jw_key(m, "symmetry")
+    jw_begin_object(m)
+    jw_key(m, "mode")
+    jw_text(m, sym_id(sprite_symmetry(s)))
+    if sprite_symmetry(s) == SYM_RADIAL {
+        jw_key(m, "count")
+        jw_int(m, sprite_symmetry_count(s))
+    }
+    jw_end_object(m)
+
+    jw_key(m, "layers")
+    ac_write_layers(m, sprite_layers(s), pictures)
+
+    pilot frames = sprite_frames(s)
+    jw_key(m, "frames")
+    jw_begin_array(m)
+    for each i in 0..hp_len(frames) {
+        jw_begin_object(m)
+        jw_key(m, "duration_ms")
+        jw_int(m, hp_get(frames, i))
+        jw_end_object(m)
+    }
+    jw_end_array(m)
+
+    jw_key(m, "cels")
+    jw_begin_array(m)
+    pilot mut at = 0
+    while at < hp_len(cels) {
+        pilot layer = hp_get(cels, at)
+        pilot frame = hp_get(cels, at + 1)
+        pilot c = sprite_cel(s, layer, frame)
+        jw_begin_object(m)
+        jw_key(m, "layer")
+        jw_int(m, layer)
+        jw_key(m, "frame")
+        jw_int(m, frame)
+        jw_key(m, "x")
+        jw_int(m, cel_x(c))
+        jw_key(m, "y")
+        jw_int(m, cel_y(c))
+        jw_key(m, "image")
+        jw_int(m, hp_get(cels, at + 2))
+        jw_end_object(m)
+        at = at + 3
+    }
+    jw_end_array(m)
+
+    pilot tags = sprite_tags(s)
+    jw_key(m, "tags")
+    jw_begin_array(m)
+    for each i in 0..hp_len(tags) {
+        pilot t = hp_get(tags, i)
+        jw_begin_object(m)
+        jw_key(m, "name")
+        jw_text(m, tag_name(t))
+        jw_key(m, "from")
+        jw_int(m, tag_from(t))
+        jw_key(m, "to")
+        jw_int(m, tag_to(t))
+        jw_key(m, "direction")
+        jw_text(m, dir_id(tag_direction(t)))
+        jw_key(m, "color")
+        jw_text(m, color_to_hex(tag_color(t)))
+        jw_end_object(m)
+    }
+    jw_end_array(m)
+
+    pilot groups = sprite_link_groups(s)
+    jw_key(m, "links")
+    jw_begin_array(m)
+    at = 0
+    while at + 1 < hp_len(groups) {
+        pilot n = hp_get(groups, at + 1)
+        jw_begin_object(m)
+        jw_key(m, "layer")
+        jw_int(m, hp_get(groups, at))
+        jw_key(m, "frames")
+        jw_begin_array(m)
+        for each i in 0..n { jw_int(m, hp_get(groups, at + 2 + i)) }
+        jw_end_array(m)
+        jw_end_object(m)
+        at = at + 2 + n
+    }
+    jw_end_array(m)
+    hp_free(groups)
+
+    pilot sets = sprite_tilesets(s)
+    jw_key(m, "tilesets")
+    jw_begin_array(m)
+    for each i in 0..hp_len(sets) {
+        pilot set = hp_get(sets, i)
+        jw_begin_object(m)
+        jw_key(m, "id")
+        jw_int(m, tileset_id(set))
+        jw_key(m, "name")
+        jw_text(m, tileset_name(set))
+        jw_key(m, "tile_width")
+        jw_int(m, tileset_tile_width(set))
+        jw_key(m, "tile_height")
+        jw_int(m, tileset_tile_height(set))
+        jw_key(m, "count")
+        jw_int(m, tileset_len(set))
+        jw_key(m, "columns")
+        jw_int(m, tileset_atlas_columns(set))
+        jw_end_object(m)
+    }
+    jw_end_array(m)
+
+    pilot grid_keys = sprite_grid_keys(s)
+    jw_key(m, "grids")
+    jw_begin_array(m)
+    for each i in 0..hp_len(grid_keys) {
+        pilot k = hp_get(grid_keys, i)
+        pilot g = sprite_grid(s, key_layer(k), key_frame(k))
+        jw_begin_object(m)
+        jw_key(m, "layer")
+        jw_int(m, key_layer(k))
+        jw_key(m, "frame")
+        jw_int(m, key_frame(k))
+        jw_key(m, "width")
+        jw_int(m, grid_width(g))
+        jw_key(m, "height")
+        jw_int(m, grid_height(g))
+        jw_key(m, "cells")
+        jw_begin_array(m)
+        for each j in 0..grid_cell_count(g) { jw_int(m, grid_cell(g, j)) }
+        jw_end_array(m)
+        jw_end_object(m)
+    }
+    jw_end_array(m)
+    hp_free(grid_keys)
+
+    pilot slices = sprite_slices(s)
+    jw_key(m, "slices")
+    jw_begin_array(m)
+    for each i in 0..hp_len(slices) {
+        pilot sl = hp_get(slices, i)
+        jw_begin_object(m)
+        jw_key(m, "name")
+        jw_text(m, slice_name(sl))
+        jw_key(m, "rect")
+        ac_write_rect(m, slice_rect(sl))
+        if slice_has_center(sl) {
+            jw_key(m, "center")
+            ac_write_rect(m, slice_center(sl))
+        }
+        if slice_has_pivot(sl) {
+            jw_key(m, "pivot")
+            jw_begin_array(m)
+            jw_int(m, slice_pivot_x(sl))
+            jw_int(m, slice_pivot_y(sl))
+            jw_end_array(m)
+        }
+        jw_key(m, "color")
+        jw_text(m, color_to_hex(slice_color(sl)))
+        jw_end_object(m)
+    }
+    jw_end_array(m)
+    jw_end_object(m)
+}
+
+task ac_write_rect(m: ByteBuffer, r: Rect) -> void {
+    jw_begin_array(m)
+    jw_int(m, r.x)
+    jw_int(m, r.y)
+    jw_int(m, r.w)
+    jw_int(m, r.h)
+    jw_end_array(m)
+}
+
+task ac_write_layers(m: ByteBuffer, list: int, pictures: int) -> void {
+    jw_begin_array(m)
+    for each i in 0..hp_len(list) { ac_write_layer(m, hp_get(list, i), pictures) }
+    jw_end_array(m)
+}
+
+task ac_write_layer(m: ByteBuffer, l: int, pictures: int) -> void {
+    jw_begin_object(m)
+    jw_key(m, "kind")
+    if layer_is_group(l) {
+        jw_text(m, "group")
+    } else if layer_is_reference(l) {
+        jw_text(m, "reference")
+    } else if layer_is_tilemap(l) {
+        jw_text(m, "tilemap")
+    } else {
+        jw_text(m, "image")
+    }
+    jw_key(m, "id")
+    jw_int(m, layer_id(l))
+    jw_key(m, "name")
+    jw_text(m, layer_name(l))
+    jw_key(m, "visible")
+    jw_bool(m, layer_visible(l))
+    if layer_is_group(l) {
+        jw_key(m, "collapsed")
+        jw_bool(m, layer_collapsed(l))
+        jw_key(m, "children")
+        ac_write_layers(m, layer_children(l), pictures)
+    } else if layer_is_reference(l) {
+        hp_push(pictures, l)
+        pilot r = layer_ref_rect(l)
+        jw_key(m, "opacity")
+        jw_int(m, layer_opacity(l))
+        jw_key(m, "x")
+        jw_int(m, r.x)
+        jw_key(m, "y")
+        jw_int(m, r.y)
+        jw_key(m, "width")
+        jw_int(m, r.w)
+        jw_key(m, "height")
+        jw_int(m, r.h)
+        jw_key(m, "image")
+        jw_int(m, hp_len(pictures))
+    } else {
+        jw_key(m, "opacity")
+        jw_int(m, layer_opacity(l))
+        jw_key(m, "blend")
+        jw_text(m, blend_id(layer_blend(l)))
+        jw_key(m, "locked")
+        jw_bool(m, layer_locked(l))
+        jw_key(m, "alpha_lock")
+        jw_bool(m, layer_alpha_lock(l))
+        if layer_is_tilemap(l) {
+            jw_key(m, "tileset")
+            jw_int(m, layer_tileset(l))
+        }
+    }
+    jw_end_object(m)
+}
+
+-- Saves a sprite to a file: 0 or -IOE_*. An existing file is replaced only once the new
+-- one is complete.
+task acms_save(s: int, path: word) -> int {
+    pilot bytes = acms_write(s)
+    if io_status < 0 {
+        bytes.release()
+        give back io_status
+    }
+    pilot r = io_write_atomically(path, bytes)
+    bytes.release()
+    give back r
+}
+
+-- Reading.
+
+-- Loads a sprite from a file (an ordinary file of at most MAX_FILE_BYTES): the sprite, or
+-- -IOE_*.
+task acms_load(path: word) -> int {
+    pilot bytes = io_read_file(path)
+    if io_status < 0 {
+        bytes.release()
+        give back io_status
+    }
+    pilot s = acms_read(bytes)
+    bytes.release()
+    give back s
+}
+
+-- Reads a sprite from the bytes of an .acms archive: the sprite, or -IOE_*.
+task acms_read(bytes: ByteBuffer) -> int {
+    io_status = 0
+    pilot a = zp_open(bytes)
+    if a < 0 { give back a }
+    pilot s = ac_read_archive(a, bytes)
+    zp_close(a)
+    give back s
+}
+
+task ac_too_many(what: word) -> int {
+    give back io_unsupported("the file has more {what} than ACMS opens")
+}
+
+task ac_read_archive(a: int, bytes: ByteBuffer) -> int {
+    if zp_count(a) > MAX_ENTRIES { give back ac_too_many("entries") }
+    pilot text = zp_read(a, bytes, "manifest.json", MAX_MANIFEST_BYTES)
+    if io_status < 0 {
+        text.release()
+        give back io_status
+    }
+    pilot root = js_parse(text, 0, text.length())
+    text.release()
+    if root == 0 { give back io_fail(IOE_MANIFEST, js_error) }
+    pilot s = ac_read_manifest(a, bytes, root)
+    js_free(root)
+    give back s
+}
+
+task ac_read_manifest(a: int, bytes: ByteBuffer, root: int) -> int {
+    pilot v = js_get(root, "format_version")
+    pilot mut version = -1
+    if js_is(v, JS_INT) and js_int(v) >= 0 { version = js_int(v) }
+    if ac_is_big_u64(v) { version = AC_HUGE }
+    if version < 0 { give back io_invalid("the manifest has no format version") }
+    if version > FORMAT_VERSION { give back io_too_new(version, FORMAT_VERSION) }
+    if version == 0 { give back io_invalid("format version 0 does not exist") }
+    ac_migrate(root, version)
+    if not ac_check_manifest(root) { give back io_status }
+    give back ac_build(a, bytes, root)
+}
+
+-- Brings a manifest written by an older version up to FORMAT_VERSION, one step at a time.
+task ac_migrate(root: int, version: int) -> void {
+    if version == 1 {
+        -- Version 1 only knew plain image layers. In version 2 terms they are all visible,
+        -- fully opaque, normally blended and unlocked.
+        pilot layers = js_get(root, "layers")
+        if js_is(layers, JS_ARRAY) {
+            for each i in 0..js_len(layers) {
+                pilot l = js_at(layers, i)
+                if js_is(l, JS_OBJECT) {
+                    js_set(l, "visible", js_new_bool(true))
+                    js_set(l, "opacity", js_new_int(255))
+                    js_set(l, "blend", js_new_text("normal"))
+                    js_set(l, "locked", js_new_bool(false))
+                    js_set(l, "alpha_lock", js_new_bool(false))
+                }
+            }
+        }
+    }
+    if version <= 2 {
+        -- Version 2 had neither ramps nor a symmetry setting: none, and off.
+        js_set(root, "ramps", js_new_array())
+        pilot symmetry = js_new_object()
+        js_set(symmetry, "mode", js_new_text("off"))
+        js_set(root, "symmetry", symmetry)
+    }
+    if version <= 3 {
+        -- Version 3 had neither tags nor linked cels.
+        js_set(root, "tags", js_new_array())
+        js_set(root, "links", js_new_array())
+    }
+    if version <= 4 {
+        -- Version 4 had neither tilesets and tilemaps nor slices.
+        js_set(root, "tilesets", js_new_array())
+        js_set(root, "grids", js_new_array())
+        js_set(root, "slices", js_new_array())
+    }
+    js_set(root, "format_version", js_new_int(FORMAT_VERSION))
+}
+
+-- Whether a JSON number is a whole number from 0 to u64::MAX that does not fit an int.
+task ac_is_big_u64(v: int) -> bool {
+    if not js_is(v, JS_NUMBER) { give back false }
+    pilot text = js_number_text(v)
+    pilot n = text.byte_length()
+    if n > 20 { give back false }
+    for each i in 0..n {
+        pilot c = text.byte_at(i)
+        if c < 48 or c > 57 { give back false }
+    }
+    if n < 20 { give back true }
+    pilot most = "18446744073709551615"
+    for each i in 0..20 {
+        if text.byte_at(i) < most.byte_at(i) { give back true }
+        if text.byte_at(i) > most.byte_at(i) { give back false }
+    }
+    give back true
+}
+
+task js_number_text(v: int) -> word {
+    give back wt_get(hp_get(v, 1))
+}
+
+-- An unsigned number that passed ac_check_manifest.
+task ac_uint(v: int) -> int {
+    if js_is(v, JS_INT) { give back js_int(v) }
+    give back AC_HUGE
+}
+
+-- The structural check: what serde refuses when it turns the manifest into the Rust
+-- Manifest. The first problem met is kept (IOE_MANIFEST).
+pilot mut mv_ok = true
+
+task mv_fail(why: word) -> bool {
+    if mv_ok { io_fail(IOE_MANIFEST, why) }
+    mv_ok = false
+    give back false
+}
+
+-- A field that has to be there, or 0 after failing.
+task mv_field(obj: int, key: word) -> int {
+    pilot v = js_get(obj, key)
+    if v == 0 { mv_fail("missing field `{key}`") }
+    give back v
+}
+
+-- An Option field: 0 when it is missing or null.
+task mv_optional(obj: int, key: word) -> int {
+    pilot v = js_get(obj, key)
+    if v == 0 or js_is(v, JS_NULL) { give back 0 }
+    give back v
+}
+
+task mv_number(v: int, key: word, least: int, most: int) -> bool {
+    if js_is(v, JS_INT) {
+        pilot n = js_int(v)
+        if n >= least and n <= most { give back true }
+        give back mv_fail("invalid value: integer `{n}` for `{key}`")
+    }
+    if most == AC_HUGE and ac_is_big_u64(v) { give back true }
+    give back mv_fail("invalid type for `{key}`: expected an integer")
+}
+
+task mv_int(obj: int, key: word, least: int, most: int) -> void {
+    pilot v = mv_field(obj, key)
+    if v > 0 { mv_number(v, key, least, most) }
+}
+
+task mv_text(obj: int, key: word) -> void {
+    pilot v = mv_field(obj, key)
+    if v > 0 and not js_is(v, JS_STRING) { mv_fail("invalid type for `{key}`: expected a string") }
+}
+
+task mv_bool(obj: int, key: word) -> void {
+    pilot v = mv_field(obj, key)
+    if v > 0 and not js_is(v, JS_BOOL) { mv_fail("invalid type for `{key}`: expected a boolean") }
+}
+
+-- An array field, or 0 after failing.
+task mv_array(obj: int, key: word) -> int {
+    pilot v = mv_field(obj, key)
+    if v == 0 { give back 0 }
+    if not js_is(v, JS_ARRAY) {
+        mv_fail("invalid type for `{key}`: expected a sequence")
+        give back 0
+    }
+    give back v
+}
+
+-- Whether item i of an array is an object; fails if not.
+task mv_object_at(list: int, i: int, what: word) -> int {
+    pilot v = js_at(list, i)
+    if not js_is(v, JS_OBJECT) {
+        mv_fail("invalid type: expected struct {what}")
+        give back 0
+    }
+    give back v
+}
+
+-- A fixed-size array of integers, like [i64; 4].
+task mv_fixed(v: int, key: word, count: int, least: int, most: int) -> void {
+    if not js_is(v, JS_ARRAY) {
+        mv_fail("invalid type for `{key}`: expected an array of {count}")
+        give back
+    }
+    if js_len(v) != count {
+        mv_fail("invalid length for `{key}`: expected an array of {count}")
+        give back
+    }
+    for each i in 0..count { mv_number(js_at(v, i), key, least, most) }
+}
+
+task ac_check_manifest(root: int) -> bool {
+    mv_ok = true
+    if not js_is(root, JS_OBJECT) { give back mv_fail("invalid type: expected struct Manifest") }
+    mv_int(root, "format_version", 0, U32_MOST)
+    mv_int(root, "width", 0, U32_MOST)
+    mv_int(root, "height", 0, U32_MOST)
+
+    pilot palette = mv_array(root, "palette")
+    for each i in 0..js_len(palette) {
+        pilot e = mv_object_at(palette, i, "PaletteEntryData")
+        if e > 0 {
+            mv_text(e, "color")
+            pilot name = mv_optional(e, "name")
+            if name > 0 and not js_is(name, JS_STRING) { mv_fail("invalid type for `name`: expected a string") }
+        }
+    }
+    pilot ramps = mv_array(root, "ramps")
+    for each i in 0..js_len(ramps) {
+        pilot ramp = js_at(ramps, i)
+        if not js_is(ramp, JS_ARRAY) {
+            mv_fail("invalid type for a ramp: expected a sequence")
+        } else {
+            for each j in 0..js_len(ramp) {
+                if not js_is(js_at(ramp, j), JS_STRING) { mv_fail("invalid type for a ramp colour: expected a string") }
+            }
+        }
+    }
+    pilot symmetry = mv_field(root, "symmetry")
+    if symmetry > 0 {
+        if not js_is(symmetry, JS_OBJECT) {
+            mv_fail("invalid type: expected struct SymmetryData")
+        } else {
+            mv_text(symmetry, "mode")
+            pilot count = mv_optional(symmetry, "count")
+            if count > 0 { mv_number(count, "count", 0, U8_MOST) }
+        }
+    }
+    pilot layers = mv_array(root, "layers")
+    for each i in 0..js_len(layers) { mv_layer(js_at(layers, i)) }
+
+    pilot frames = mv_array(root, "frames")
+    for each i in 0..js_len(frames) {
+        pilot f = mv_object_at(frames, i, "FrameData")
+        if f > 0 { mv_int(f, "duration_ms", 0, U32_MOST) }
+    }
+    pilot cels = mv_array(root, "cels")
+    for each i in 0..js_len(cels) {
+        pilot c = mv_object_at(cels, i, "CelData")
+        if c > 0 {
+            mv_int(c, "layer", 0, U32_MOST)
+            mv_int(c, "frame", 0, AC_HUGE)
+            mv_int(c, "x", I32_LEAST, I32_MOST)
+            mv_int(c, "y", I32_LEAST, I32_MOST)
+            mv_int(c, "image", 0, U32_MOST)
+        }
+    }
+    pilot tags = mv_array(root, "tags")
+    for each i in 0..js_len(tags) {
+        pilot t = mv_object_at(tags, i, "TagData")
+        if t > 0 {
+            mv_text(t, "name")
+            mv_int(t, "from", 0, AC_HUGE)
+            mv_int(t, "to", 0, AC_HUGE)
+            mv_text(t, "direction")
+            mv_text(t, "color")
+        }
+    }
+    pilot links = mv_array(root, "links")
+    for each i in 0..js_len(links) {
+        pilot l = mv_object_at(links, i, "LinkData")
+        if l > 0 {
+            mv_int(l, "layer", 0, U32_MOST)
+            pilot fs = mv_array(l, "frames")
+            for each j in 0..js_len(fs) { mv_number(js_at(fs, j), "frames", 0, AC_HUGE) }
+        }
+    }
+    pilot sets = mv_array(root, "tilesets")
+    for each i in 0..js_len(sets) {
+        pilot t = mv_object_at(sets, i, "TilesetData")
+        if t > 0 {
+            mv_int(t, "id", 0, U32_MOST)
+            mv_text(t, "name")
+            mv_int(t, "tile_width", 0, U32_MOST)
+            mv_int(t, "tile_height", 0, U32_MOST)
+            mv_int(t, "count", 0, AC_HUGE)
+            mv_int(t, "columns", 0, U32_MOST)
+        }
+    }
+    pilot grids = mv_array(root, "grids")
+    for each i in 0..js_len(grids) {
+        pilot g = mv_object_at(grids, i, "GridData")
+        if g > 0 {
+            mv_int(g, "layer", 0, U32_MOST)
+            mv_int(g, "frame", 0, AC_HUGE)
+            mv_int(g, "width", 0, U32_MOST)
+            mv_int(g, "height", 0, U32_MOST)
+            pilot cells = mv_array(g, "cells")
+            pilot n = js_len(cells)
+            pilot mut j = 0
+            while j < n and mv_ok {
+                mv_number(js_at(cells, j), "cells", 0, U32_MOST)
+                j = j + 1
+            }
+        }
+    }
+    pilot slices = mv_array(root, "slices")
+    for each i in 0..js_len(slices) {
+        pilot sl = mv_object_at(slices, i, "SliceData")
+        if sl > 0 {
+            mv_text(sl, "name")
+            pilot r = mv_field(sl, "rect")
+            if r > 0 { mv_fixed(r, "rect", 4, I64_LEAST, AC_HUGE) }
+            pilot center = mv_optional(sl, "center")
+            if center > 0 { mv_fixed(center, "center", 4, I64_LEAST, AC_HUGE) }
+            pilot pivot = mv_optional(sl, "pivot")
+            if pivot > 0 { mv_fixed(pivot, "pivot", 2, I32_LEAST, I32_MOST) }
+            mv_text(sl, "color")
+        }
+    }
+    give back mv_ok
+}
+
+task mv_layer(l: int) -> void {
+    if not js_is(l, JS_OBJECT) {
+        mv_fail("invalid type: expected internally tagged enum LayerData")
+        give back
+    }
+    pilot k = mv_field(l, "kind")
+    if k == 0 { give back }
+    if not js_is(k, JS_STRING) {
+        mv_fail("invalid type for `kind`: expected a string")
+        give back
+    }
+    pilot kind = js_text(k)
+    pilot known = kind == "image" or kind == "group" or kind == "tilemap" or kind == "reference"
+    if not known {
+        mv_fail("unknown variant `{kind}`, expected one of `image`, `group`, `tilemap`, `reference`")
+        give back
+    }
+    mv_int(l, "id", 0, U32_MOST)
+    mv_text(l, "name")
+    mv_bool(l, "visible")
+    if kind == "group" {
+        mv_bool(l, "collapsed")
+        pilot children = mv_array(l, "children")
+        for each i in 0..js_len(children) { mv_layer(js_at(children, i)) }
+    } else if kind == "reference" {
+        mv_int(l, "opacity", 0, U8_MOST)
+        mv_int(l, "x", I32_LEAST, I32_MOST)
+        mv_int(l, "y", I32_LEAST, I32_MOST)
+        mv_int(l, "width", 0, U32_MOST)
+        mv_int(l, "height", 0, U32_MOST)
+        mv_int(l, "image", 0, U32_MOST)
+    } else {
+        mv_int(l, "opacity", 0, U8_MOST)
+        mv_text(l, "blend")
+        mv_bool(l, "locked")
+        mv_bool(l, "alpha_lock")
+        if kind == "tilemap" { mv_int(l, "tileset", 0, U32_MOST) }
+    }
+}
+
+-- Field readers for a manifest that passed the check.
+task mf_int(obj: int, key: word) -> int {
+    give back ac_uint(js_get(obj, key))
+}
+
+task mf_signed(obj: int, key: word) -> int {
+    give back js_int(js_get(obj, key))
+}
+
+task mf_text(obj: int, key: word) -> word {
+    give back js_text(js_get(obj, key))
+}
+
+task mf_bool(obj: int, key: word) -> bool {
+    give back js_bool(js_get(obj, key))
+}
+
+-- A colour from the manifest, or -1 after failing.
+task ac_color(text: word) -> int {
+    pilot c = color_from_hex(text)
+    if c < 0 { io_invalid("`{text}` is not a colour") }
+    give back c
+}
+
+-- The memory the pictures of one file take, so that a file naming the same small picture a
+-- million times cannot fill the memory.
+pilot mut ac_budget = 0
+
+-- Counts memory that pictures take, or will take once made from what is read now: 0, or
+-- -IOE_UNSUPPORTED once the file asks for more than MAX_DECODED_BYTES.
+task ac_charge(bytes: int) -> int {
+    if bytes > MAX_DECODED_BYTES or ac_budget > MAX_DECODED_BYTES - bytes {
+        ac_budget = MAX_DECODED_BYTES + 1
+        give back io_unsupported("the pictures in the file take more memory than ACMS can give them")
+    }
+    ac_budget = ac_budget + bytes
+    give back 0
+}
+
+-- A picture stored in the archive, decoded. On failure io_status is -IOE_* and the image
+-- is empty.
+task ac_picture(a: int, bytes: ByteBuffer, name: word) -> Image {
+    pilot png = zp_read(a, bytes, name, MAX_PICTURE_BYTES)
+    if io_status < 0 {
+        png.release()
+        give back img_none()
+    }
+    pilot img = png_decode(png)
+    png.release()
+    give back img
+}
+
+-- A layer (and everything in it) from a manifest layer, or -IOE_*.
+task ac_layer(a: int, bytes: ByteBuffer, n: int) -> int {
+    pilot kind = mf_text(n, "kind")
+    pilot id = mf_int(n, "id")
+    pilot name = mf_text(n, "name")
+    pilot visible = mf_bool(n, "visible")
+    pilot mut l = 0
+    if kind == "group" {
+        pilot nodes = js_get(n, "children")
+        pilot children = hp_with_capacity(js_len(nodes) + 1)
+        for each i in 0..js_len(nodes) {
+            pilot child = ac_layer(a, bytes, js_at(nodes, i))
+            if child < 0 {
+                tree_free(children)
+                give back child
+            }
+            hp_push(children, child)
+        }
+        l = layer_group(id, name, children)
+        layer_set_collapsed(l, mf_bool(n, "collapsed"))
+    } else if kind == "reference" {
+        pilot img = ac_picture(a, bytes, reference_path(mf_int(n, "image")))
+        if io_status < 0 { give back io_status }
+        if img.w > MAX_SPRITE_SIZE or img.h > MAX_SPRITE_SIZE {
+            img_free(img)
+            give back io_unsupported("a reference picture is larger than {MAX_SPRITE_SIZE} pixels on a side")
+        }
+        if ac_charge(img_byte_size(img)) < 0 {
+            img_free(img)
+            give back io_status
+        }
+        l = layer_reference(id, name, img, rect(mf_signed(n, "x"), mf_signed(n, "y"), mf_int(n, "width"), mf_int(n, "height")))
+        hp_release(img.px)
+        hp_set(l, LY_OPACITY, mf_int(n, "opacity"))
+    } else {
+        pilot blend_text = mf_text(n, "blend")
+        pilot blend = blend_from_id(blend_text)
+        if blend < 0 { give back io_invalid("`{blend_text}` is not a blend mode") }
+        if kind == "tilemap" { l = layer_tilemap(id, name, mf_int(n, "tileset")) } else { l = layer_image(id, name) }
+        layer_set_image_props(l, mf_int(n, "opacity"), blend, mf_bool(n, "locked"), mf_bool(n, "alpha_lock"))
+    }
+    layer_set_visible(l, visible)
+    give back l
+}
+
+-- Frees a vector of ramps (vectors of colours).
+task ac_free_ramps(ramps: int) -> void {
+    for each i in 0..hp_len(ramps) { hp_free(hp_get(ramps, i)) }
+    hp_free(ramps)
+}
+
+-- Builds the sprite from a checked manifest: the sprite, or -IOE_*.
+task ac_build(a: int, bytes: ByteBuffer, root: int) -> int {
+    pilot palette_nodes = js_get(root, "palette")
+    pilot ramp_nodes = js_get(root, "ramps")
+    pilot tag_nodes = js_get(root, "tags")
+    pilot link_nodes = js_get(root, "links")
+    pilot slice_nodes = js_get(root, "slices")
+    if js_len(link_nodes) > MAX_CELS { give back ac_too_many("linked cels") }
+    if js_len(palette_nodes) > MAX_LISTED { give back ac_too_many("colours") }
+    if js_len(ramp_nodes) > MAX_RAMPS { give back ac_too_many("ramps") }
+    for each i in 0..js_len(ramp_nodes) {
+        if js_len(js_at(ramp_nodes, i)) > MAX_LISTED { give back ac_too_many("colours in a ramp") }
+    }
+    if js_len(tag_nodes) > MAX_LISTED { give back ac_too_many("tags") }
+    if js_len(slice_nodes) > MAX_LISTED { give back ac_too_many("slices") }
+
+    pilot palette = pal_new()
+    for each i in 0..js_len(palette_nodes) {
+        pilot e = js_at(palette_nodes, i)
+        pilot c = ac_color(mf_text(e, "color"))
+        if c < 0 {
+            pal_free(palette)
+            give back io_status
+        }
+        pilot name = mv_optional(e, "name")
+        if name > 0 { pal_push(palette, c, wt_new(js_text(name))) } else { pal_push(palette, c, 0) }
+    }
+    pilot ramps = hp_with_capacity(js_len(ramp_nodes) + 1)
+    for each i in 0..js_len(ramp_nodes) {
+        pilot node = js_at(ramp_nodes, i)
+        pilot ramp = hp_with_capacity(js_len(node) + 1)
+        hp_push(ramps, ramp)
+        for each j in 0..js_len(node) {
+            pilot c = ac_color(js_text(js_at(node, j)))
+            if c < 0 {
+                ac_free_ramps(ramps)
+                pal_free(palette)
+                give back io_status
+            }
+            hp_push(ramp, c)
+        }
+    }
+    pal_set_ramps(palette, ramps)
+    pilot symmetry_node = js_get(root, "symmetry")
+    pilot mode = mf_text(symmetry_node, "mode")
+    pilot symmetry = sym_from_id(mode)
+    if symmetry < 0 {
+        pal_free(palette)
+        give back io_invalid("`{mode}` is not a symmetry")
+    }
+    pilot mut radial_count = 0
+    pilot count_node = mv_optional(symmetry_node, "count")
+    if count_node > 0 { radial_count = js_int(count_node) }
+
+    pilot frame_nodes = js_get(root, "frames")
+    pilot cel_nodes = js_get(root, "cels")
+    pilot grid_nodes = js_get(root, "grids")
+    pilot set_nodes = js_get(root, "tilesets")
+    pilot mut too_many = ""
+    if js_len(frame_nodes) > MAX_FRAMES { too_many = "frames" }
+    if too_many == "" and (js_len(cel_nodes) > MAX_CELS or js_len(grid_nodes) > MAX_CELS) { too_many = "cels" }
+    if too_many == "" and js_len(set_nodes) > MAX_TILESETS { too_many = "tilesets" }
+    if too_many == "" {
+        pilot mut tiles = 0
+        for each i in 0..js_len(set_nodes) {
+            pilot count = mf_int(js_at(set_nodes, i), "count")
+            if count > MAX_TILES or tiles > MAX_TILES { tiles = MAX_TILES + 1 } else { tiles = tiles + count }
+        }
+        if tiles > MAX_TILES { too_many = "tiles" }
+    }
+    if too_many != "" {
+        pal_free(palette)
+        give back ac_too_many(too_many)
+    }
+
+    ac_budget = 0
+    pilot layer_nodes = js_get(root, "layers")
+    pilot layers = hp_with_capacity(js_len(layer_nodes) + 1)
+    for each i in 0..js_len(layer_nodes) {
+        pilot l = ac_layer(a, bytes, js_at(layer_nodes, i))
+        if l < 0 {
+            tree_free(layers)
+            pal_free(palette)
+            give back l
+        }
+        hp_push(layers, l)
+    }
+    pilot frames = hp_with_capacity(js_len(frame_nodes) + 1)
+    for each i in 0..js_len(frame_nodes) { hp_push(frames, mf_int(js_at(frame_nodes, i), "duration_ms")) }
+
+    pilot sources = cel_sources_new()
+    pilot decoded = hp_with_capacity(js_len(cel_nodes) + 1)
+    pilot mut failed = 0
+    pilot mut i = 0
+    while i < js_len(cel_nodes) and failed == 0 {
+        pilot c = js_at(cel_nodes, i)
+        pilot img = ac_picture(a, bytes, cel_path(mf_int(c, "image")))
+        if io_status < 0 {
+            failed = io_status
+        } else {
+            hp_push(decoded, img.px)
+            -- A cel may reach past the canvas, but not by much in any real file.
+            if img.w > 2 * MAX_SPRITE_SIZE or img.h > 2 * MAX_SPRITE_SIZE {
+                failed = io_invalid("a cel is far larger than the sprite")
+            } else {
+                failed = ac_charge(img_byte_size(img))
+            }
+            if failed == 0 { cel_sources_push(sources, mf_int(c, "layer"), mf_int(c, "frame"), mf_signed(c, "x"), mf_signed(c, "y"), img) }
+        }
+        i = i + 1
+    }
+    if failed < 0 {
+        ac_free_decoded(sources, decoded)
+        tree_free(layers)
+        pal_free(palette)
+        hp_free(frames)
+        give back failed
+    }
+    pilot s = sprite_from_parts(mf_int(root, "width"), mf_int(root, "height"), palette, layers, frames, sources)
+    ac_free_decoded(sources, decoded)
+    if s < 0 { give back io_sprite(s) }
+    pilot r = ac_finish(a, bytes, root, s, symmetry, radial_count)
+    if r < 0 { sprite_free(s) }
+    give back r
+}
+
+task ac_free_decoded(sources: int, decoded: int) -> void {
+    for each i in 0..hp_len(decoded) { hp_free(hp_get(decoded, i)) }
+    hp_free(decoded)
+    hp_free(sources)
+}
+
+-- Everything that goes on top of the assembled sprite: tags, links, tilesets, tiles and
+-- slices. The sprite, or -IOE_* (the caller frees the sprite then).
+task ac_finish(a: int, bytes: ByteBuffer, root: int, s: int, symmetry: int, radial_count: int) -> int {
+    pilot walk = sprite_walk(s)
+    pilot walked = walk_len(walk)
+    hp_free(walk)
+    if walked > MAX_LAYERS { give back ac_too_many("layers") }
+
+    pilot frame_count = hp_len(sprite_frames(s))
+    pilot tag_nodes = js_get(root, "tags")
+    pilot tags = hp_with_capacity(js_len(tag_nodes) + 1)
+    for each i in 0..js_len(tag_nodes) {
+        pilot t = js_at(tag_nodes, i)
+        pilot dir_text = mf_text(t, "direction")
+        pilot direction = dir_from_id(dir_text)
+        pilot name = mf_text(t, "name")
+        pilot from = mf_int(t, "from")
+        pilot to = mf_int(t, "to")
+        pilot mut code = 0
+        if direction < 0 {
+            code = io_invalid("`{dir_text}` is not a playback direction")
+        } else if from > to or to >= frame_count {
+            code = io_invalid("tag `{name}` names frames that are not there")
+        } else if ac_color(mf_text(t, "color")) < 0 {
+            code = io_status
+        }
+        if code < 0 {
+            tags_free(tags)
+            give back code
+        }
+        hp_push(tags, tag_new(name, from, to, direction, color_from_hex(mf_text(t, "color"))))
+    }
+
+    -- Links as a flat link-group vector: [layer, n, frame 1, ..., frame n] runs.
+    pilot link_nodes = js_get(root, "links")
+    pilot links = hp_with_capacity(js_len(link_nodes) * 4 + 1)
+    for each i in 0..js_len(link_nodes) {
+        pilot l = js_at(link_nodes, i)
+        pilot fs = js_get(l, "frames")
+        hp_push(links, mf_int(l, "layer"))
+        hp_push(links, js_len(fs))
+        for each j in 0..js_len(fs) { hp_push(links, ac_uint(js_at(fs, j))) }
+    }
+
+    pilot sets = ac_tilesets(a, bytes, root)
+    if sets < 0 {
+        tags_free(tags)
+        hp_free(links)
+        give back sets
+    }
+    pilot grids = ac_grids(root, s, sets)
+    if grids < 0 {
+        tags_free(tags)
+        hp_free(links)
+        vec_free_with(sets, 0)
+        give back grids
+    }
+    pilot slices = ac_slices(root)
+    if slices < 0 {
+        tags_free(tags)
+        hp_free(links)
+        vec_free_with(sets, 0)
+        ac_free_grids(grids)
+        give back slices
+    }
+    sprite_set_symmetry(s, symmetry, radial_count)
+    sprite_with_links(s, links)
+    hp_free(links)
+    sprite_with_tags(s, tags)
+    sprite_with_tiles(s, sets, grids)
+    sprite_set_slices(s, slices)
+    give back s
+}
+
+task ac_free_grids(grids: int) -> void {
+    pilot mut at = 0
+    while at + 2 < hp_len(grids) {
+        hp_release(hp_get(grids, at + 2))
+        at = at + 3
+    }
+    hp_free(grids)
+}
+
+-- The tilesets of the file, checked, with their tiles cut from their pictures: a vector
+-- of tilesets, or -IOE_*.
+task ac_tilesets(a: int, bytes: ByteBuffer, root: int) -> int {
+    pilot nodes = js_get(root, "tilesets")
+    pilot sets = hp_with_capacity(js_len(nodes) + 1)
+    for each i in 0..js_len(nodes) {
+        pilot t = ac_tileset(a, bytes, js_at(nodes, i))
+        if t < 0 {
+            vec_free_with(sets, 0)
+            give back t
+        }
+        hp_push(sets, t)
+    }
+    pilot ids = hp_with_capacity(hp_len(sets) + 1)
+    for each i in 0..hp_len(sets) { hp_push(ids, tileset_id(hp_get(sets, i))) }
+    hp_sort(ids)
+    pilot mut twice = false
+    for each i in 1..hp_len(ids) {
+        if hp_get(ids, i - 1) == hp_get(ids, i) { twice = true }
+    }
+    hp_free(ids)
+    if twice {
+        vec_free_with(sets, 0)
+        give back io_invalid("two tilesets have the same id")
+    }
+    give back sets
+}
+
+task ac_tileset(a: int, bytes: ByteBuffer, n: int) -> int {
+    pilot name = mf_text(n, "name")
+    pilot id = mf_int(n, "id")
+    pilot tw = mf_int(n, "tile_width")
+    pilot th = mf_int(n, "tile_height")
+    pilot count = mf_int(n, "count")
+    if tw < 1 or tw > MAX_TILE_SIZE or th < 1 or th > MAX_TILE_SIZE { give back io_invalid("tileset `{name}` has an impossible tile size") }
+    if count > MAX_TILES { give back ac_too_many("tiles in a tileset") }
+    if id < 1 or id > MAX_LAYER_ID { give back io_invalid("tileset id {id} is not allowed") }
+    pilot atlas = ac_picture(a, bytes, tileset_path(id))
+    if io_status < 0 { give back io_status }
+    if ac_charge(img_byte_size(atlas)) < 0 {
+        img_free(atlas)
+        give back io_status
+    }
+    -- Each tile becomes a picture of its own, with its own bookkeeping.
+    if ac_charge(count * (tw * th * 4 + 64)) < 0 {
+        img_free(atlas)
+        give back io_status
+    }
+    -- The picture has to be large enough for the tiles it is said to hold. With at most
+    -- MAX_TILES tiles of at most MAX_TILE_SIZE, nothing here overflows.
+    pilot mut columns = mf_int(n, "columns")
+    if columns < 1 { columns = 1 }
+    pilot rows = (count + columns - 1) / columns
+    pilot mut across = columns
+    if count < across { across = count }
+    if atlas.w < across * tw or atlas.h < rows * th {
+        img_free(atlas)
+        give back io_invalid("the picture of tileset `{name}` is too small for its {count} tiles")
+    }
+    pilot t = tileset_new(id, name, tw, th)
+    tileset_fill_from_atlas(t, atlas, count, columns)
+    img_free(atlas)
+    give back t
+}
+
+-- The tiles of the tilemap cels as a flat vector of [layer, frame, grid], or -IOE_*.
+task ac_grids(root: int, s: int, sets: int) -> int {
+    -- Every tilemap layer has to draw from a tileset in the file.
+    pilot walk = sprite_walk(s)
+    for each i in 0..walk_len(walk) {
+        pilot l = walk_layer(walk, i)
+        if layer_is_tilemap(l) and tilesets_find(sets, layer_tileset(l)) == 0 {
+            pilot name = layer_name(l)
+            hp_free(walk)
+            give back io_invalid("layer `{name}` uses a tileset that is not in the file")
+        }
+    }
+    hp_free(walk)
+    pilot nodes = js_get(root, "grids")
+    pilot grids = hp_with_capacity(js_len(nodes) * 3 + 1)
+    pilot canvas = sprite_width(s) * sprite_height(s)
+    for each i in 0..js_len(nodes) {
+        pilot n = js_at(nodes, i)
+        pilot w = mf_int(n, "width")
+        pilot h = mf_int(n, "height")
+        pilot cells = js_get(n, "cells")
+        pilot count = js_len(cells)
+        pilot mut fits = count == 0
+        if w > 0 and h > 0 { fits = count % w == 0 and count / w == h }
+        if not fits {
+            ac_free_grids(grids)
+            give back io_invalid("a tilemap has the wrong number of cells")
+        }
+        pilot g = grid_new(w, h)
+        for each j in 0..count { grid_set(g, j % w, j / w, ac_uint(js_at(cells, j))) }
+        -- The tiles of every tilemap cel become a picture as large as the canvas, at most:
+        -- that is counted now, before any is made.
+        if not grid_is_empty(g) and ac_charge(canvas * 4) < 0 {
+            hp_free(g)
+            ac_free_grids(grids)
+            give back io_status
+        }
+        hp_push(grids, mf_int(n, "layer"))
+        hp_push(grids, mf_int(n, "frame"))
+        hp_push(grids, g)
+    }
+    give back grids
+}
+
+-- A rectangle from [x, y, width, height]; ac_rect_ok tells whether it fits a Rect.
+task ac_rect_ok(v: int) -> bool {
+    pilot x = js_int(js_at(v, 0))
+    pilot y = js_int(js_at(v, 1))
+    pilot w = js_int(js_at(v, 2))
+    pilot h = js_int(js_at(v, 3))
+    give back x >= I32_LEAST and x <= I32_MOST and y >= I32_LEAST and y <= I32_MOST and w >= 0 and w <= U32_MOST and h >= 0 and h <= U32_MOST
+}
+
+task ac_rect(v: int) -> Rect {
+    give back rect(js_int(js_at(v, 0)), js_int(js_at(v, 1)), js_int(js_at(v, 2)), js_int(js_at(v, 3)))
+}
+
+-- The slices: a vector of slice records, or -IOE_*.
+task ac_slices(root: int) -> int {
+    pilot nodes = js_get(root, "slices")
+    pilot slices = hp_with_capacity(js_len(nodes) + 1)
+    for each i in 0..js_len(nodes) {
+        pilot n = js_at(nodes, i)
+        pilot r = js_get(n, "rect")
+        pilot center = mv_optional(n, "center")
+        pilot mut code = 0
+        if not ac_rect_ok(r) or (center > 0 and not ac_rect_ok(center)) {
+            code = io_invalid("a slice has an impossible rectangle")
+        } else if ac_color(mf_text(n, "color")) < 0 {
+            code = io_status
+        }
+        if code < 0 {
+            vec_free_with(slices, 1)
+            give back code
+        }
+        pilot sl = slice_new(mf_text(n, "name"), ac_rect(r), color_from_hex(mf_text(n, "color")))
+        if center > 0 { slice_set_center(sl, true, ac_rect(center)) }
+        pilot pivot = mv_optional(n, "pivot")
+        if pivot > 0 { slice_set_pivot(sl, true, js_int(js_at(pivot, 0)), js_int(js_at(pivot, 1))) }
+        hp_push(slices, sl)
+    }
+    give back slices
+}
