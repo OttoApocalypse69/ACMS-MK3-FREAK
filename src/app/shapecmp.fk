@@ -3,8 +3,16 @@
 --
 --     pilot n = sc_compare("tests/samples/screens/start/")
 --     sc_bad == 0 when every shape matches; sc_first_bad_record is the first one that does not.
-use self::iofile::{io_read_file}
+use self::iofile::{io_read_file, io_write_atomically}
 use self::mesh::{sm_x, sm_y, sm_c, sm_i}
+use self::mesh::{TEX_FONT}
+use self::tess::{ts_begin, ts_add_disc, tessellate_shapes}
+use self::raster::{rt_texture, rt_set, rt_set_repeat, fb_clear, fb_get, rasterize}
+use self::png::{png_decode, png_encode}
+use self::image::{img_get, img_new, img_set}
+use self::atlas::{at_w, at_h, at_get, at_disc_count, at_disc_r, at_disc_w, at_disc_u0, at_disc_v0, at_disc_u1, at_disc_v1}
+use self::textures::{tx_ids, tx_imgs, tx_linear, tx_repeat}
+use self::ecolor::{color32_from_rgba_unmultiplied}
 use self::shapes::{sh_d, SH_RECT, SH_SEG, SH_CIRCLE, SH_PATH, SH_MESH, SH_TEXT, SH_HEAD, sh_count}
 
 task hex_digit(c: int) -> int {
@@ -166,4 +174,52 @@ task sc_compare(dir: word) -> int {
     if matched > sc_rust_count { matched = sc_rust_count }
     say "matching shapes: {matched}"
     give back matched
+}
+
+-- The frame through the FREAK tessellator and rasterizer, with the FREAK font atlas and the
+-- user textures, against a screenshot (1280 x 800). Gives back how many pixels are the same
+-- (alpha aside); the total is 1280 * 800.
+task sc_paint(png_path: word) -> int {
+    ts_begin(1.0, at_w, at_h)
+    for each k in 0..at_disc_count() {
+        ts_add_disc(at_disc_r(k), at_disc_w(k), at_disc_u0(k), at_disc_v0(k), at_disc_u1(k), at_disc_v1(k))
+    }
+    tessellate_shapes()
+    pilot font = rt_texture(TEX_FONT, at_w, at_h, true)
+    for each y in 0..at_h {
+        for each x in 0..at_w { rt_set(font, x, y, at_get(x, y)) }
+    }
+    -- User textures hold premultiplied Color32s, like ColorImage::from_rgba_unmultiplied.
+    for each t in 0..tx_ids.length() {
+        if tx_ids[t] >= 0 {
+            pilot img = tx_imgs[t]
+            pilot k = rt_texture(tx_ids[t], img.w, img.h, tx_linear[t])
+            rt_set_repeat(k, tx_repeat[t])
+            for each y in 0..img.h {
+                for each x in 0..img.w {
+                    pilot c = img_get(img, x, y)
+                    rt_set(k, x, y, color32_from_rgba_unmultiplied((c >> 24) & 255, (c >> 16) & 255, (c >> 8) & 255, c & 255))
+                }
+            }
+        }
+    }
+    fb_clear(1280, 800, 0x000000FF)
+    rasterize(1.0)
+    pilot shot = png_decode(io_read_file(png_path))
+    pilot mut same = 0
+    for each y in 0..shot.h {
+        for each x in 0..shot.w {
+            if (fb_get(x, y) | 255) == (img_get(shot, x, y) | 255) { same = same + 1 }
+        }
+    }
+    pilot total = shot.w * shot.h
+    say "same pixels as {png_path}: {same} / {total}"
+    if process::env("SC_PAINT_OUT") != "" {
+        pilot out = img_new(shot.w, shot.h)
+        for each y in 0..shot.h {
+            for each x in 0..shot.w { img_set(out, x, y, fb_get(x, y) | 255) }
+        }
+        io_write_atomically(process::env("SC_PAINT_OUT"), png_encode(out))
+    }
+    give back same
 }
