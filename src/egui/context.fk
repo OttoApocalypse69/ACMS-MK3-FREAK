@@ -11,7 +11,7 @@
 --     in paint order (GraphicLayers::drain).
 --   * widgets: the WidgetRects of this pass and the last one, for interaction.
 --   * input: the RawInput of this pass.
-use self::fmath::{fadd, fsub, fmul, fdiv}
+use self::fmath::{f32r, fadd, fsub, fmul, fdiv}
 use self::emath::{ERect, rect, inf}
 use self::shapes::{sh_d, sh_reset}
 
@@ -284,6 +284,8 @@ task drain_layers() -> void {
 
 pilot mut in_time = 0.0
 pilot mut in_dt = 0.0
+-- InputState::stable_dt: the last pass's dt, or the predicted 1/60 s at the start.
+pilot mut in_stable_dt = 0.01666666753590107
 pilot mut in_screen_w = 1280.0
 pilot mut in_screen_h = 800.0
 pilot mut in_ppp = 1.0
@@ -296,6 +298,9 @@ pilot mut in_pressed = false
 pilot mut in_released = false
 pilot mut in_press_x = 0.0
 pilot mut in_press_y = 0.0
+-- Pointer movement this pass (PointerState::delta).
+pilot mut in_dx = 0.0
+pilot mut in_dy = 0.0
 pilot mut in_scroll_x = 0.0
 pilot mut in_scroll_y = 0.0
 pilot mut in_secondary_pressed = false
@@ -490,6 +495,8 @@ task ctx_begin_pass(w: num, h: num, time: num) -> void {
     } else {
         in_dt = time - in_time
     }
+    in_stable_dt = 0.01666666753590107
+    if in_dt > 0.0 { in_stable_dt = f32r(in_dt) }
     in_screen_w = w
     in_screen_h = h
     in_time = time
@@ -574,33 +581,36 @@ task ease(kind: int, t: num) -> num {
     give back t
 }
 
--- 0..1 towards `value` over animation_time seconds (instant the first time it is asked).
+-- AnimationManager::animate_bool then the easing: 0..1 towards `value`, moving by
+-- stable_dt / animation_time a pass (at its end at once the first time it is asked).
 task animate_bool_eased(id: int, value: bool, animation_time: num, easing: int) -> num {
-    pilot mut target = 0.0
-    if value { target = 1.0 }
+    pilot mut start = 1.0
+    pilot mut stop = 0.0
+    if value {
+        start = 0.0
+        stop = 1.0
+    }
     pilot key = id_with(id, 0x616E696D)
     pilot at = mem_find(key)
-    pilot mut current = target
+    pilot mut v = stop
     if at < 0 {
-        pilot n = mem_get_or_insert(key, 3)
-        md_d[n] = target
-        md_d[n + 1] = target
-        md_d[n + 2] = -1000000000.0
+        pilot n = mem_get_or_insert(key, 2)
+        md_d[n] = stop
+        md_d[n + 1] = in_time - in_stable_dt
     } else {
-        pilot since = fsub(in_time, md_d[at + 2])
-        current = remap_clamp_f(since, 0.0, animation_time, md_d[at], md_d[at + 1])
-        if md_d[at + 1] != target {
-            md_d[at] = current
-            md_d[at + 1] = target
-            md_d[at + 2] = in_time
+        pilot mut elapsed = f32r(in_time - md_d[at + 1])
+        if elapsed > in_stable_dt { elapsed = in_stable_dt }
+        pilot nv = fadd(md_d[at], fdiv(fmul(fsub(stop, start), elapsed), animation_time))
+        if nv == nv and nv - nv == 0.0 {
+            v = nv
+            if v < 0.0 { v = 0.0 }
+            if v > 1.0 { v = 1.0 }
         }
-        if animation_time == 0.0 {
-            md_d[at] = target
-            md_d[at + 1] = target
-        }
+        md_d[at] = v
+        md_d[at + 1] = in_time
     }
-    if value { give back ease(easing, current) }
-    give back fsub(1.0, ease(easing, fsub(1.0, current)))
+    if value { give back ease(easing, v) }
+    give back fsub(1.0, ease(easing, fsub(1.0, v)))
 }
 
 task remap_clamp_f(x: num, a0: num, a1: num, b0: num, b1: num) -> num {
@@ -612,4 +622,10 @@ task remap_clamp_f(x: num, a0: num, a1: num, b0: num, b1: num) -> num {
     if t < 0.0 { t = 0.0 }
     if t > 1.0 { t = 1.0 }
     give back fadd(b0, fmul(fsub(b1, b0), t))
+}
+
+-- Clears one axis of the pass's smooth scroll delta (0 = x, 1 = y), as a ScrollArea that
+-- used it does so no parent scrolls too.
+task in_clear_scroll(axis: int) -> void {
+    if axis == 0 { in_scroll_x = 0.0 } else { in_scroll_y = 0.0 }
 }
