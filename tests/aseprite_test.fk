@@ -1,0 +1,631 @@
+-- Port of the tests in acms-io/src/aseprite.rs: reading Aseprite files.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::heap::{hp_get, hp_len, hp_free}
+use self::color::{rgb, rgba}
+use self::geom::{Rect, rect}
+use self::image::{Image, img_equal, img_free, img_get}
+use self::palette::{pal_len, pal_color}
+use self::layer::{BLEND_MULTIPLY, BLEND_ADD, layer_id, layer_name, layer_visible, layer_is_group, layer_opacity, layer_blend, layer_locked, walk_len, walk_layer, walk_depth}
+use self::tiles::{slice_name, slice_rect, slice_has_center, slice_center, slice_has_pivot, slice_pivot_x, slice_pivot_y}
+use self::sprite::{DIR_FORWARD, DIR_REVERSE, DIR_PINGPONG, sprite_free, sprite_equal, sprite_width, sprite_height, sprite_palette, sprite_walk, sprite_layer, sprite_frame_count, sprite_frame_duration, sprite_pixel, sprite_cel, sprite_link_groups, sprite_tags, sprite_slices, tag_name, tag_from, tag_to, tag_direction, tag_color, cel_rect}
+use self::compositor::{compose}
+use self::iofile::{IOE_IO, IOE_INVALID, IOE_UNSUPPORTED, io_status, io_reason, io_read_file, io_note_count, io_note_at}
+use self::png::{png_decode}
+use self::acms::{acms_write, acms_read}
+use self::aseprite::{import_aseprite, import_aseprite_from_path, is_aseprite_path}
+
+pilot RED = 0xFF0000FF
+pilot GREEN = 0x00FF00FF
+
+task sample(name: word) -> ByteBuffer {
+    give back io_read_file("tests/samples/aseprite/{name}")
+}
+
+task bytes_of(text: word) -> ByteBuffer {
+    pilot b = ByteBuffer::new()
+    b.write_word(text)
+    give back b
+}
+
+task copy_of(b: ByteBuffer, count: int) -> ByteBuffer {
+    pilot out = ByteBuffer::with_capacity(count + 1)
+    for each i in 0..count { out.write_byte(b.byte_at(i)) }
+    give back out
+}
+
+task free_if_sprite(s: int) -> void {
+    if s > 0 { sprite_free(s) }
+}
+
+-- Whether any note contains both pieces of text.
+task noted(a: word, b: word) -> bool {
+    for each i in 0..io_note_count() {
+        if io_note_at(i).contains(a) and io_note_at(i).contains(b) { give back true }
+    }
+    give back false
+}
+
+-- Files saved by Aseprite itself; see tests/samples/aseprite/README.md.
+task sample_names() -> List<word> {
+    give back ["combine", "default", "indexed", "issue_4_1", "issue_4_2", "layers", "tags"]
+}
+
+-- The Rust test compares each sample with the parser's own rendering (skipping files whose
+-- blend modes were replaced); here every frame of every sample is compared with what the
+-- Rust ACMS made of it, which passed that test.
+task real_files_look_the_same_as_the_rust_import() -> void {
+    pilot names = sample_names()
+    for each n in 0..names.length() {
+        pilot name = names[n]
+        pilot bytes = sample(name + ".aseprite")
+        pilot s = import_aseprite(bytes)
+        bytes.release()
+        test_assert("{name} read", s > 0)
+        for each frame in 0..sprite_frame_count(s) {
+            pilot png = sample("rust/" + name + "-" + word_from_int(frame) + ".png")
+            pilot want = png_decode(png)
+            png.release()
+            test_assert_int("{name} frame {frame} exists", io_status, 0)
+            pilot ours = compose(s, frame)
+            test_assert("{name} frame {frame}", img_equal(ours, want))
+            img_free(ours)
+            img_free(want)
+        }
+        sprite_free(s)
+    }
+}
+
+task what_real_files_hold_comes_across() -> void {
+    pilot bytes = sample("layers.aseprite")
+    pilot layers = import_aseprite(bytes)
+    bytes.release()
+    test_assert_int("width", sprite_width(layers), 32)
+    test_assert_int("height", sprite_height(layers), 32)
+    pilot w = sprite_walk(layers)
+    test_assert_int("three layers", walk_len(w), 3)
+    test_assert_word("first", layer_name(walk_layer(w, 0)), "Layer 1")
+    test_assert_word("second", layer_name(walk_layer(w, 1)), "Layer 2")
+    test_assert_word("third", layer_name(walk_layer(w, 2)), "Layer 3")
+    hp_free(w)
+    test_assert_int("palette", pal_len(sprite_palette(layers)), 3)
+    sprite_free(layers)
+
+    pilot cb = sample("combine.aseprite")
+    pilot combine = import_aseprite(cb)
+    cb.release()
+    test_assert_int("fourth opacity", layer_opacity(sprite_layer(combine, 4)), 186)
+    test_assert_int("one note", io_note_count(), 1)
+    test_assert("difference", io_note_at(0).contains("Difference"))
+    test_assert_word("note", io_note_at(0), "Layer \"Layer 5\" used the blend mode Difference, which ACMS does not have; it is Normal now.")
+    sprite_free(combine)
+
+    pilot ab = sample("issue_4_2.aseprite")
+    pilot animation = import_aseprite(ab)
+    ab.release()
+    test_assert_int("frames", sprite_frame_count(animation), 6)
+    for each f in 0..6 { test_assert_int("duration {f}", sprite_frame_duration(animation, f), 100) }
+    pilot tag = hp_get(sprite_tags(animation), 0)
+    test_assert_word("tag", tag_name(tag), "idle")
+    test_assert_int("tag from", tag_from(tag), 0)
+    test_assert_int("tag to", tag_to(tag), 5)
+    test_assert("indexed note", io_note_at(0).contains("indexed"))
+    -- The palette of an indexed file is the file's own.
+    test_assert_int("indexed palette", pal_len(sprite_palette(animation)), 32)
+    sprite_free(animation)
+
+    pilot tb = sample("tags.aseprite")
+    pilot tags = import_aseprite(tb)
+    tb.release()
+    pilot list = sprite_tags(tags)
+    test_assert_int("tags", hp_len(list), 3)
+    test_assert_word("tag 1", tag_name(hp_get(list, 0)), "Tag 1")
+    test_assert_word("tag 2", tag_name(hp_get(list, 1)), "Tag 2")
+    test_assert_word("tag 3", tag_name(hp_get(list, 2)), "Tag 3")
+    sprite_free(tags)
+}
+
+task a_file_that_is_not_one_is_an_error_not_a_crash() -> void {
+    pilot empty = ByteBuffer::new()
+    test_assert("empty", import_aseprite(empty) < 0)
+    empty.release()
+    pilot text = bytes_of("definitely not a sprite")
+    test_assert("text", import_aseprite(text) < 0)
+    text.release()
+    pilot ff = ByteBuffer::new()
+    repeat 4096 times { ff.write_byte(255) }
+    test_assert("all ones", import_aseprite(ff) < 0)
+    ff.release()
+    -- Every real file, cut short anywhere and with bytes changed everywhere.
+    pilot names = sample_names()
+    for each n in 0..names.length() {
+        pilot bytes = sample(names[n] + ".aseprite")
+        pilot mut cut = 0
+        while cut < bytes.length() {
+            pilot part = copy_of(bytes, cut)
+            free_if_sprite(import_aseprite(part))
+            part.release()
+            cut = cut + 7
+        }
+        pilot mut at = 0
+        while at < bytes.length() {
+            pilot broken = copy_of(bytes, bytes.length())
+            broken.set_byte(at, broken.byte_at(at) ^ 255)
+            free_if_sprite(import_aseprite(broken))
+            broken.release()
+            at = at + 3
+        }
+        bytes.release()
+    }
+    test_assert_int("missing", import_aseprite_from_path("tests/samples/aseprite/none.aseprite"), 0 - IOE_IO)
+}
+
+task file_names_are_recognised() -> void {
+    test_assert("aseprite", is_aseprite_path("hero.aseprite"))
+    test_assert("ASE", is_aseprite_path("C:/art/HERO.ASE"))
+    test_assert("acms", not is_aseprite_path("hero.acms"))
+    test_assert("no extension", not is_aseprite_path("aseprite"))
+}
+
+-- Writing the parts of an Aseprite file the samples do not have, after the format's
+-- specification (docs/ase-file-specs.md in Aseprite's repository). Chunks go into
+-- aw_frame; aw_end_frame moves the frame into aw_body.
+pilot mut aw_chunks = 0
+pilot mut aw_frames = 0
+
+task put16(out: ByteBuffer, v: int) -> void {
+    out.write_byte(v & 255)
+    out.write_byte((v >> 8) & 255)
+}
+
+task put32(out: ByteBuffer, v: int) -> void {
+    put16(out, v & 65535)
+    put16(out, (v >> 16) & 65535)
+}
+
+task put_text(out: ByteBuffer, text: word) -> void {
+    put16(out, text.byte_length())
+    out.write_word(text)
+}
+
+task put_all(out: ByteBuffer, data: ByteBuffer) -> void {
+    for each i in 0..data.length() { out.write_byte(data.byte_at(i)) }
+}
+
+task aw_chunk(frame: ByteBuffer, kind: int, data: ByteBuffer) -> void {
+    put32(frame, data.length() + 6)
+    put16(frame, kind)
+    put_all(frame, data)
+    data.release()
+    aw_chunks = aw_chunks + 1
+}
+
+-- `kind`: 0 image, 1 group, 2 tilemap. `flags`: 1 visible, 2 editable.
+task aw_layer(frame: ByteBuffer, name: word, kind: int, level: int, flags: int, blend: int, opacity: int) -> void {
+    pilot data = ByteBuffer::new()
+    put16(data, flags)
+    put16(data, kind)
+    put16(data, level)
+    put16(data, 0)
+    put16(data, 0)
+    put16(data, blend)
+    data.write_byte(opacity)
+    repeat 3 times { data.write_byte(0) }
+    put_text(data, name)
+    if kind == 2 { put32(data, 0) }
+    aw_chunk(frame, 8196, data)
+}
+
+task aw_cel_header(data: ByteBuffer, layer: int, x: int, y: int, opacity: int, kind: int) -> void {
+    put16(data, layer)
+    put16(data, x & 65535)
+    put16(data, y & 65535)
+    data.write_byte(opacity)
+    put16(data, kind)
+    put16(data, 0)
+    repeat 5 times { data.write_byte(0) }
+}
+
+task aw_cel(frame: ByteBuffer, layer: int, x: int, y: int, opacity: int, w: int, h: int, color: int) -> void {
+    pilot data = ByteBuffer::new()
+    aw_cel_header(data, layer, x, y, opacity, 0)
+    put16(data, w)
+    put16(data, h)
+    repeat w * h times {
+        data.write_byte((color >> 24) & 255)
+        data.write_byte((color >> 16) & 255)
+        data.write_byte((color >> 8) & 255)
+        data.write_byte(color & 255)
+    }
+    aw_chunk(frame, 8197, data)
+}
+
+task aw_linked_cel(frame: ByteBuffer, layer: int, to_frame: int) -> void {
+    pilot data = ByteBuffer::new()
+    aw_cel_header(data, layer, 0, 0, 255, 1)
+    put16(data, to_frame)
+    aw_chunk(frame, 8197, data)
+}
+
+-- Tags as parallel lists of names and [from, to, direction] triples.
+task aw_tags(frame: ByteBuffer, names: List<word>, values: List<int>) -> void {
+    pilot data = ByteBuffer::new()
+    put16(data, names.length())
+    repeat 8 times { data.write_byte(0) }
+    for each i in 0..names.length() {
+        put16(data, values[i * 3])
+        put16(data, values[i * 3 + 1])
+        data.write_byte(values[i * 3 + 2])
+        put16(data, 0)
+        repeat 6 times { data.write_byte(0) }
+        data.write_byte(10)
+        data.write_byte(20)
+        data.write_byte(30)
+        data.write_byte(0)
+        put_text(data, names[i])
+    }
+    aw_chunk(frame, 8216, data)
+}
+
+-- A slice of one key: `rect` is [x, y, w, h], then the centre's four if `center`, then the
+-- pivot's two if `pivot`.
+task aw_slice(frame: ByteBuffer, name: word, values: List<int>, center: bool, pivot: bool) -> void {
+    pilot data = ByteBuffer::new()
+    put32(data, 1)
+    pilot mut flags = 0
+    if center { flags = flags | 1 }
+    if pivot { flags = flags | 2 }
+    put32(data, flags)
+    put32(data, 0)
+    put_text(data, name)
+    put32(data, 0)
+    for each i in 0..values.length() { put32(data, values[i] & 4294967295) }
+    aw_chunk(frame, 8226, data)
+}
+
+task aw_end_frame(body: ByteBuffer, frame: ByteBuffer) -> void {
+    put32(body, frame.length() + 16)
+    put16(body, 61946)
+    put16(body, aw_chunks)
+    put16(body, 120)
+    repeat 2 times { body.write_byte(0) }
+    put32(body, aw_chunks)
+    put_all(body, frame)
+    frame.clear()
+    aw_chunks = 0
+    aw_frames = aw_frames + 1
+}
+
+task aw_finish(body: ByteBuffer, w: int, h: int) -> ByteBuffer {
+    pilot out = ByteBuffer::new()
+    put32(out, body.length() + 128)
+    put16(out, 42464)
+    put16(out, aw_frames)
+    put16(out, w)
+    put16(out, h)
+    put16(out, 32)
+    put32(out, 1)
+    put16(out, 100)
+    repeat 8 times { out.write_byte(0) }
+    out.write_byte(0)
+    repeat 3 times { out.write_byte(0) }
+    put16(out, 0)
+    out.write_byte(1)
+    out.write_byte(1)
+    repeat 4 times { out.write_byte(0) }
+    put16(out, 16)
+    put16(out, 16)
+    while out.length() < 128 { out.write_byte(0) }
+    put_all(out, body)
+    body.release()
+    aw_frames = 0
+    give back out
+}
+
+-- Bottom to top: Back; a hidden group "Body" holding Arm (multiply, locked), a group "Deep"
+-- holding Hand, and Leg; a tilemap layer; Top. Three frames.
+task built() -> ByteBuffer {
+    aw_chunks = 0
+    aw_frames = 0
+    pilot body = ByteBuffer::new()
+    pilot f = ByteBuffer::new()
+    aw_layer(f, "Back", 0, 0, 3, 0, 255)
+    aw_layer(f, "Body", 1, 0, 2, 0, 255)
+    aw_layer(f, "Arm", 0, 1, 1, 1, 128)
+    aw_layer(f, "Deep", 1, 1, 3, 0, 255)
+    aw_layer(f, "Hand", 0, 2, 3, 0, 255)
+    aw_layer(f, "Leg", 0, 1, 3, 16, 255)
+    aw_layer(f, "Tiles", 2, 0, 3, 0, 255)
+    aw_layer(f, "Top", 0, 0, 3, 5, 255)
+    aw_cel(f, 0, 1, 2, 255, 3, 2, RED)
+    aw_cel(f, 4, 0, 0, 128, 1, 1, GREEN)
+    aw_cel(f, 7, -2, -2, 255, 4, 4, GREEN)
+    aw_tags(f, ["walk", "back", "odd", "bad"], [0, 1, 2, 1, 2, 1, 2, 2, 3, 2, 9, 0])
+    aw_slice(f, "button", [1, 1, 6, 5, 2, 1, 2, 3, 3, 4], true, true)
+    aw_slice(f, "plain", [0, 0, 2, 2], false, false)
+    aw_end_frame(body, f)
+    aw_linked_cel(f, 0, 0)
+    aw_cel(f, 5, 0, 0, 255, 1, 1, RED)
+    aw_end_frame(body, f)
+    aw_linked_cel(f, 0, 1)
+    aw_end_frame(body, f)
+    f.release()
+    give back aw_finish(body, 8, 8)
+}
+
+task the_built_file_is_the_one_the_rust_test_writes() -> void {
+    pilot ours = built()
+    pilot theirs = sample("rust/built.aseprite")
+    test_assert_int("length", ours.length(), theirs.length())
+    pilot mut same = ours.length() == theirs.length()
+    if same {
+        for each i in 0..ours.length() {
+            if ours.byte_at(i) != theirs.byte_at(i) { same = false }
+        }
+    }
+    test_assert("same bytes", same)
+    ours.release()
+    theirs.release()
+}
+
+-- The walk entry of the layer with this name.
+task walked(s: int, name: word) -> int {
+    pilot w = sprite_walk(s)
+    for each i in 0..walk_len(w) {
+        pilot l = walk_layer(w, i)
+        if layer_name(l) == name {
+            hp_free(w)
+            give back l
+        }
+    }
+    hp_free(w)
+    give back 0
+}
+
+task groups_links_tags_and_slices_come_across() -> void {
+    pilot file = built()
+    pilot s = import_aseprite(file)
+    file.release()
+    test_assert("read", s > 0)
+    test_assert_int("width", sprite_width(s), 8)
+    test_assert_int("height", sprite_height(s), 8)
+
+    -- The tree, bottom to top, with how deep each layer sits.
+    pilot w = sprite_walk(s)
+    pilot mut tree = ""
+    for each i in 0..walk_len(w) {
+        pilot depth = walk_depth(w, i)
+        tree = tree + layer_name(walk_layer(w, i)) + ":" + word_from_int(depth) + " "
+    }
+    hp_free(w)
+    test_assert_word("tree", tree, "Back:0 Body:0 Arm:1 Deep:1 Hand:2 Leg:1 Top:0 ")
+    pilot body = walked(s, "Body")
+    test_assert("body hidden group", not layer_visible(body) and layer_is_group(body))
+    pilot arm = walked(s, "Arm")
+    test_assert_int("arm blend", layer_blend(arm), BLEND_MULTIPLY)
+    test_assert_int("arm opacity", layer_opacity(arm), 128)
+    test_assert("arm locked", layer_locked(arm))
+    test_assert_int("leg blend", layer_blend(walked(s, "Leg")), BLEND_ADD)
+    test_assert("back unlocked", not layer_locked(walked(s, "Back")))
+
+    -- Cels: where they sit, what is in them, and a cel's own opacity in its pixels.
+    pilot back = layer_id(walked(s, "Back"))
+    test_assert_int("back 1,2", sprite_pixel(s, back, 0, 1, 2), RED)
+    test_assert_int("back 3,3", sprite_pixel(s, back, 0, 3, 3), RED)
+    test_assert_int("back 0,0", sprite_pixel(s, back, 0, 0, 0), 0)
+    test_assert_int("hand", sprite_pixel(s, layer_id(walked(s, "Hand")), 0, 0, 0), rgba(0, 255, 0, 128))
+    -- A cel that starts outside the canvas is clipped to it.
+    pilot top = sprite_cel(s, layer_id(walked(s, "Top")), 0)
+    pilot r = cel_rect(top)
+    test_assert_int("top x", r.x, 0)
+    test_assert_int("top y", r.y, 0)
+    test_assert_int("top w", r.w, 2)
+    test_assert_int("top h", r.h, 2)
+    test_assert_int("leg frame 1", sprite_pixel(s, layer_id(walked(s, "Leg")), 1, 0, 0), RED)
+    -- Linked cels, also a link to a link, are one picture in three frames.
+    pilot groups = sprite_link_groups(s)
+    pilot mut text = ""
+    for each i in 0..hp_len(groups) { text = text + word_from_int(hp_get(groups, i)) + " " }
+    hp_free(groups)
+    test_assert_word("links", text, word_from_int(back) + " 3 0 1 2 ")
+    test_assert_int("back frame 2", sprite_pixel(s, back, 2, 1, 2), RED)
+    for each f in 0..3 { test_assert_int("duration {f}", sprite_frame_duration(s, f), 120) }
+
+    pilot tags = sprite_tags(s)
+    test_assert_int("tags", hp_len(tags), 4)
+    pilot names = ["walk", "back", "odd", "bad"]
+    pilot want = [0, 1, DIR_PINGPONG, 1, 2, DIR_REVERSE, 2, 2, DIR_PINGPONG, 2, 2, DIR_FORWARD]
+    for each i in 0..4 {
+        pilot t = hp_get(tags, i)
+        test_assert_word("tag {i}", tag_name(t), names[i])
+        test_assert_int("tag {i} from", tag_from(t), want[i * 3])
+        -- A tag reaching past the last frame is cut to fit.
+        test_assert_int("tag {i} to", tag_to(t), want[i * 3 + 1])
+        test_assert_int("tag {i} direction", tag_direction(t), want[i * 3 + 2])
+    }
+    test_assert_int("tag colour", tag_color(hp_get(tags, 0)), rgb(10, 20, 30))
+
+    pilot slices = sprite_slices(s)
+    pilot button = hp_get(slices, 0)
+    test_assert_word("button", slice_name(button), "button")
+    pilot br = slice_rect(button)
+    test_assert("button rect", br.x == 1 and br.y == 1 and br.w == 6 and br.h == 5)
+    test_assert("button centre", slice_has_center(button))
+    pilot bc = slice_center(button)
+    test_assert("centre rect", bc.x == 2 and bc.y == 1 and bc.w == 2 and bc.h == 3)
+    test_assert("button pivot", slice_has_pivot(button) and slice_pivot_x(button) == 3 and slice_pivot_y(button) == 4)
+    pilot plain = hp_get(slices, 1)
+    test_assert("plain", not slice_has_center(plain) and not slice_has_pivot(plain))
+
+    -- The palette is made of the colours in use.
+    pilot p = sprite_palette(s)
+    test_assert_int("palette", pal_len(p), 2)
+    test_assert_int("red", pal_color(p, 0), RED)
+    test_assert_int("green", pal_color(p, 1), GREEN)
+
+    -- Everything that did not come across as it was is said.
+    test_assert_int("notes", io_note_count(), 3)
+    test_assert("tiles", noted("\"Tiles\"", "tilemap"))
+    test_assert("top", noted("\"Top\"", "blend mode"))
+    test_assert("odd", noted("\"odd\"", "ping-pong"))
+    sprite_free(s)
+}
+
+task an_imported_sprite_can_be_saved_and_loaded() -> void {
+    pilot file = built()
+    pilot s = import_aseprite(file)
+    file.release()
+    pilot bytes = acms_write(s)
+    pilot again = acms_read(bytes)
+    bytes.release()
+    test_assert("read back", again > 0)
+    test_assert("same", sprite_equal(again, s))
+    sprite_free(s)
+    sprite_free(again)
+}
+
+task header(frames: int) -> ByteBuffer {
+    pilot b = ByteBuffer::new()
+    repeat 128 times { b.write_byte(0) }
+    b.set_byte(4, 224)
+    b.set_byte(5, 165)
+    b.set_byte(6, frames & 255)
+    b.set_byte(7, frames >> 8)
+    give back b
+}
+
+-- A frame header of `size` bytes in all, followed by `layers` empty layer chunks.
+task empty_frame(b: ByteBuffer, layers: int) -> void {
+    put32(b, 16 + layers * 6)
+    put16(b, 61946)
+    repeat 10 times { b.write_byte(0) }
+    repeat layers times {
+        put32(b, 6)
+        put16(b, 8196)
+    }
+}
+
+task a_file_claiming_frames_times_layers_beyond_reason_is_refused_first() -> void {
+    -- A header claiming 65 535 frames, then one frame of 20 (empty) layer chunks.
+    pilot claims = header(65535)
+    empty_frame(claims, 20)
+    test_assert_int("claimed", import_aseprite(claims), 0 - IOE_UNSUPPORTED)
+    test_assert("65535 frames", io_reason.contains("65535 frames"))
+    -- The header saying 0 frames does not hide the frames that follow.
+    claims.set_byte(6, 0)
+    claims.set_byte(7, 0)
+    repeat 60000 times { empty_frame(claims, 20) }
+    test_assert_int("found", import_aseprite(claims), 0 - IOE_UNSUPPORTED)
+    test_assert("60001 frames", io_reason.contains("60001 frames"))
+    claims.release()
+    -- Frames and layers each within their limits, but too many cels together.
+    pilot slots = header(1000)
+    empty_frame(slots, 2000)
+    test_assert_int("slots", import_aseprite(slots), 0 - IOE_UNSUPPORTED)
+    test_assert("frames of", io_reason.contains("frames of"))
+    slots.release()
+    -- And garbage is still only an error.
+    pilot tiny = ByteBuffer::new()
+    repeat 3 times { tiny.write_byte(255) }
+    test_assert("tiny", import_aseprite(tiny) < 0)
+    tiny.release()
+    -- A file without layers is not a way round: one layer is made for it.
+    pilot many = header(1)
+    repeat 20000 times { empty_frame(many, 0) }
+    test_assert_int("many", import_aseprite(many), 0 - IOE_UNSUPPORTED)
+    test_assert("20000 frames", io_reason.contains("20000 frames"))
+    many.release()
+    pilot ff = ByteBuffer::new()
+    repeat 200 times { ff.write_byte(255) }
+    test_assert("all ones", import_aseprite(ff) < 0)
+    ff.release()
+}
+
+task user_data_is_skipped() -> void {
+    -- A real file, with a user data chunk of properties nested far deeper than any stack
+    -- takes put into its first frame.
+    pilot original = sample("default.aseprite")
+    pilot map = ByteBuffer::new()
+    put32(map, 0)
+    put32(map, 1)
+    put16(map, 1)
+    map.write_byte(118)
+    put16(map, 17)
+    repeat 200000 times {
+        put32(map, 1)
+        put16(map, 17)
+    }
+    put32(map, 0)
+    put16(map, 17)
+    pilot chunk = ByteBuffer::new()
+    put16(chunk, 8224)
+    put32(chunk, 4)
+    put32(chunk, map.length() + 8)
+    put32(chunk, 1)
+    put_all(chunk, map)
+    map.release()
+    pilot sized = ByteBuffer::new()
+    put32(sized, chunk.length() + 4)
+    put_all(sized, chunk)
+    chunk.release()
+
+    -- Put after the first frame's header, with the frame's size and chunk count raised.
+    pilot bytes = ByteBuffer::new()
+    for each i in 0..144 { bytes.write_byte(original.byte_at(i)) }
+    put_all(bytes, sized)
+    for each i in 144..original.length() { bytes.write_byte(original.byte_at(i)) }
+    pilot frame_size = (bytes.byte_at(128) | (bytes.byte_at(129) << 8) | (bytes.byte_at(130) << 16) | (bytes.byte_at(131) << 24)) + sized.length()
+    for each k in 0..4 { bytes.set_byte(128 + k, (frame_size >> (8 * k)) & 255) }
+    pilot old = bytes.byte_at(134) | (bytes.byte_at(135) << 8)
+    bytes.set_byte(134, (old + 1) & 255)
+    bytes.set_byte(135, (old + 1) >> 8)
+    pilot newer = bytes.byte_at(140) | (bytes.byte_at(141) << 8) | (bytes.byte_at(142) << 16) | (bytes.byte_at(143) << 24)
+    if newer != 0 {
+        for each k in 0..4 { bytes.set_byte(140 + k, ((newer + 1) >> (8 * k)) & 255) }
+    }
+    pilot total = bytes.length()
+    for each k in 0..4 { bytes.set_byte(k, (total >> (8 * k)) & 255) }
+    sized.release()
+
+    pilot imported = import_aseprite(bytes)
+    pilot expected = import_aseprite(original)
+    test_assert("read", imported > 0)
+    test_assert("same as without", sprite_equal(imported, expected))
+    sprite_free(imported)
+    sprite_free(expected)
+    bytes.release()
+    original.release()
+}
+
+task groups_nested_too_deep_are_refused_without_running_out_of_stack() -> void {
+    -- Each group one level deeper than the last; and the trick of a level that cannot go
+    -- deeper, which would never end a level.
+    for each trick in 0..2 {
+        pilot body = ByteBuffer::new()
+        pilot f = ByteBuffer::new()
+        aw_chunks = 0
+        aw_frames = 0
+        for each i in 0..100 {
+            pilot mut level = i
+            if trick == 1 { level = 65535 }
+            aw_layer(f, "g", 1, level, 1, 0, 255)
+        }
+        aw_end_frame(body, f)
+        f.release()
+        pilot file = aw_finish(body, 8, 8)
+        test_assert_int("refused {trick}", import_aseprite(file), 0 - IOE_UNSUPPORTED)
+        file.release()
+    }
+}
+
+task main() {
+    real_files_look_the_same_as_the_rust_import()
+    what_real_files_hold_comes_across()
+    a_file_that_is_not_one_is_an_error_not_a_crash()
+    file_names_are_recognised()
+    the_built_file_is_the_one_the_rust_test_writes()
+    groups_links_tags_and_slices_come_across()
+    an_imported_sprite_can_be_saved_and_loaded()
+    a_file_claiming_frames_times_layers_beyond_reason_is_refused_first()
+    user_data_is_skipped()
+    groups_nested_too_deep_are_refused_without_running_out_of_stack()
+}
