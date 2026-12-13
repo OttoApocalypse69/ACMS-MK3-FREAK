@@ -1,0 +1,197 @@
+-- acms::mesh: the triangles the tessellator makes, as epaint's Mesh and ClippedPrimitive.
+--
+-- Lists cannot nest in V3.5, so all meshes share flat pools:
+--   * the output: one list per vertex field (ms_*) plus ms_i for indices. A primitive
+--     (pr_*) is a clip rect, a texture and a range of vertices and indices. Its indices
+--     count from its first vertex, as in an epaint Mesh.
+--   * sub-meshes (sm_*): meshes that live longer than one tessellation, such as the
+--     rows of a laid-out text or a Shape::Mesh. A sub-mesh is a vertex range plus an
+--     index range in the sm_* pool, again with indices counted from its first vertex.
+-- Texture ids are ints: 0 is the font atlas (epaint's TextureId::Managed(0)), user
+-- textures are TEX_USER + n.
+use self::fmath::{fadd}
+
+pilot TEX_FONT = 0
+pilot TEX_USER = 1000000
+
+-- Output vertices.
+pilot mut ms_x: List<num> = [0.0]
+pilot mut ms_y: List<num> = [0.0]
+pilot mut ms_u: List<num> = [0.0]
+pilot mut ms_v: List<num> = [0.0]
+pilot mut ms_c: List<int> = [0]
+pilot mut ms_i: List<int> = [0]
+
+-- Output primitives.
+pilot mut pr_x0: List<num> = [0.0]
+pilot mut pr_y0: List<num> = [0.0]
+pilot mut pr_x1: List<num> = [0.0]
+pilot mut pr_y1: List<num> = [0.0]
+pilot mut pr_tex: List<int> = [0]
+pilot mut pr_v0: List<int> = [0]
+pilot mut pr_i0: List<int> = [0]
+pilot mut pr_count = 0
+
+-- Where the open primitive's vertices and indices start.
+pilot mut ms_v0 = 0
+pilot mut ms_i0 = 0
+
+task ms_reset() -> void {
+    ms_x.clear()
+    ms_y.clear()
+    ms_u.clear()
+    ms_v.clear()
+    ms_c.clear()
+    ms_i.clear()
+    pr_x0.clear()
+    pr_y0.clear()
+    pr_x1.clear()
+    pr_y1.clear()
+    pr_tex.clear()
+    pr_v0.clear()
+    pr_i0.clear()
+    pr_count = 0
+    ms_v0 = 0
+    ms_i0 = 0
+}
+
+-- Opens a new primitive. Its mesh is empty until vertices are added.
+task pr_open(x0: num, y0: num, x1: num, y1: num, tex: int) -> void {
+    pr_x0.push(x0)
+    pr_y0.push(y0)
+    pr_x1.push(x1)
+    pr_y1.push(y1)
+    pr_tex.push(tex)
+    pr_v0.push(ms_x.length())
+    pr_i0.push(ms_i.length())
+    pr_count = pr_count + 1
+    ms_v0 = ms_x.length()
+    ms_i0 = ms_i.length()
+}
+
+-- Vertices and indices of primitive p.
+task pr_vertex_end(p: int) -> int {
+    if p + 1 < pr_count { give back pr_v0[p + 1] }
+    give back ms_x.length()
+}
+
+task pr_index_end(p: int) -> int {
+    if p + 1 < pr_count { give back pr_i0[p + 1] }
+    give back ms_i.length()
+}
+
+task pr_is_empty(p: int) -> bool {
+    give back pr_index_end(p) == pr_i0[p]
+}
+
+-- Mesh::is_empty / vertices.len() for the open primitive.
+task ms_len() -> int {
+    give back ms_x.length() - ms_v0
+}
+
+task ms_is_empty() -> bool {
+    give back ms_i.length() == ms_i0 and ms_x.length() == ms_v0
+}
+
+-- The open primitive's texture (epaint's out.texture_id).
+task ms_tex() -> int {
+    if pr_count == 0 { give back TEX_FONT }
+    give back pr_tex[pr_count - 1]
+}
+
+task ms_set_tex(tex: int) -> void {
+    pr_tex[pr_count - 1] = tex
+}
+
+task ms_vertex(x: num, y: num, u: num, v: num, c: int) -> void {
+    ms_x.push(x)
+    ms_y.push(y)
+    ms_u.push(u)
+    ms_v.push(v)
+    ms_c.push(c)
+}
+
+-- Mesh::colored_vertex: white uv (0, 0).
+task ms_colored(x: num, y: num, c: int) -> void {
+    ms_vertex(x, y, 0.0, 0.0, c)
+}
+
+task ms_tri(a: int, b: int, c: int) -> void {
+    ms_i.push(a)
+    ms_i.push(b)
+    ms_i.push(c)
+}
+
+-- Mesh::add_rect_with_uv.
+task ms_rect_uv(x0: num, y0: num, x1: num, y1: num, u0: num, v0: num, u1: num, v1: num, c: int) -> void {
+    pilot idx = ms_len()
+    ms_tri(idx, idx + 1, idx + 2)
+    ms_tri(idx + 2, idx + 1, idx + 3)
+    ms_vertex(x0, y0, u0, v0, c)
+    ms_vertex(x1, y0, u1, v0, c)
+    ms_vertex(x0, y1, u0, v1, c)
+    ms_vertex(x1, y1, u1, v1, c)
+}
+
+-- ---------------------------------------------------------------------------
+-- Sub-meshes.
+
+pilot mut sm_x: List<num> = [0.0]
+pilot mut sm_y: List<num> = [0.0]
+pilot mut sm_u: List<num> = [0.0]
+pilot mut sm_v: List<num> = [0.0]
+pilot mut sm_c: List<int> = [0]
+pilot mut sm_i: List<int> = [0]
+pilot mut sm_ready = false
+
+task sm_init() -> void {
+    if sm_ready { give back }
+    sm_x.clear()
+    sm_y.clear()
+    sm_u.clear()
+    sm_v.clear()
+    sm_c.clear()
+    sm_i.clear()
+    sm_ready = true
+}
+
+-- Forgets every sub-mesh (call between frames once nothing refers to them).
+task sm_reset() -> void {
+    sm_ready = false
+    sm_init()
+}
+
+task sm_vertex(x: num, y: num, u: num, v: num, c: int) -> void {
+    sm_init()
+    sm_x.push(x)
+    sm_y.push(y)
+    sm_u.push(u)
+    sm_v.push(v)
+    sm_c.push(c)
+}
+
+task sm_index(i: int) -> void {
+    sm_init()
+    sm_i.push(i)
+}
+
+task sm_vertex_count() -> int {
+    sm_init()
+    give back sm_x.length()
+}
+
+task sm_index_count() -> int {
+    sm_init()
+    give back sm_i.length()
+}
+
+-- Mesh::append_ref of sub-mesh vertices [v0, v0 + nv) and indices [i0, i0 + ni) onto the
+-- open primitive, moved by (dx, dy).
+task ms_append_sub(v0: int, nv: int, i0: int, ni: int, dx: num, dy: num) -> void {
+    pilot base = ms_len()
+    for each k in 0..ni { ms_i.push(sm_i[i0 + k] + base) }
+    for each k in 0..nv {
+        pilot j = v0 + k
+        ms_vertex(fadd(sm_x[j], dx), fadd(sm_y[j], dy), sm_u[j], sm_v[j], sm_c[j])
+    }
+}
