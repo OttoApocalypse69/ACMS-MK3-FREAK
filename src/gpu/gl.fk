@@ -1,0 +1,84 @@
+-- acms::gl: the OpenGL 1.1 calls the GPU painter uses, straight from FREAK.
+--
+-- Only OpenGL 1.1 is used on purpose: every one of these functions is a plain export of
+-- the system GL library (libGL on Linux, opengl32.dll on Windows), so FREAK can call it
+-- through an extern block. Newer GL (buffers, shaders) is reached through
+-- glXGetProcAddress / wglGetProcAddress function pointers, which FREAK cannot call yet
+-- (see docs/freak-evolution.md). 1.1 has all egui needs: textured, vertex-coloured
+-- triangles from client-side arrays, premultiplied blending and scissor rects.
+use std::ffi
+
+extern [C, load="libGL.so.1", if target_os = "linux"] {
+    task glViewport(x: c_int, y: c_int, w: c_int, h: c_int) -> void
+    task glClearColor(r: c_float, g: c_float, b: c_float, a: c_float) -> void
+    task glClear(mask: c_uint) -> void
+    task glEnable(cap: c_uint) -> void
+    task glDisable(cap: c_uint) -> void
+    task glBlendFunc(src: c_uint, dst: c_uint) -> void
+    task glScissor(x: c_int, y: c_int, w: c_int, h: c_int) -> void
+    task glMatrixMode(mode: c_uint) -> void
+    task glLoadIdentity() -> void
+    task glOrtho(left: c_double, right: c_double, bottom: c_double, top: c_double, near: c_double, far: c_double) -> void
+    task glGenTextures(n: c_int, ids: *mut c_uint) -> void
+    task glDeleteTextures(n: c_int, ids: *const c_uint) -> void
+    task glBindTexture(target: c_uint, id: c_uint) -> void
+    task glTexParameteri(target: c_uint, name: c_uint, value: c_int) -> void
+    task glTexEnvi(target: c_uint, name: c_uint, value: c_int) -> void
+    task glPixelStorei(name: c_uint, value: c_int) -> void
+    task glTexImage2D(target: c_uint, level: c_int, internal: c_int, w: c_int, h: c_int, border: c_int, format: c_uint, kind: c_uint, pixels: *const c_void) -> void
+    task glTexSubImage2D(target: c_uint, level: c_int, x: c_int, y: c_int, w: c_int, h: c_int, format: c_uint, kind: c_uint, pixels: *const c_void) -> void
+    task glEnableClientState(array: c_uint) -> void
+    task glDisableClientState(array: c_uint) -> void
+    task glVertexPointer(size: c_int, kind: c_uint, stride: c_int, at: *const c_void) -> void
+    task glTexCoordPointer(size: c_int, kind: c_uint, stride: c_int, at: *const c_void) -> void
+    task glColorPointer(size: c_int, kind: c_uint, stride: c_int, at: *const c_void) -> void
+    task glDrawElements(mode: c_uint, count: c_int, kind: c_uint, indices: *const c_void) -> void
+    task glReadPixels(x: c_int, y: c_int, w: c_int, h: c_int, format: c_uint, kind: c_uint, data: *mut c_void) -> void
+    task glFinish() -> void
+    task glFlush() -> void
+    task glGetError() -> c_uint
+    task glGetString(name: c_uint) -> *const c_char
+}
+
+-- The values from GL/gl.h this painter needs.
+pilot GL_TRIANGLES = 0x0004
+pilot GL_COLOR_BUFFER_BIT = 0x4000
+pilot GL_BLEND = 0x0BE2
+pilot GL_SCISSOR_TEST = 0x0C11
+pilot GL_DEPTH_TEST = 0x0B71
+pilot GL_CULL_FACE = 0x0B44
+pilot GL_LIGHTING = 0x0B50
+pilot GL_ONE = 1
+pilot GL_ONE_MINUS_SRC_ALPHA = 0x0303
+pilot GL_PROJECTION = 0x1701
+pilot GL_MODELVIEW = 0x1700
+pilot GL_TEXTURE_2D = 0x0DE1
+pilot GL_TEXTURE_MAG_FILTER = 0x2800
+pilot GL_TEXTURE_MIN_FILTER = 0x2801
+pilot GL_TEXTURE_WRAP_S = 0x2802
+pilot GL_TEXTURE_WRAP_T = 0x2803
+pilot GL_NEAREST = 0x2600
+pilot GL_LINEAR = 0x2601
+pilot GL_REPEAT = 0x2901
+-- GL 1.2, but every driver that runs a 1.1 context with this painter accepts it.
+pilot GL_CLAMP_TO_EDGE = 0x812F
+pilot GL_TEXTURE_ENV = 0x2300
+pilot GL_TEXTURE_ENV_MODE = 0x2200
+pilot GL_MODULATE = 0x2100
+pilot GL_UNPACK_ALIGNMENT = 0x0CF5
+pilot GL_PACK_ALIGNMENT = 0x0D05
+pilot GL_RGBA = 0x1908
+pilot GL_RGBA8 = 0x8058
+pilot GL_UNSIGNED_BYTE = 0x1401
+pilot GL_UNSIGNED_INT = 0x1405
+pilot GL_FLOAT = 0x1406
+pilot GL_VERTEX_ARRAY = 0x8074
+pilot GL_COLOR_ARRAY = 0x8076
+pilot GL_TEXTURE_COORD_ARRAY = 0x8078
+pilot GL_RENDERER = 0x1F01
+pilot GL_VERSION = 0x1F02
+
+-- The renderer's name, as the driver gives it ("llvmpipe ...", "NVIDIA GeForce ...").
+task gl_renderer() -> word {
+    give back ffi::from_cstring(glGetString(GL_RENDERER)) + " / " + ffi::from_cstring(glGetString(GL_VERSION))
+}
