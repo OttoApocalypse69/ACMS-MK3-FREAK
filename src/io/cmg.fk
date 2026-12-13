@@ -1,0 +1,268 @@
+-- acms::cmg: CMG "character imagery" files, a picture written as text, one character per
+-- pixel. Port of acms-io/src/cmg.rs.
+--
+-- The format comes from CMG_raylib (https://www.cem.pp.ua/Akumarin/CMG_raylib, MIT). It has
+-- no specification; what is here follows that program's source:
+--
+-- - The file is read byte by byte. A newline ends a row; every other byte is one pixel.
+-- - Each of the 94 printable ASCII characters other than space has a fixed colour
+--   (CMG_CHARS / CMG_COLORS). Any other byte (a space, a tab, anything outside ASCII) draws
+--   nothing.
+-- - The picture is as wide as the longest row and has one row per line.
+--
+-- Where ACMS reads a file differently from CMG_raylib, it is on purpose: a pixel that draws
+-- nothing is transparent (CMG_raylib paints its light grey background there); a last line
+-- without a newline is still a row; "\r\n" ends a row; and ACMS reads the whole file, saying
+-- so when it is longer than the CMG_TOOL_READ_LIMIT bytes CMG_raylib reads.
+--
+-- Writing follows the same rules backwards, so that CMG_raylib shows exactly the picture:
+-- every row ends with a newline, transparent pixels are spaces, and each other pixel is the
+-- character whose colour is nearest.
+use self::color::{color_r, color_g, color_b, color_a, rgb}
+use self::image::{Image, img_new, img_get, img_set, img_free}
+use self::palette::{pal_new, pal_push, pal_nearest, pal_free}
+use self::layer::{layer_image}
+use self::sprite::{MAX_SPRITE_SIZE, sprite_from_parts, sprite_frame_count, cel_sources_new, cel_sources_push}
+use self::heap::{hp_with_capacity, hp_push, hp_free}
+use self::compositor::{compose}
+use self::iofile::{io_status, io_invalid, io_unsupported, io_sprite, io_read_file, io_write_atomically, io_notes_clear, io_note}
+use self::palfile::{pf_extension}
+
+-- How many bytes of a file CMG_raylib reads; the rest it ignores.
+pilot CMG_TOOL_READ_LIMIT = 10239
+
+-- Every character that has a colour, with its colour, in the order CMG_raylib tests them
+-- (which follows a US keyboard). Copied from PALETTE in cmg.rs by a script, which took it
+-- from CMG_raylib's main.c; byte codes, and colours as 0xRRGGBBAA.
+pilot CMG_CHARS = [
+    96, 49, 50, 51, 52, 53, 54, 55, 56, 57, 48, 45, 61, 113, 119, 101,
+    114, 116, 121, 117, 105, 111, 112, 91, 93, 92, 97, 115, 100, 102, 103, 104,
+    106, 107, 108, 59, 39, 122, 120, 99, 118, 98, 110, 109, 44, 46, 47, 126,
+    33, 64, 35, 36, 37, 94, 38, 42, 40, 41, 95, 43, 81, 87, 69, 82,
+    84, 89, 85, 73, 79, 80, 123, 125, 124, 65, 83, 68, 70, 71, 72, 74,
+    75, 76, 58, 34, 90, 88, 67, 86, 66, 78, 77, 60, 62, 63
+]
+pilot CMG_COLORS = [
+    0xB10AEBFF, 0xA4F8E1FF, 0xBB4B4BFF, 0x0B7B5AFF, 0xCA7736FF, 0x592357FF, 0xA3654BFF, 0x38ACBEFF,
+    0x449194FF, 0x87FDB9FF, 0x582110FF, 0x4564F6FF, 0x6C8585FF, 0x012B35FF, 0x0CDF69FF, 0xB1CB9DFF,
+    0x3139F4FF, 0xC8FDDFFF, 0x587199FF, 0xBE5EEEFF, 0x7E2A6EFF, 0x802AECFF, 0x57B87FFF, 0xFDE5D0FF,
+    0x1DA693FF, 0xE08AADFF, 0x600BF2FF, 0x6D5E11FF, 0x470399FF, 0x05E7D6FF, 0x071B7EFF, 0x9D8A7DFF,
+    0x49FAB9FF, 0xF85F66FF, 0xA99D20FF, 0x457446FF, 0x940C10FF, 0xEB6D38FF, 0xEEE316FF, 0xCC80AEFF,
+    0xEF326BFF, 0x283E9CFF, 0xE25D86FF, 0x921B3AFF, 0xA484D9FF, 0xB92AB0FF, 0xB81E34FF, 0x6FF744FF,
+    0x52B4C1FF, 0x7826C1FF, 0x34C325FF, 0x9695B7FF, 0xB0ACABFF, 0x70E75CFF, 0xDEC1E9FF, 0xFA7B55FF,
+    0xB6C1D0FF, 0xC181E0FF, 0x307CECFF, 0x584AD8FF, 0x6FC48DFF, 0x3A45BFFF, 0x9EA58CFF, 0x037823FF,
+    0x16A3F2FF, 0xAF0DE1FF, 0x1179F1FF, 0x607D20FF, 0x49F8B7FF, 0xC7E1D4FF, 0xB122F4FF, 0x3B5D5CFF,
+    0xD7AC63FF, 0xA90E8DFF, 0x051136FF, 0xAE408FFF, 0xB8B4FEFF, 0x42DDD9FF, 0xE361C3FF, 0xA1E068FF,
+    0xAB8FAEFF, 0xB7513DFF, 0x0A637DFF, 0x6F6AE5FF, 0xD73202FF, 0x5BBDACFF, 0x94B31FFF, 0x96EB39FF,
+    0x5BF8F9FF, 0xAAF356FF, 0x6D97E9FF, 0xB5C618FF, 0x360849FF, 0x652BB9FF
+]
+
+-- For each byte, its place in CMG_CHARS, or -1; filled on first use.
+pilot mut cmg_lookup: List<int> = []
+
+task cmg_index(byte: int) -> int {
+    if cmg_lookup.length() == 0 {
+        for each i in 0..256 { cmg_lookup.push(-1) }
+        for each i in 0..CMG_CHARS.length() { cmg_lookup[CMG_CHARS[i]] = i }
+    }
+    if byte < 0 or byte > 255 { give back -1 }
+    give back cmg_lookup[byte]
+}
+
+-- Whether a byte has a colour.
+task cmg_has_color(byte: int) -> bool {
+    give back cmg_index(byte) >= 0
+}
+
+-- The colour of a byte; only meaningful when cmg_has_color says it has one.
+task cmg_color_of(byte: int) -> int {
+    pilot i = cmg_index(byte)
+    if i < 0 { give back 0 }
+    give back CMG_COLORS[i]
+}
+
+-- The CMG colours as a palette, in CMG_CHARS' order. The caller frees it.
+task cmg_palette() -> int {
+    pilot p = pal_new()
+    for each i in 0..CMG_COLORS.length() { pal_push(p, CMG_COLORS[i], 0) }
+    give back p
+}
+
+-- Whether a file name looks like a CMG file. The format has no extension of its own; ACMS
+-- uses ".cmg".
+task is_cmg_path(path: word) -> bool {
+    give back pf_extension(path) == "cmg"
+}
+
+-- The rows of the last file read by cmg_rows: where each starts and ends (without its line
+-- ending).
+pilot mut cmg_starts: List<int> = []
+pilot mut cmg_ends: List<int> = []
+
+-- Splits a file into rows. False if there are more than a sprite can be tall: counted as
+-- they are found, so a file of nothing but line endings makes no list of millions of rows.
+task cmg_rows(b: ByteBuffer) -> bool {
+    cmg_starts.clear()
+    cmg_ends.clear()
+    pilot n = b.length()
+    pilot mut start = 0
+    for each i in 0..n {
+        if b.byte_at(i) == 10 {
+            -- One more is allowed for the empty piece after a last newline.
+            if cmg_starts.length() > MAX_SPRITE_SIZE { give back false }
+            cmg_starts.push(start)
+            cmg_ends.push(i)
+            start = i + 1
+        }
+    }
+    if cmg_starts.length() > MAX_SPRITE_SIZE { give back false }
+    cmg_starts.push(start)
+    cmg_ends.push(n)
+    -- The newline after the last row ends it; it does not start another.
+    pilot last = cmg_starts.length() - 1
+    if cmg_starts[last] == cmg_ends[last] {
+        cmg_starts.pop()
+        cmg_ends.pop()
+    }
+    if cmg_starts.length() > MAX_SPRITE_SIZE { give back false }
+    for each r in 0..cmg_starts.length() {
+        pilot e = cmg_ends[r]
+        if e > cmg_starts[r] and b.byte_at(e - 1) == 13 { cmg_ends[r] = e - 1 }
+    }
+    give back true
+}
+
+-- Reads a CMG file into a sprite with one layer and one frame, and the CMG colours as its
+-- palette. Gives back the sprite or -IOE_*; what was noticed on the way is in io_notes.
+task import_cmg(b: ByteBuffer) -> int {
+    io_notes_clear()
+    pilot limit = MAX_SPRITE_SIZE
+    if not cmg_rows(b) {
+        give back io_unsupported("the picture has more than {limit} rows; ACMS takes at most {limit}")
+    }
+    pilot height = cmg_starts.length()
+    pilot mut width = 0
+    for each r in 0..height {
+        pilot len = cmg_ends[r] - cmg_starts[r]
+        if len > width { width = len }
+    }
+    if width == 0 { give back io_invalid("the file has no pixels in it") }
+    if width > limit or height > limit {
+        give back io_unsupported("the picture is {width} × {height} characters; ACMS takes at most {limit} × {limit}")
+    }
+
+    pilot image = img_new(width, height)
+    pilot mut colorless = 0
+    for each y in 0..height {
+        pilot start = cmg_starts[y]
+        for each x in 0..(cmg_ends[y] - start) {
+            pilot byte = b.byte_at(start + x)
+            if cmg_has_color(byte) {
+                img_set(image, x, y, cmg_color_of(byte))
+            } else if byte != 32 {
+                colorless = colorless + 1
+            }
+        }
+    }
+
+    if colorless > 0 {
+        io_note("{colorless} characters that have no colour in CMG (tabs, letters outside ASCII and the like) are transparent.")
+    }
+    pilot size = b.length()
+    if size > CMG_TOOL_READ_LIMIT {
+        io_note("The file is {size} bytes long. CMG_raylib reads only the first {CMG_TOOL_READ_LIMIT}, so it shows less of the picture than ACMS does.")
+    }
+
+    pilot layers = hp_with_capacity(1)
+    hp_push(layers, layer_image(1, "Layer 1"))
+    pilot frames = hp_with_capacity(1)
+    hp_push(frames, 100)
+    pilot sources = cel_sources_new()
+    cel_sources_push(sources, 1, 0, 0, 0, image)
+    pilot s = sprite_from_parts(width, height, cmg_palette(), layers, frames, sources)
+    hp_free(sources)
+    img_free(image)
+    if s < 0 { give back io_sprite(s) }
+    give back s
+}
+
+-- import_cmg from a file.
+task import_cmg_from_path(path: word) -> int {
+    pilot bytes = io_read_file(path)
+    if io_status < 0 {
+        bytes.release()
+        give back io_status
+    }
+    pilot s = import_cmg(bytes)
+    bytes.release()
+    give back s
+}
+
+-- What became of the picture on its way into a CMG file, after export_cmg:
+-- pixels whose colour is not one of the 94 and were given the nearest one,
+pilot mut cmg_approximated = 0
+-- pixels that were partly transparent (a colour if mostly opaque, a space if mostly not),
+pilot mut cmg_translucent = 0
+-- and whether the file is longer than CMG_raylib reads.
+pilot mut cmg_too_long = false
+
+-- Writes one frame of a sprite, flattened, as a CMG file. On failure io_status is
+-- -IOE_UNSUPPORTED and the buffer is empty.
+task export_cmg(s: int, frame: int) -> ByteBuffer {
+    io_status = 0
+    cmg_approximated = 0
+    cmg_translucent = 0
+    cmg_too_long = false
+    if frame < 0 or frame >= sprite_frame_count(s) {
+        pilot shown = frame + 1
+        io_unsupported("there is no frame {shown}")
+        give back ByteBuffer::new()
+    }
+    pilot picture = compose(s, frame)
+    pilot palette = cmg_palette()
+    pilot out = ByteBuffer::with_capacity((picture.w + 1) * picture.h)
+    for each y in 0..picture.h {
+        for each x in 0..picture.w {
+            pilot pixel = img_get(picture, x, y)
+            pilot a = color_a(pixel)
+            if a != 0 and a != 255 { cmg_translucent = cmg_translucent + 1 }
+            if a < 128 {
+                out.write_byte(32)
+            } else {
+                pilot opaque = rgb(color_r(pixel), color_g(pixel), color_b(pixel))
+                pilot mut character = cmg_char_of(opaque)
+                if character < 0 {
+                    cmg_approximated = cmg_approximated + 1
+                    character = cmg_char_of(pal_nearest(palette, opaque))
+                    if character < 0 { character = 32 }
+                }
+                out.write_byte(character)
+            }
+        }
+        out.write_byte(10)
+    }
+    pal_free(palette)
+    img_free(picture)
+    cmg_too_long = out.length() > CMG_TOOL_READ_LIMIT
+    give back out
+}
+
+-- The character of exactly this colour, or -1.
+task cmg_char_of(color: int) -> int {
+    for each i in 0..CMG_COLORS.length() {
+        if CMG_COLORS[i] == color { give back CMG_CHARS[i] }
+    }
+    give back -1
+}
+
+-- export_cmg into a file. 0 or -IOE_*; the report is in cmg_approximated and the others.
+task export_cmg_to_path(s: int, frame: int, path: word) -> int {
+    pilot text = export_cmg(s, frame)
+    if io_status < 0 {
+        text.release()
+        give back io_status
+    }
+    pilot r = io_write_atomically(path, text)
+    text.release()
+    give back r
+}

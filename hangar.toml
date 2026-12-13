@@ -40,6 +40,7 @@ palfile = "src/io/palfile.fk"
 netpbm = "src/io/netpbm.fk"
 opacity_text = "src/io/opacity_text.fk"
 tiled = "src/io/tiled.fk"
+cmg = "src/io/cmg.fk"
 
 [tests]
 heap = "tests/heap_test.fk"
