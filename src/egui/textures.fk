@@ -1,0 +1,62 @@
+-- acms::textures: egui's user textures (Context::load_texture / TextureHandle::set).
+--
+--     pilot id = tx_load(img, false, true)     -- nearest, repeat
+--     tx_set(id, img)
+--
+-- Texture ids count like epaint's TextureManager: the font atlas is 0 (TEX_FONT) and every
+-- load takes the next number, as TEX_USER + n. A texture keeps its own copy of the image,
+-- for the rasterizer.
+use self::mesh::{TEX_USER}
+use self::image::{Image, img_clone, img_free, img_none}
+
+pilot mut tx_next = 1
+pilot mut tx_ids: List<int> = []
+pilot mut tx_imgs: List<Image> = []
+pilot mut tx_linear: List<bool> = []
+pilot mut tx_repeat: List<bool> = []
+
+-- Forgets every texture (a new Context).
+task tx_reset() -> void {
+    for each k in 0..tx_imgs.length() { img_free(tx_imgs[k]) }
+    tx_next = 1
+    tx_ids.clear()
+    tx_imgs.clear()
+    tx_linear.clear()
+    tx_repeat.clear()
+}
+
+-- Context::load_texture: a new texture showing a copy of img. linear: smoothed when
+-- magnified; wrap: uvs outside 0..1 wrap around.
+task tx_load(img: Image, linear: bool, wrap: bool) -> int {
+    pilot id = TEX_USER + tx_next
+    tx_next = tx_next + 1
+    tx_ids.push(id)
+    tx_imgs.push(img_clone(img))
+    tx_linear.push(linear)
+    tx_repeat.push(wrap)
+    give back id
+}
+
+task tx_find(id: int) -> int {
+    for each k in 0..tx_ids.length() {
+        if tx_ids[k] == id { give back k }
+    }
+    give back -1
+}
+
+-- TextureHandle::set: the texture now shows a copy of img.
+task tx_set(id: int, img: Image) -> void {
+    pilot k = tx_find(id)
+    if k < 0 { give back }
+    img_free(tx_imgs[k])
+    tx_imgs[k] = img_clone(img)
+}
+
+-- Context::forget_image.
+task tx_free(id: int) -> void {
+    pilot k = tx_find(id)
+    if k < 0 { give back }
+    img_free(tx_imgs[k])
+    tx_imgs[k] = img_none()
+    tx_ids[k] = -1
+}
