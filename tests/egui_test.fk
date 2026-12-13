@@ -16,6 +16,12 @@ use self::context::{ctx_begin_pass, ctx_end_pass, id_word}
 use self::ui::{ui_new_root}
 use self::widgets::{rich, wt_weak, label}
 use self::containers::{panel_top, panel_bottom, panel_begin, panel_end, central_begin, central_end, frame_new, frame_fill, menubar_begin, menubar_end, menu_button}
+use self::text_edit::{te_singleline, te_font, te_desired_width, te_show}
+use self::style::{TS_MONOSPACE}
+use self::ui::{Ui, ui_horizontal_begin, ui_scope_end, ui_allocate_exact_size, ae_rect, painter_rect_filled, painter_rect_stroke}
+use self::widgets::{ui_button}
+use self::context::{SENSE_CLICK, SENSE_DRAG}
+use self::shapes::{SK_INSIDE}
 use self::dock::{SPLIT_LEFT, SPLIT_RIGHT, SPLIT_BELOW, ds_a, ds_b, dock_new, dock_split, dock_tabs1, dock_tabs2, dock_tabs4, dock_tab_info, dock_tab_body_override, acms_dock_style, dock_begin, dock_next, dock_tab, dock_tab_ui, dock_leaf_end, dock_end}
 
 pilot START = "tests/samples/screens/start/"
@@ -97,6 +103,28 @@ task default_layout() -> void {
     dock_tab_body_override(P_CANVAS, 0.0, tokens(THEME_DARK).surface)
 }
 
+-- panels.rs swatch (opaque colours only so far).
+task swatch(u: Ui, color: int, w: num, h: num, ring: bool) -> void {
+    ui_allocate_exact_size(u, w, h, SENSE_CLICK | SENSE_DRAG)
+    pilot r = ae_rect
+    painter_rect_filled(u.painter, r, 0, color)
+    if ring {
+        painter_rect_stroke(u.painter, r, 2, 2.0, u.style.selection_stroke_c, SK_INSIDE)
+    } else {
+        painter_rect_stroke(u.painter, r, 2, 1.0, u.style.w_noninteractive.bg_stroke_c, SK_INSIDE)
+    }
+}
+
+-- The Colour panel's first row.
+task colour_row(t: Ui) -> void {
+    pilot h = ui_horizontal_begin(t)
+    swatch(h, 0x000000FF, 36.0, 28.0, true)
+    swatch(h, 0xFFFFFFFF, 36.0, 28.0, false)
+    ui_button(h, "Swap")
+    te_show(h, te_desired_width(te_font(te_singleline("#000000"), TS_MONOSPACE), 84.0))
+    ui_scope_end(t, h)
+}
+
 -- The start screen: the app's menu bar, status bar and the dock in the central panel.
 pilot MENUS: List<word> = ["File", "Edit", "Select", "Sprite", "Palette", "Layer", "Frame", "View", "Scripts"]
 
@@ -119,6 +147,7 @@ task start_frame(time: num) -> void {
     while dock_next(du) {
         -- Stand-ins until the panels are ported.
         if dock_tab() == P_TIMELINE { label(dock_tab_ui(), wt_weak(rich("No sprite open"))) }
+        if dock_tab() == P_COLOUR { colour_row(dock_tab_ui()) }
         dock_leaf_end(du)
     }
     dock_end(du)
