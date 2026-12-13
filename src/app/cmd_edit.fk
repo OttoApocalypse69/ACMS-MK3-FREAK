@@ -1,0 +1,349 @@
+-- acms::cmd_edit: the commands for the clipboard, the selection, transforms, the canvas
+-- size, tool settings and switching between open sprites (acms-app edit_commands.rs).
+--
+-- The system clipboard is not ported: AppState.system_clipboard stays off, as in Rust's
+-- tests, and copy and paste use the editor's own clipboard.
+use self::heap::{hp_get, hp_set}
+use self::command::{PARAM_BOOL, PARAM_INT, PARAM_TEXT, ce_failed, cmd_new, cmd_param, cmd_optional_param, cmd_enabled_when, reg_register, params_has, params_int, params_bool, params_text, params_clone, params_with_bool}
+use self::geom::{Rect, rect, rect_empty}
+use self::selection::{Mask, mask_none, mask_full, mask_inverted, mask_bounds, mask_free}
+use self::edit::{Clip, edit_copy, edit_clear, edit_paste, edit_transform, edit_region, TRANSFORM_FLIP_HORIZONTAL, TRANSFORM_FLIP_VERTICAL, TRANSFORM_ROTATE_CLOCKWISE, TRANSFORM_ROTATE_ANTICLOCKWISE, TRANSFORM_SCALE}
+use self::tool::{OPT_SHAPE_FILLED, OPT_FILL_CONTIGUOUS, OPT_TOLERANCE, OPT_GRADIENT_DITHER}
+use self::sprite::{MAX_SPRITE_SIZE, sprite_width, sprite_height, sprite_bounds, sprite_selection, sprite_has_selection}
+use self::editor::{ed_document, ed_options, ed_clipboard, ed_set_clipboard, ed_active_document, ed_document_count, ed_document_id_at}
+use self::document::{doc_sprite, doc_active_layer, doc_active_frame, tx_set_selection, tx_resize_canvas, tx_scale_sprite}
+use self::appstate::{AppState, DLG_SIZE, DLG_CONFIRM_DISCARD, SIZE_CANVAS, SIZE_SPRITE, SIZE_SCALE_SELECTION, dlg_open, dlg_clear, st_has_unsaved_changes, st_close_active_document, st_activate_document, anchor_offset, ao_dy, anchor_from_id}
+use self::cmdkit::{EN_HAS_DOCUMENT, no_document, tx_open, tx_close}
+
+pilot A_FILE_CLOSE = 301
+pilot A_DOC_ACTIVATE = 302
+pilot A_DOC_NEXT = 303
+pilot A_DOC_PREVIOUS = 304
+pilot A_EDIT_CUT = 305
+pilot A_EDIT_COPY = 306
+pilot A_EDIT_PASTE = 307
+pilot A_EDIT_CLEAR = 308
+pilot A_SELECT_ALL = 309
+pilot A_SELECT_NONE = 310
+pilot A_SELECT_INVERT = 311
+pilot A_FLIP_HORIZONTAL = 312
+pilot A_FLIP_VERTICAL = 313
+pilot A_ROTATE_CW = 314
+pilot A_ROTATE_CCW = 315
+pilot A_SELECTION_SCALE = 316
+pilot A_CANVAS_SIZE = 317
+pilot A_CROP = 318
+pilot A_SPRITE_SIZE = 319
+pilot A_SET_FILLED = 320
+pilot A_SET_CONTIGUOUS = 321
+pilot A_SET_TOLERANCE = 322
+pilot A_SET_DITHER = 323
+
+pilot EN_HAS_SELECTION = 301
+pilot EN_MANY_DOCUMENTS = 302
+
+task edit_owns(action: int) -> bool {
+    give back action >= 301 and action <= 323
+}
+
+task has_selection(st: AppState) -> bool {
+    pilot d = ed_document(st.ed)
+    give back d != 0 and sprite_has_selection(doc_sprite(d))
+}
+
+task copy_cmd(st: AppState) -> int {
+    pilot d = ed_document(st.ed)
+    if d == 0 { give back no_document() }
+    pilot clip = edit_copy(doc_sprite(d), doc_active_layer(d), doc_active_frame(d))
+    if clip.image.px == 0 { give back ce_failed("There is nothing here to copy.") }
+    ed_set_clipboard(st.ed, clip)
+    give back 0
+}
+
+task clear_cmd(st: AppState, name: word) -> int {
+    pilot dd = ed_document(st.ed)
+    if dd == 0 { give back no_document() }
+    pilot layer = doc_active_layer(dd)
+    pilot frame = doc_active_frame(dd)
+    pilot d = tx_open(st)
+    give back tx_close(d, name, edit_clear(d, layer, frame))
+}
+
+task paste_cmd(st: AppState) -> int {
+    pilot dd = ed_document(st.ed)
+    if dd == 0 { give back no_document() }
+    pilot clip = ed_clipboard(st.ed)
+    if clip.image.px == 0 { give back ce_failed("The clipboard holds no image.") }
+    pilot layer = doc_active_layer(dd)
+    pilot frame = doc_active_frame(dd)
+    pilot d = tx_open(st)
+    give back tx_close(d, "Paste", edit_paste(d, layer, frame, clip))
+}
+
+task select_all(st: AppState) -> int {
+    pilot dd = ed_document(st.ed)
+    if dd == 0 { give back no_document() }
+    pilot s = doc_sprite(dd)
+    pilot d = tx_open(st)
+    give back tx_close(d, "Select All", tx_set_selection(d, mask_full(sprite_width(s), sprite_height(s))))
+}
+
+task invert_selection(st: AppState) -> int {
+    pilot dd = ed_document(st.ed)
+    if dd == 0 { give back no_document() }
+    pilot s = doc_sprite(dd)
+    pilot mut inverted = mask_full(sprite_width(s), sprite_height(s))
+    if sprite_has_selection(s) {
+        mask_free(inverted)
+        inverted = mask_inverted(sprite_selection(s))
+    }
+    pilot d = tx_open(st)
+    give back tx_close(d, "Invert Selection", tx_set_selection(d, inverted))
+}
+
+task transform_cmd(st: AppState, name: word, kind: int, w: int, h: int) -> int {
+    pilot dd = ed_document(st.ed)
+    if dd == 0 { give back no_document() }
+    pilot layer = doc_active_layer(dd)
+    pilot frame = doc_active_frame(dd)
+    pilot d = tx_open(st)
+    give back tx_close(d, name, edit_transform(d, layer, frame, kind, w, h))
+}
+
+-- size_args: whether both `width` and `height` were given (as u32s: sa_w, sa_h).
+pilot mut sa_w = 0
+pilot mut sa_h = 0
+
+task size_args(p: int) -> bool {
+    if not params_has(p, "width") or not params_has(p, "height") { give back false }
+    sa_w = side(params_int(p, "width", 0))
+    sa_h = side(params_int(p, "height", 0))
+    give back true
+}
+
+task side(n: int) -> int {
+    if n < 0 or n > 4294967295 { give back 0 }
+    give back n
+}
+
+task ask_size(st: AppState, purpose: int, w: int, h: int) -> void {
+    pilot mut sw = w
+    pilot mut sh = h
+    if sw < 1 { sw = 1 }
+    if sh < 1 { sh = 1 }
+    dlg_open(st, DLG_SIZE, sw, sh)
+    st.dlg_c = purpose
+    st.dlg_d = 0
+}
+
+-- check_size: refuses a size that no sprite can have.
+task check_size(w: int, h: int) -> int {
+    if w < 1 or w > MAX_SPRITE_SIZE or h < 1 or h > MAX_SPRITE_SIZE {
+        give back ce_failed("The size must be between 1 × 1 and {MAX_SPRITE_SIZE} × {MAX_SPRITE_SIZE}.")
+    }
+    give back 0
+}
+
+task scale_selection(st: AppState, p: int) -> int {
+    pilot d = ed_document(st.ed)
+    if d == 0 { give back no_document() }
+    if not size_args(p) {
+        pilot m = edit_region(doc_sprite(d), doc_active_layer(d), doc_active_frame(d))
+        pilot mut r = rect_empty()
+        if m.v != 0 {
+            r = mask_bounds(m)
+            mask_free(m)
+        }
+        ask_size(st, SIZE_SCALE_SELECTION, r.w, r.h)
+        give back 0
+    }
+    pilot w = sa_w
+    pilot h = sa_h
+    pilot ok_size = check_size(w, h)
+    if ok_size < 0 { give back ok_size }
+    give back transform_cmd(st, "Scale Selection", TRANSFORM_SCALE, w, h)
+}
+
+task canvas_size(st: AppState, p: int) -> int {
+    pilot dd = ed_document(st.ed)
+    if dd == 0 { give back no_document() }
+    pilot s = doc_sprite(dd)
+    pilot old_w = sprite_width(s)
+    pilot old_h = sprite_height(s)
+    if not size_args(p) {
+        ask_size(st, SIZE_CANVAS, old_w, old_h)
+        give back 0
+    }
+    pilot w = sa_w
+    pilot h = sa_h
+    pilot mut anchor = 0
+    if params_has(p, "anchor") {
+        pilot id = params_text(p, "anchor", "")
+        anchor = anchor_from_id(id)
+        if anchor < 0 { give back ce_failed("\"{id}\" is not an anchor.") }
+    }
+    pilot ok_size = check_size(w, h)
+    if ok_size < 0 { give back ok_size }
+    pilot dx = anchor_offset(anchor, w - old_w, h - old_h)
+    pilot dy = ao_dy
+    pilot d = tx_open(st)
+    pilot r = tx_close(d, "Canvas Size", tx_resize_canvas(d, w, h, dx, dy))
+    if r < 0 { give back r }
+    st.fit_pending = true
+    give back 0
+}
+
+task crop_cmd(st: AppState) -> int {
+    pilot dd = ed_document(st.ed)
+    if dd == 0 { give back no_document() }
+    pilot s = doc_sprite(dd)
+    if not sprite_has_selection(s) { give back ce_failed("Select the area to keep first.") }
+    pilot b = mask_bounds(sprite_selection(s))
+    pilot d = tx_open(st)
+    pilot r = tx_close(d, "Crop to Selection", tx_resize_canvas(d, b.w, b.h, 0 - b.x, 0 - b.y))
+    if r < 0 { give back r }
+    st.fit_pending = true
+    give back 0
+}
+
+task sprite_size_cmd(st: AppState, p: int) -> int {
+    pilot dd = ed_document(st.ed)
+    if dd == 0 { give back no_document() }
+    if not size_args(p) {
+        pilot s = doc_sprite(dd)
+        ask_size(st, SIZE_SPRITE, sprite_width(s), sprite_height(s))
+        give back 0
+    }
+    pilot w = sa_w
+    pilot h = sa_h
+    pilot d = tx_open(st)
+    pilot r = tx_close(d, "Sprite Size", tx_scale_sprite(d, w, h))
+    if r < 0 { give back r }
+    st.fit_pending = true
+    give back 0
+}
+
+task close_cmd(st: AppState, p: int) -> int {
+    if st_has_unsaved_changes(st) and not params_bool(p, "discard", false) {
+        dlg_clear(st)
+        st.dlg_kind = DLG_CONFIRM_DISCARD
+        st.dlg_then = "file.close"
+        st.dlg_params = params_with_bool(params_clone(p), "discard", true)
+        give back 0
+    }
+    st_close_active_document(st)
+    give back 0
+}
+
+task activate_cmd(st: AppState, p: int) -> int {
+    pilot mut id = params_int(p, "doc", 0)
+    if id < 0 { id = 0 }
+    if st_activate_document(st, id) { give back 0 }
+    give back ce_failed("That sprite is not open.")
+}
+
+-- Switches to the sprite `step` tabs to the right (or left), wrapping around.
+task cycle(st: AppState, step: int) -> int {
+    pilot n = ed_document_count(st.ed)
+    pilot current = ed_active_document(st.ed)
+    for each i in 0..n {
+        if ed_document_id_at(st.ed, i) == current {
+            pilot mut next = (i + step) % n
+            if next < 0 { next = next + n }
+            st_activate_document(st, ed_document_id_at(st.ed, next))
+            give back 0
+        }
+    }
+    give back 0
+}
+
+task flag_int(b: bool) -> int {
+    if b { give back 1 }
+    give back 0
+}
+
+-- A tool option that is on or off: set by the argument, or toggled without one.
+task toggle_option(st: AppState, p: int, slot: int, name: word) -> int {
+    pilot o = ed_options(st.ed)
+    pilot now = hp_get(o, slot) != 0
+    hp_set(o, slot, flag_int(params_bool(p, name, not now)))
+    give back 0
+}
+
+task edit_enabled(st: AppState, code: int) -> bool {
+    if code == EN_HAS_SELECTION { give back has_selection(st) }
+    if code == EN_MANY_DOCUMENTS { give back ed_document_count(st.ed) > 1 }
+    give back false
+}
+
+task edit_run(st: AppState, action: int, p: int) -> int {
+    if action == A_FILE_CLOSE { give back close_cmd(st, p) }
+    if action == A_DOC_ACTIVATE { give back activate_cmd(st, p) }
+    if action == A_DOC_NEXT { give back cycle(st, 1) }
+    if action == A_DOC_PREVIOUS { give back cycle(st, -1) }
+    if action == A_EDIT_CUT {
+        pilot r = copy_cmd(st)
+        if r < 0 { give back r }
+        give back clear_cmd(st, "Cut")
+    }
+    if action == A_EDIT_COPY { give back copy_cmd(st) }
+    if action == A_EDIT_PASTE { give back paste_cmd(st) }
+    if action == A_EDIT_CLEAR { give back clear_cmd(st, "Clear") }
+    if action == A_SELECT_ALL { give back select_all(st) }
+    if action == A_SELECT_NONE {
+        pilot d = tx_open(st)
+        if d == 0 { give back no_document() }
+        give back tx_close(d, "Deselect", tx_set_selection(d, mask_none()))
+    }
+    if action == A_SELECT_INVERT { give back invert_selection(st) }
+    if action == A_FLIP_HORIZONTAL { give back transform_cmd(st, "Flip Horizontal", TRANSFORM_FLIP_HORIZONTAL, 0, 0) }
+    if action == A_FLIP_VERTICAL { give back transform_cmd(st, "Flip Vertical", TRANSFORM_FLIP_VERTICAL, 0, 0) }
+    if action == A_ROTATE_CW { give back transform_cmd(st, "Rotate 90° Clockwise", TRANSFORM_ROTATE_CLOCKWISE, 0, 0) }
+    if action == A_ROTATE_CCW { give back transform_cmd(st, "Rotate 90° Anticlockwise", TRANSFORM_ROTATE_ANTICLOCKWISE, 0, 0) }
+    if action == A_SELECTION_SCALE { give back scale_selection(st, p) }
+    if action == A_CANVAS_SIZE { give back canvas_size(st, p) }
+    if action == A_CROP { give back crop_cmd(st) }
+    if action == A_SPRITE_SIZE { give back sprite_size_cmd(st, p) }
+    if action == A_SET_FILLED { give back toggle_option(st, p, OPT_SHAPE_FILLED, "filled") }
+    if action == A_SET_CONTIGUOUS { give back toggle_option(st, p, OPT_FILL_CONTIGUOUS, "contiguous") }
+    if action == A_SET_TOLERANCE {
+        pilot mut t = params_int(p, "tolerance", 0)
+        if t < 0 { t = 0 }
+        if t > 255 { t = 255 }
+        hp_set(ed_options(st.ed), OPT_TOLERANCE, t)
+        give back 0
+    }
+    if action == A_SET_DITHER { give back toggle_option(st, p, OPT_GRADIENT_DITHER, "dither") }
+    give back 0
+}
+
+task edit_register(r: int) -> void {
+    reg_register(r, cmd_enabled_when(cmd_optional_param(cmd_new("file.close", "Close", A_FILE_CLOSE), "discard", PARAM_BOOL), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_param(cmd_new("doc.activate", "Switch to Sprite", A_DOC_ACTIVATE), "doc", PARAM_INT), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_new("doc.next", "Next Sprite", A_DOC_NEXT), EN_MANY_DOCUMENTS))
+    reg_register(r, cmd_enabled_when(cmd_new("doc.previous", "Previous Sprite", A_DOC_PREVIOUS), EN_MANY_DOCUMENTS))
+    reg_register(r, cmd_enabled_when(cmd_new("edit.cut", "Cut", A_EDIT_CUT), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_new("edit.copy", "Copy", A_EDIT_COPY), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_new("edit.paste", "Paste", A_EDIT_PASTE), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_new("edit.clear", "Delete", A_EDIT_CLEAR), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_new("select.all", "Select All", A_SELECT_ALL), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_new("select.none", "Deselect", A_SELECT_NONE), EN_HAS_SELECTION))
+    reg_register(r, cmd_enabled_when(cmd_new("select.invert", "Invert Selection", A_SELECT_INVERT), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_new("selection.flip_horizontal", "Flip Horizontal", A_FLIP_HORIZONTAL), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_new("selection.flip_vertical", "Flip Vertical", A_FLIP_VERTICAL), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_new("selection.rotate_cw", "Rotate 90° Clockwise", A_ROTATE_CW), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_new("selection.rotate_ccw", "Rotate 90° Anticlockwise", A_ROTATE_CCW), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_optional_param(cmd_optional_param(cmd_new("selection.scale", "Scale Selection…", A_SELECTION_SCALE), "width", PARAM_INT), "height", PARAM_INT), EN_HAS_DOCUMENT))
+    pilot cs = cmd_new("sprite.canvas_size", "Canvas Size…", A_CANVAS_SIZE)
+    cmd_optional_param(cs, "width", PARAM_INT)
+    cmd_optional_param(cs, "height", PARAM_INT)
+    cmd_optional_param(cs, "anchor", PARAM_TEXT)
+    reg_register(r, cmd_enabled_when(cs, EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_new("sprite.crop", "Crop to Selection", A_CROP), EN_HAS_SELECTION))
+    reg_register(r, cmd_enabled_when(cmd_optional_param(cmd_optional_param(cmd_new("sprite.size", "Sprite Size…", A_SPRITE_SIZE), "width", PARAM_INT), "height", PARAM_INT), EN_HAS_DOCUMENT))
+    -- Tool settings. Without an argument the on / off ones toggle.
+    reg_register(r, cmd_optional_param(cmd_new("tool.set_filled", "Toggle Filled Shapes", A_SET_FILLED), "filled", PARAM_BOOL))
+    reg_register(r, cmd_optional_param(cmd_new("tool.set_contiguous", "Toggle Contiguous Fill", A_SET_CONTIGUOUS), "contiguous", PARAM_BOOL))
+    reg_register(r, cmd_param(cmd_new("tool.set_tolerance", "Set Colour Tolerance", A_SET_TOLERANCE), "tolerance", PARAM_INT))
+    reg_register(r, cmd_optional_param(cmd_new("tool.set_dither", "Toggle Dithered Gradient", A_SET_DITHER), "dither", PARAM_BOOL))
+}
