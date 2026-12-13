@@ -1,0 +1,46 @@
+-- acms::testkit: sprites and temporary paths the file format tests share. Port of the
+-- test_util module in acms-io/src/lib.rs.
+use self::geom::{rect}
+use self::sprite::{sprite_new, sprite_clone}
+use self::document::{doc_new, doc_sprite, doc_free}
+use self::strokebuf::{sb_new, sb_free}
+use self::stroke::{BRUSH_ROUND, brush_new, ink_simple, stroke_begin, stroke_extend_to, stroke_commit}
+
+-- A path in the temporary folder for one test file (`name` must be unique among the
+-- tests). Nothing is left under it. testkit_cleanup removes it again.
+task testkit_temp_path(name: word) -> word {
+    pilot mut dir = process::env("TMPDIR")
+    if dir == "" { dir = process::env("TEMP") }
+    if dir == "" { dir = "/tmp" }
+    pilot pid = process::pid()
+    pilot path = dir + "/acms-io-test-{pid}-{name}"
+    testkit_cleanup(path)
+    give back path
+}
+
+task testkit_cleanup(path: word) -> void {
+    if fs::exists(path) { fs::result_release(fs::remove_checked(path)) }
+}
+
+-- Draws one round-brush stroke through the (x, y) pairs of `path`.
+task testkit_stroke(d: int, color: int, size: int, path: List<int>) -> void {
+    pilot st = stroke_begin(doc_sprite(d), 1, 0, brush_new(BRUSH_ROUND, size), ink_simple(color), sb_new())
+    pilot mut k = 0
+    while k + 1 < path.length() {
+        stroke_extend_to(st, doc_sprite(d), path[k], path[k + 1])
+        k = k + 2
+    }
+    pilot buffer = stroke_commit(st, d, "Pencil")
+    if buffer > 0 { sb_free(buffer) }
+}
+
+-- A sprite with a few strokes on it, including translucent pixels. 24 × 16.
+task drawn_sprite() -> int {
+    pilot d = doc_new(sprite_new(24, 16))
+    testkit_stroke(d, 0xC81E28FF, 1, [2, 2, 20, 4, 5, 12])
+    testkit_stroke(d, 0x285ADC80, 3, [12, 1, 12, 14])
+    testkit_stroke(d, 0xFAFAFAFF, 2, [22, 14])
+    pilot s = sprite_clone(doc_sprite(d))
+    doc_free(d)
+    give back s
+}
