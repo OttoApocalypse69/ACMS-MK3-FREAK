@@ -27,6 +27,8 @@ use self::drag_value::{dv_int, dv_show}
 use self::document::{doc_sprite}
 use self::appstate::{AppState}
 use self::commands::{cmd_run0}
+use self::popup::{on_hover_text}
+use self::keymap::{with_shortcut}
 
 -- panels.rs no_sprite.
 task no_sprite(u: Ui) -> void {
@@ -55,7 +57,11 @@ task tools(u: Ui, reg: int, st: AppState, ed: int) -> void {
     s.button_pad_y = 2.0
     for each i in 0..ed_tool_count(ed) {
         pilot id = ed_tool_id(ed, i)
-        if selectable_label(l, active == id, ed_tool_name(ed, i)).clicked { cmd_run0(reg, st, "tool." + id) }
+        pilot name = ed_tool_name(ed, i)
+        pilot tip = with_shortcut(name, "tool." + id)
+        pilot r = selectable_label(l, active == id, name)
+        on_hover_text(l, r, tip)
+        if r.clicked { cmd_run0(reg, st, "tool." + id) }
     }
     ui_scope_end(u, l)
 }
