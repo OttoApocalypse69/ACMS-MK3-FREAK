@@ -1,0 +1,78 @@
+-- ACMS in an X11 window: the app, drawn by the GPU painter, driven by real mouse and keys.
+--
+--     tools/window/run.sh                     (Linux, needs DISPLAY with GL)
+--
+-- The menu bar and the start screen's buttons are not ported yet, so it opens a new
+-- sprite straight away: ACMS_NEW=WxH (default 64x64). ACMS_FPS=1 prints frame times every
+-- two seconds. ACMS_SCRIPT plays scripted input (acms::inputscript format, pass numbers
+-- counted from the first frame) and ACMS_FRAMES=n quits after n frames: for unattended
+-- runs and screenshots.
+use self::atlas::{TF_TWO_COVERAGE, at_new}
+use self::font::{fn_forget_allocations}
+use self::app::{app_init, app_frame_at, app_file_new}
+use self::glx::{gw_open, gw_close, gw_swap, gw_poll, gw_error, gw_closed, gw_w, gw_h}
+use self::gpaint::{gp_tessellate, gp_sync_textures, gp_fill, gp_draw}
+use self::inputscript::{script_load, script_queue}
+
+-- "WxH" into nw_w / nw_h (64 x 64 if it does not read).
+pilot mut nw_w = 64
+pilot mut nw_h = 64
+
+task read_size(text: word) -> void {
+    pilot parts = text.split("x")
+    if parts.length() != 2 { give back }
+    pilot w = parts[0].to_int()
+    pilot h = parts[1].to_int()
+    if w > 0 and h > 0 {
+        nw_w = w
+        nw_h = h
+    }
+}
+
+task main() {
+    at_new(2048, 32, TF_TWO_COVERAGE)
+    fn_forget_allocations()
+    app_init()
+    read_size(process::env("ACMS_NEW"))
+    app_file_new(nw_w, nw_h)
+    if not gw_open(1280, 800, "ACMS") {
+        say "acms-window: " + gw_error
+        process::exit(1)
+    }
+    pilot show_fps = process::env("ACMS_FPS") != ""
+    pilot script = process::env("ACMS_SCRIPT")
+    if script != "" { script_load(script) }
+    pilot mut frames_left = -1
+    if process::env("ACMS_FRAMES") != "" { frames_left = process::env("ACMS_FRAMES").to_int() }
+    pilot start = time::monotonic_ns()
+    pilot mut last_report = start
+    pilot mut frames = 0
+    pilot mut work_ns = 0
+    pilot mut pass = 0
+    while not gw_closed and frames_left != 0 {
+        gw_poll()
+        if script != "" { script_queue(pass) }
+        pilot t0 = time::monotonic_ns()
+        pilot now = (t0 - start).to_num() / 1000000000.0
+        app_frame_at(gw_w.to_num(), gw_h.to_num(), now)
+        gp_tessellate(1.0)
+        gp_sync_textures()
+        gp_fill(1.0)
+        gp_draw(gw_w, gw_h, 1.0, 0x000000FF)
+        work_ns = work_ns + (time::monotonic_ns() - t0)
+        gw_swap()
+        pass = pass + 1
+        frames = frames + 1
+        if frames_left > 0 { frames_left = frames_left - 1 }
+        pilot t1 = time::monotonic_ns()
+        if show_fps and t1 - last_report >= 2000000000 {
+            pilot fps = frames * 1000000000 / (t1 - last_report)
+            pilot cpu_us = work_ns / frames / 1000
+            say "{gw_w}x{gw_h}: {fps} fps, FREAK work {cpu_us} us/frame"
+            last_report = t1
+            frames = 0
+            work_ns = 0
+        }
+    }
+    gw_close()
+}
