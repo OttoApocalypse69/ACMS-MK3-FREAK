@@ -36,6 +36,8 @@ but is slow or surprising), **wish** (an API that would make code clearer).
 | trap | `word.substring/length` are byte based | Fine for ASCII paths; anything user-facing needs care | Document it next to the methods; add char-based variants |
 | gap | `ByteBuffer.write_byte` only appends (before api-11) | Fixed upstream by `byte_at/set_byte` (#470); port uses them | Done |
 | trap | `fs` read limit 64 MiB (Rust app allows 256 MB) | `io_read_file` refuses above 64 MiB | A streaming read, or a higher cap for explicit opt-in |
+| gap | `List` has `push`, `pop`, `clear` only: no `remove_at`, `insert`, `truncate` | Undo stacks rebuild the list without the entry (`rm_int/rm_bool/rm_num/rm_word` in `src/egui/text_edit.fk`) | `List.remove_at(i)` and `List.insert(i, v)` in the runtime (one memmove each) |
+| gap | No char iteration on `word` (bytes only) | Text cursors walk UTF-8 by hand (`char_count`, `byte_of_char`, `chars_of` in `src/egui/text_select.fk`) | `word.chars()` / `word.char_count()` and char-indexed slicing |
 | wish | No file modification time in `fs` | Not needed yet; any "newer than" check (autosave, recovery) will want it | `fs::modified_ms` (Freak-lang #439 added `result_changed_ms`; a plain mtime helper would cover apps) |
 
 ## Tooling
