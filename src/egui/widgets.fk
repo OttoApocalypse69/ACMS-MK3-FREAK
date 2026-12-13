@@ -1,0 +1,585 @@
+-- acms::widgets: egui's WidgetText, Label, Button (with its AtomLayout), Separator and the
+-- small Ui helpers built on them (egui 0.36.2 widget_text.rs, widget_style.rs,
+-- widgets/label.rs, widgets/button.rs, atomics/atom_layout.rs, widgets/separator.rs).
+--
+-- A WText is egui's WidgetText: plain text (rich = false) or RichText. The calls that
+-- change a RichText (wt_weak, wt_color, ...) change it in place and give it back, so they
+-- chain like egui's builder: wt_weak(rich("No sprite open")).
+use self::fmath::{f32r, fadd, fsub, fmul, fround, ffloor}
+use self::emath::{ERect, floor_ui, ALIGN_MIN, ALIGN_CENTER, ALIGN_MAX, rect, width, height, inf, is_finite, at_least, at_most, emax, sub_margin, add_margin, align_size_within_rect, midpoint}
+use self::style::{Style, WV, TS_SMALL, TS_BODY, TS_MONOSPACE, TS_BUTTON, TS_HEADING, FAM_PROPORTIONAL, FAM_MONOSPACE, WRAP_EXTEND, WRAP_WRAP, WRAP_TRUNCATE, WS_INACTIVE, PLACEHOLDER, TRANSPARENT, style_wv, text_color, weak_text_color, strong_text_color, ts_size, ts_family}
+use self::context::{SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, in_ppp}
+use self::shapes::{SK_INSIDE}
+use self::font::{fn_family_metrics, fm_row_height}
+use self::text::{ELLIPSIS, NO_ROW_LIMIT, job_new, job_wrap, job_section, section_format, section_lines, layout_job, job_set_align, job_set_first_row_min_height, job_first_section, section_set_leading, gl_get, L_ISX, L_ISY}
+use self::ui::{Ui, Response, Layout, Painter, DIR_LEFT_TO_RIGHT, ui_text_valign, ui_wrap_mode, ui_available_width, ui_available_size, au_w, au_h, ui_allocate_exact_size, ae_rect, ui_allocate_space, ui_allocate_response, ui_available_rect_before_wrap, ui_interact, ui_next_auto_id, ui_is_rect_visible, ui_add_space, ui_layer, horizontal_placement, horizontal_justify, horizontal_align, vertical_align, is_horizontal, painter_rect_at, painter_galley_at, painter_hline, painter_vline, galley_w, galley_h, read_response_state, response_state}
+
+-- ---------------------------------------------------------------------------
+-- WidgetText.
+
+shape WText {
+    text: word
+    rich: bool
+    -- RichText's choices (-1 / false = not set).
+    size: num
+    family: int
+    text_style: int
+    color: int
+    weak: bool
+    strong: bool
+    code: bool
+    underline: bool
+    strike: bool
+    italics: bool
+    raised: bool
+    background: int
+    extra_letter_spacing: num
+    line_height: num
+    expand_bg: num
+}
+
+-- WidgetText::Text.
+task wt(text: word) -> WText {
+    give back WText { text: text, rich: false, size: -1.0, family: -1, text_style: -1, color: -1, weak: false, strong: false, code: false, underline: false, strike: false, italics: false, raised: false, background: TRANSPARENT, extra_letter_spacing: 0.0, line_height: -1.0, expand_bg: 1.0 }
+}
+
+-- RichText::new.
+task rich(text: word) -> WText {
+    pilot w = wt(text)
+    w.rich = true
+    give back w
+}
+
+task wt_weak(w: WText) -> WText {
+    w.rich = true
+    w.weak = true
+    give back w
+}
+
+task wt_strong(w: WText) -> WText {
+    w.rich = true
+    w.strong = true
+    give back w
+}
+
+task wt_color(w: WText, c: int) -> WText {
+    w.rich = true
+    w.color = c
+    give back w
+}
+
+task wt_size(w: WText, size: num) -> WText {
+    w.rich = true
+    w.size = size
+    give back w
+}
+
+task wt_text_style(w: WText, ts: int) -> WText {
+    w.rich = true
+    w.text_style = ts
+    give back w
+}
+
+task wt_monospace(w: WText) -> WText {
+    give back wt_text_style(w, TS_MONOSPACE)
+}
+
+task wt_heading(w: WText) -> WText {
+    give back wt_text_style(w, TS_HEADING)
+}
+
+task wt_small(w: WText) -> WText {
+    give back wt_text_style(w, TS_SMALL)
+}
+
+task wt_code(w: WText) -> WText {
+    w.rich = true
+    w.code = true
+    w.text_style = TS_MONOSPACE
+    give back w
+}
+
+task wt_underline(w: WText) -> WText {
+    w.rich = true
+    w.underline = true
+    give back w
+}
+
+task wt_italics(w: WText) -> WText {
+    w.rich = true
+    w.italics = true
+    give back w
+}
+
+-- ---------------------------------------------------------------------------
+-- Fonts: FontSelection::resolve_with_fallback. A selection is a text style (>= 0), or -1
+-- for FontSelection::Default; the result goes to fr_size / fr_family.
+
+pilot mut fr_size = 0.0
+pilot mut fr_family = 0
+
+task font_resolve(s: Style, sel: int, fallback: int) -> void {
+    if sel >= 0 {
+        fr_size = ts_size(s, sel)
+        fr_family = ts_family(sel)
+        give back
+    }
+    if s.override_font_size >= 0.0 {
+        fr_size = s.override_font_size
+        fr_family = s.override_font_family
+        give back
+    }
+    if s.override_text_style >= 0 {
+        fr_size = ts_size(s, s.override_text_style)
+        fr_family = ts_family(s.override_text_style)
+        give back
+    }
+    pilot mut fb = fallback
+    if fb < 0 { fb = TS_BODY }
+    fr_size = ts_size(s, fb)
+    fr_family = ts_family(fb)
+}
+
+-- Fonts::row_height of the resolved font.
+task fr_row_height() -> num {
+    fn_family_metrics(fr_family, in_ppp, fr_size)
+    give back fm_row_height
+}
+
+-- TextWrapping::from_wrap_mode_and_width.
+task job_wrap_mode(j: int, mode: int, max_width: num) -> void {
+    if mode == WRAP_WRAP {
+        job_wrap(j, max_width, NO_ROW_LIMIT, false, ELLIPSIS)
+    } else if mode == WRAP_TRUNCATE {
+        job_wrap(j, max_width, 1, true, ELLIPSIS)
+    } else {
+        job_wrap(j, inf(), NO_ROW_LIMIT, false, ELLIPSIS)
+    }
+}
+
+-- RichText::into_text_and_format: appends the one section of w to job j.
+task rich_section(j: int, s: Style, w: WText, fallback: int, valign: int) -> int {
+    pilot mut c = -1
+    if w.color != -1 {
+        c = w.color
+    } else if w.strong {
+        c = strong_text_color(s)
+    } else if w.weak {
+        c = weak_text_color(s)
+    } else {
+        c = s.override_text_color
+    }
+    pilot mut line_c = c
+    if line_c == -1 { line_c = text_color(s) }
+    pilot mut text_c = c
+    if text_c == -1 { text_c = PLACEHOLDER }
+    if s.override_font_size >= 0.0 {
+        fr_size = s.override_font_size
+        fr_family = s.override_font_family
+    } else if w.text_style >= 0 {
+        font_resolve(s, w.text_style, fallback)
+    } else if s.override_text_style >= 0 {
+        font_resolve(s, s.override_text_style, fallback)
+    } else {
+        font_resolve(s, -1, fallback)
+    }
+    if w.size >= 0.0 { fr_size = w.size }
+    if w.family >= 0 { fr_family = w.family }
+    pilot mut bg = w.background
+    if w.code { bg = s.code_bg_color }
+    pilot mut va = valign
+    if w.raised { va = ALIGN_MIN }
+    pilot sec = job_section(j, 0.0, 0, w.text.byte_length(), fr_size, fr_family, text_c)
+    section_format(sec, w.extra_letter_spacing, w.line_height, bg, w.expand_bg, w.italics, va)
+    pilot mut uw = 0.0
+    pilot mut uc = TRANSPARENT
+    if w.underline {
+        uw = 1.0
+        uc = line_c
+    }
+    pilot mut stw = 0.0
+    pilot mut stc = TRANSPARENT
+    if w.strike {
+        stw = 1.0
+        stc = line_c
+    }
+    section_lines(sec, uw, uc, stw, stc)
+    give back sec
+}
+
+-- WidgetText::into_layout_job (no wrapping yet).
+task wt_layout_job(s: Style, w: WText, fallback: int, valign: int) -> int {
+    pilot j = job_new(w.text)
+    if w.rich {
+        rich_section(j, s, w, fallback, valign)
+    } else {
+        font_resolve(s, -1, TS_BODY)
+        pilot sec = job_section(j, 0.0, 0, w.text.byte_length(), fr_size, fr_family, PLACEHOLDER)
+        section_format(sec, 0.0, -1.0, TRANSPARENT, 1.0, false, valign)
+    }
+    give back j
+}
+
+-- WidgetText::into_galley (wrap_mode -1 = the Ui's); fallback is a text style.
+task wt_galley(u: Ui, w: WText, wrap_mode: int, available_width: num, fallback: int) -> int {
+    pilot valign = ui_text_valign(u)
+    pilot s = u.style
+    pilot mut mode = wrap_mode
+    if mode < 0 { mode = ui_wrap_mode(u) }
+    pilot mut j = 0
+    if w.rich {
+        j = job_new(w.text)
+        rich_section(j, s, w, fallback, valign)
+    } else {
+        pilot mut c = s.override_text_color
+        if c == -1 { c = PLACEHOLDER }
+        font_resolve(s, -1, fallback)
+        pilot lh = fadd(fr_row_height(), s.extra_text_line_spacing)
+        j = job_new(w.text)
+        pilot sec = job_section(j, 0.0, 0, w.text.byte_length(), fr_size, fr_family, c)
+        section_format(sec, 0.0, lh, TRANSPARENT, 1.0, false, valign)
+    }
+    job_wrap_mode(j, mode, available_width)
+    give back layout_job(j, in_ppp)
+}
+
+-- ---------------------------------------------------------------------------
+-- Label.
+
+-- Where Label::layout_in_ui put the galley.
+pilot mut lb_x = 0.0
+pilot mut lb_y = 0.0
+pilot mut lb_galley = 0
+
+-- Label::layout_in_ui (wrap_mode -1 = the Ui's, halign -1 = the layout's).
+task label_layout(u: Ui, w: WText, wrap_mode: int, halign: int, sense0: int, selectable: bool) -> Response {
+    pilot mut sense = sense0
+    if selectable { sense = sense | SENSE_CLICK | SENSE_DRAG }
+    pilot valign = ui_text_valign(u)
+    pilot j = wt_layout_job(u.style, w, -1, valign)
+    pilot available_width = ui_available_width(u)
+    pilot mut mode = wrap_mode
+    if mode < 0 { mode = ui_wrap_mode(u) }
+    -- TODO: the wrapping horizontal layout case (text that continues after the previous
+    -- widget) comes with horizontal_wrapped.
+    job_wrap_mode(j, mode, available_width)
+    pilot mut ha = ALIGN_MIN
+    if u.grid >= 0 {
+        job_set_align(j, ALIGN_MIN, false)
+    } else {
+        ha = halign
+        if ha < 0 { ha = horizontal_placement(u.layout) }
+        job_set_align(j, ha, horizontal_justify(u.layout))
+    }
+    pilot g = layout_job(j, in_ppp)
+    pilot resp = ui_allocate_exact_size(u, galley_w(g), galley_h(g), sense)
+    resp.intrinsic_w = gl_get(g, L_ISX)
+    resp.intrinsic_h = gl_get(g, L_ISY)
+    pilot r = ae_rect
+    lb_galley = g
+    lb_y = r.y0
+    if ha == ALIGN_CENTER {
+        lb_x = midpoint(r.x0, r.x1)
+    } else if ha == ALIGN_MAX {
+        lb_x = r.x1
+    } else {
+        lb_x = r.x0
+    }
+    give back resp
+}
+
+-- Label::ui with the default choices (sense hover, selectable from the style).
+task label(u: Ui, w: WText) -> Response {
+    give back label_with(u, w, -1, -1)
+}
+
+-- Label::ui with a wrap mode and halign (-1 = default).
+task label_with(u: Ui, w: WText, wrap_mode: int, halign: int) -> Response {
+    pilot resp = label_layout(u, w, wrap_mode, halign, SENSE_HOVER, u.style.selectable_labels)
+    if ui_is_rect_visible(u, resp.rect) {
+        pilot c = text_color(u.style)
+        pilot mut uw = 0.0
+        pilot mut uc = TRANSPARENT
+        if resp.has_focus or resp.highlighted {
+            uw = 1.0
+            uc = c
+        }
+        -- LabelSelectionState::label_text_selection paints the galley as it is when nothing
+        -- is selected.
+        painter_galley_at(u.painter, -1, lb_x, lb_y, lb_galley, c, -1, uw, uc)
+    }
+    give back resp
+}
+
+task ui_label(u: Ui, text: word) -> Response {
+    give back label(u, wt(text))
+}
+
+task ui_heading(u: Ui, text: word) -> Response {
+    give back label(u, wt_heading(rich(text)))
+}
+
+task ui_monospace(u: Ui, text: word) -> Response {
+    give back label(u, wt_monospace(rich(text)))
+}
+
+task ui_small(u: Ui, text: word) -> Response {
+    give back label(u, wt_small(rich(text)))
+}
+
+task ui_weak(u: Ui, text: word) -> Response {
+    give back label(u, wt_weak(rich(text)))
+}
+
+-- ---------------------------------------------------------------------------
+-- Button.
+
+-- Margin from a Vec2: f32::round as i8.
+task margin_round(x: num) -> num {
+    if x >= 0.0 { give back ffloor(x + 0.5) }
+    give back 0.0 - ffloor(0.5 - x)
+}
+
+shape Button {
+    text: WText
+    shortcut: WText
+    has_shortcut: bool
+    fill: int
+    stroke_w: num
+    stroke_c: int
+    small: bool
+    frame: int
+    frame_when_inactive: bool
+    min_w: num
+    min_h: num
+    radius: int
+    selected: int
+    enabled: bool
+    sense: int
+}
+
+-- Button::new (frame -1 = the style's button_frame, selected -1 = not selectable).
+task button_new(w: WText) -> Button {
+    give back Button { text: w, shortcut: wt(""), has_shortcut: false, fill: -1, stroke_w: -1.0, stroke_c: 0, small: false, frame: -1, frame_when_inactive: true, min_w: 0.0, min_h: 0.0, radius: -1, selected: -1, enabled: true, sense: SENSE_CLICK }
+}
+
+-- Button::shortcut_text: a grow atom, then the text made weak.
+task button_shortcut(b: Button, w: WText) -> Button {
+    b.shortcut = wt_weak(w)
+    b.has_shortcut = true
+    give back b
+}
+
+task button_selected(b: Button, selected: bool) -> Button {
+    if selected { b.selected = 1 } else { b.selected = 0 }
+    give back b
+}
+
+task button_frame(b: Button, frame: bool) -> Button {
+    if frame { b.frame = 1 } else { b.frame = 0 }
+    give back b
+}
+
+task button_min_size(b: Button, w: num, h: num) -> Button {
+    b.min_w = w
+    b.min_h = h
+    give back b
+}
+
+-- ButtonStyle (Style::button_style) for a state: frame fill/stroke/corners, margins and
+-- the text colour, in bs_*.
+pilot mut bs_fill = 0
+pilot mut bs_stroke_w = 0.0
+pilot mut bs_stroke_c = 0
+pilot mut bs_nw = 0
+pilot mut bs_ne = 0
+pilot mut bs_sw = 0
+pilot mut bs_se = 0
+pilot mut bs_inner_x = 0.0
+pilot mut bs_inner_y = 0.0
+pilot mut bs_outer = 0.0
+pilot mut bs_text = 0
+
+task button_style(s: Style, state: int, selected: bool) -> void {
+    pilot v = style_wv(s, state)
+    bs_fill = v.weak_bg_fill
+    bs_stroke_w = v.bg_stroke_w
+    bs_stroke_c = v.bg_stroke_c
+    bs_nw = v.cr_nw
+    bs_ne = v.cr_ne
+    bs_sw = v.cr_sw
+    bs_se = v.cr_se
+    bs_outer = margin_round(0.0 - v.expansion)
+    bs_inner_x = margin_round(fsub(fadd(s.button_pad_x, v.expansion), v.bg_stroke_w))
+    bs_inner_y = margin_round(fsub(fadd(s.button_pad_y, v.expansion), v.bg_stroke_w))
+    bs_text = s.override_text_color
+    if bs_text == -1 { bs_text = v.fg_stroke_c }
+    if selected {
+        bs_fill = s.selection_bg
+        bs_text = s.selection_stroke_c
+    }
+}
+
+-- Button::atom_ui: allocates and paints the button.
+task button_ui(u: Ui, b: Button) -> Response {
+    pilot s = u.style
+    pilot mut min_h = b.min_h
+    if not b.small { min_h = at_least(min_h, s.interact_y) }
+    pilot mut has_frame_margin = s.button_frame
+    if b.frame == 0 { has_frame_margin = false }
+    if b.frame == 1 { has_frame_margin = true }
+    pilot id = ui_next_auto_id(u)
+    pilot state = read_response_state(id)
+    button_style(s, state, b.selected == 1)
+    pilot mut in_x = 0.0
+    pilot mut in_y = 0.0
+    if has_frame_margin {
+        in_x = bs_inner_x
+        in_y = bs_inner_y
+    }
+    pilot mut in_top = in_y
+    pilot mut in_bottom = in_y
+    if b.small {
+        in_top = 0.0
+        in_bottom = 0.0
+    }
+    pilot mut fill = bs_fill
+    if b.fill != -1 { fill = b.fill }
+    pilot mut sw = bs_stroke_w
+    pilot mut sc = bs_stroke_c
+    if b.stroke_w >= 0.0 {
+        sw = b.stroke_w
+        sc = b.stroke_c
+    }
+    pilot mut nw = bs_nw
+    pilot mut ne = bs_ne
+    pilot mut swr = bs_sw
+    pilot mut se = bs_se
+    if b.radius >= 0 {
+        nw = b.radius
+        ne = b.radius
+        swr = b.radius
+        se = b.radius
+    }
+    pilot mut outer = bs_outer
+    pilot full_frame = has_frame_margin and (state != WS_INACTIVE or b.frame_when_inactive)
+    if not full_frame {
+        fill = TRANSPARENT
+        sw = 0.0
+        sc = TRANSPARENT
+        nw = 0
+        ne = 0
+        swr = 0
+        se = 0
+        outer = 0.0
+    }
+    -- Frame::total_margin = inner + stroke + outer, per side.
+    pilot ml = fadd(fadd(in_x, sw), outer)
+    pilot mt = fadd(fadd(in_top, sw), outer)
+    pilot mb = fadd(fadd(in_bottom, sw), outer)
+    -- AtomLayout::measure.
+    ui_available_size(u)
+    pilot avail_w = at_least(au_w, b.min_w)
+    pilot avail_h = at_least(au_h, min_h)
+    pilot inner_avail_w = fsub(avail_w, fadd(ml, ml))
+    pilot mut wrap = ui_wrap_mode(u)
+    pilot gap = s.icon_spacing
+    -- The text atom shrinks unless the wrap mode is Extend; the shortcut never does.
+    pilot mut n_atoms = 1
+    pilot mut sc_g = -1
+    pilot mut inner_w = 0.0
+    pilot mut cross = 0.0
+    pilot mut intrinsic_w = 0.0
+    if b.has_shortcut {
+        n_atoms = 3
+        sc_g = wt_galley(u, b.shortcut, WRAP_EXTEND, inner_avail_w, TS_BODY)
+        inner_w = fadd(inner_w, galley_w(sc_g))
+        intrinsic_w = fadd(intrinsic_w, gl_get(sc_g, L_ISX))
+        cross = emax(cross, galley_h(sc_g))
+    }
+    if n_atoms > 1 {
+        pilot gaps = fmul(gap, (n_atoms - 1).to_num())
+        inner_w = fadd(inner_w, gaps)
+        intrinsic_w = fadd(intrinsic_w, gaps)
+    }
+    pilot mut text_wrap = WRAP_EXTEND
+    if wrap != WRAP_EXTEND { text_wrap = wrap }
+    pilot g = wt_galley(u, b.text, text_wrap, fsub(inner_avail_w, inner_w), TS_BODY)
+    inner_w = fadd(inner_w, galley_w(g))
+    intrinsic_w = fadd(intrinsic_w, gl_get(g, L_ISX))
+    cross = emax(cross, galley_h(g))
+    pilot outer_w = at_least(fadd(inner_w, fadd(ml, ml)), b.min_w)
+    pilot outer_h = at_least(fadd(cross, fadd(mt, mb)), min_h)
+    -- AtomLayout::allocate.
+    pilot r = ui_allocate_space(u, outer_w, outer_h)
+    pilot mut sense = b.sense
+    if not b.enabled { sense = SENSE_HOVER }
+    pilot resp = ui_interact(u, r, id, sense)
+    resp.intrinsic_w = at_least(fadd(intrinsic_w, fadd(ml, ml)), b.min_w)
+    resp.intrinsic_h = outer_h
+    if ui_is_rect_visible(u, resp.rect) {
+        -- SizedAtomLayout::paint_at.
+        pilot inner = sub_margin(r, ml, ml, mt, mb)
+        pilot widget = add_margin(inner, fadd(in_x, sw), fadd(in_x, sw), fadd(in_top, sw), fadd(in_bottom, sw))
+        painter_rect_at(u.painter, -1, widget, nw, ne, swr, se, fill, sw, sc, SK_INSIDE)
+        pilot ax = horizontal_align(u.layout)
+        pilot ay = vertical_align(u.layout)
+        pilot mut grow = 0.0
+        pilot mut block_w = inner_w
+        if b.has_shortcut {
+            grow = floor_ui(at_least(fsub(width(inner), inner_w), 0.0))
+            block_w = width(inner)
+        }
+        pilot aligned = align_size_within_rect(ax, ay, block_w, cross, inner)
+        pilot mut cursor = aligned.x0
+        pilot tw = galley_w(g)
+        pilot cell = rect(cursor, aligned.y0, fadd(cursor, tw), aligned.y1)
+        pilot item = align_size_within_rect(ALIGN_CENTER, ALIGN_CENTER, tw, galley_h(g), cell)
+        painter_galley_at(u.painter, -1, item.x0, item.y0, g, bs_text, -1, 0.0, TRANSPARENT)
+        if b.has_shortcut {
+            cursor = fadd(fadd(cursor, tw), gap)
+            -- The empty grow atom between the text and the shortcut.
+            cursor = fadd(fadd(cursor, grow), gap)
+            pilot sw2 = galley_w(sc_g)
+            pilot cell2 = rect(cursor, aligned.y0, fadd(cursor, sw2), aligned.y1)
+            pilot item2 = align_size_within_rect(ALIGN_CENTER, ALIGN_CENTER, sw2, galley_h(sc_g), cell2)
+            painter_galley_at(u.painter, -1, item2.x0, item2.y0, sc_g, bs_text, -1, 0.0, TRANSPARENT)
+        }
+    }
+    give back resp
+}
+
+task ui_button(u: Ui, text: word) -> Response {
+    give back button_ui(u, button_new(wt(text)))
+}
+
+-- ---------------------------------------------------------------------------
+-- Separator.
+
+-- Separator::ui (spacing 6, the noninteractive bg stroke) across the Ui's layout.
+task ui_separator(u: Ui) -> Response {
+    pilot spacing = 6.0
+    pilot sw = u.style.w_noninteractive.bg_stroke_w
+    pilot sc = u.style.w_noninteractive.bg_stroke_c
+    pilot horizontal_line = u.grid >= 0 or not is_horizontal(u.layout)
+    pilot mut aw = 0.0
+    pilot mut ah = 0.0
+    if not u.sizing_pass {
+        pilot a = ui_available_rect_before_wrap(u)
+        aw = width(a)
+        ah = height(a)
+    }
+    pilot mut w = spacing
+    pilot mut h = spacing
+    if horizontal_line { w = aw } else { h = ah }
+    pilot resp = ui_allocate_response(u, w, h, SENSE_HOVER)
+    pilot r = resp.rect
+    if ui_is_rect_visible(u, r) {
+        if horizontal_line {
+            painter_hline(u.painter, r.x0, r.x1, midpoint(r.y0, r.y1), sw, sc)
+        } else {
+            painter_vline(u.painter, midpoint(r.x0, r.x1), r.y0, r.y1, sw, sc)
+        }
+    }
+    give back resp
+}
