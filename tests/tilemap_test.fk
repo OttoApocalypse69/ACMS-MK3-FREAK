@@ -1,0 +1,363 @@
+-- Port of acms-core/src/tile_tests.rs: tilemap layers and slices as a whole, through the
+-- document, with undo. The two tests that drive the editor (the tile stamp and the slice
+-- tool) come with the editor.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_free, hp_with_capacity}
+use self::geom::{Rect, rect, rect_text, rect_empty, rect_is_empty}
+use self::image::{Image, img_new, img_filled, img_free, img_get, img_set}
+use self::layer::{Slot, slot, layer_locked}
+use self::tiles::{tileset_id, tileset_len, grid_get, grid_cell, grid_cell_count, grid_equal, slice_new, slice_set_center, slice_set_pivot, slice_clone, slice_equal}
+use self::sprite::{SE_NOT_A_TILEMAP, SE_UNKNOWN_FRAME, SE_UNKNOWN_TILESET, SE_HAS_TILEMAPS, SE_TILEMAP_CEL, SE_NOTHING_BELOW, SE_LAYER_LOCKED, SE_INVALID_SLICE, SE_UNKNOWN_SLICE, sp_err_a, sprite_new, sprite_clone, sprite_free, sprite_equal, sprite_pixel, sprite_cel, sprite_grid, sprite_tilesets, sprite_slices, sprite_layer, sprite_read_region}
+use self::compositor::{compose}
+use self::layer::{props_set_image, props_opacity, props_blend, props_alpha_lock}
+use self::document::{doc_new, doc_sprite, doc_begin, doc_end, doc_undo, doc_redo, doc_history_cursor, doc_take_damage, doc_active_slice, doc_set_active_slice, doc_layer_props, tx_add_tileset, tx_add_tilemap_layer, tx_set_pixels, tx_set_tiles, tx_add_frame, tx_move_frame, tx_remove_frame, tx_duplicate_layer, tx_remove_layer, tx_resize_canvas, tx_scale_sprite, tx_move_cel, tx_link_cels, tx_add_layer, tx_merge_down, tx_update_layer, tx_add_slice, tx_set_slice, tx_remove_slice}
+
+pilot RED = 0xFF0000FF
+pilot BLUE = 0x0000FFFF
+pilot L1 = 1
+
+task check_rect(label: word, want: Rect, actual: Rect) -> void {
+    test_assert_word(label, rect_text(want), rect_text(actual))
+}
+
+-- A 16x8 document with a tilemap layer of 4x4 tiles on top of the first layer. The map's id
+-- is in tm_map.
+pilot mut tm_map = 0
+
+task document() -> int {
+    pilot d = doc_new(sprite_new(16, 8))
+    doc_begin(d)
+    pilot mut r = tx_add_tileset(d, "Ground", 4, 4)
+    if r >= 0 { r = tx_add_tilemap_layer(d, slot(0, 1), "Map", r) }
+    tm_map = doc_end(d, "Tilemap", r)
+    test_assert("tilemap made", tm_map > 0)
+    give back d
+}
+
+task write(d: int, layer: int, r: Rect, color: int) -> void {
+    pilot pixels = img_filled(r.w, r.h, color)
+    doc_begin(d)
+    test_assert("write", doc_end(d, "Write", tx_set_pixels(d, layer, 0, r, pixels)) >= 0)
+    img_free(pixels)
+}
+
+-- The tile numbers of the map's first cel, comma separated.
+task cells(d: int, layer: int) -> word {
+    pilot g = sprite_grid(doc_sprite(d), layer, 0)
+    pilot mut text = ""
+    for each i in 0..8 {
+        if i > 0 { text = text + "," }
+        if g == 0 { text = text + "0" } else { text = text + word_from_int(grid_cell(g, i)) }
+    }
+    give back text
+}
+
+task tiles(d: int) -> int {
+    give back tileset_len(hp_get(sprite_tilesets(doc_sprite(d)), 0))
+}
+
+task pixel(d: int, layer: int, frame: int, x: int, y: int) -> int {
+    give back sprite_pixel(doc_sprite(d), layer, frame, x, y)
+}
+
+task one(d: int, name: word, r: int) -> int {
+    give back doc_end(d, name, r)
+}
+
+-- undoes_exactly in two halves: ue_begin opens the transaction, ue_end closes it and checks
+-- that it was one step that undo and redo restore exactly.
+task ue_begin(d: int) -> int {
+    pilot saved = hp_new(2, 0)
+    hp_set(saved, 0, sprite_clone(doc_sprite(d)))
+    hp_set(saved, 1, doc_history_cursor(d))
+    doc_begin(d)
+    give back saved
+}
+
+task ue_end(d: int, saved: int, label: word, r: int) -> int {
+    pilot outcome = doc_end(d, "Edit", r)
+    test_assert("{label}: edit ok", outcome >= 0)
+    test_assert_int("{label}: one undo step", hp_get(saved, 1) + 1, doc_history_cursor(d))
+    pilot before = hp_get(saved, 0)
+    pilot after = sprite_clone(doc_sprite(d))
+    test_assert("{label}: undo", doc_undo(d))
+    test_assert("{label}: undo restores", sprite_equal(doc_sprite(d), before))
+    test_assert("{label}: redo", doc_redo(d))
+    test_assert("{label}: redo restores", sprite_equal(doc_sprite(d), after))
+    sprite_free(before)
+    sprite_free(after)
+    hp_free(saved)
+    give back outcome
+}
+
+-- Tile placements as a flat vector of (column, row, tile) triples.
+task triples(a: int, b: int, c: int) -> int {
+    pilot v = hp_with_capacity(12)
+    hp_push(v, a)
+    hp_push(v, b)
+    hp_push(v, c)
+    give back v
+}
+
+task more(v: int, a: int, b: int, c: int) -> int {
+    hp_push(v, a)
+    hp_push(v, b)
+    hp_push(v, c)
+    give back v
+}
+
+task drawing_on_an_empty_cell_makes_a_tile_and_alike_cells_share_it() -> void {
+    pilot d = document()
+    pilot map = tm_map
+    test_assert_int("no tiles", 0, tiles(d))
+    -- A red dot in the corner of the first cell.
+    pilot dot = img_filled(1, 1, RED)
+    pilot ue = ue_begin(d)
+    ue_end(d, ue, "dot", tx_set_pixels(d, map, 0, rect(0, 0, 1, 1), dot))
+    test_assert_word("one cell", "1,0,0,0,0,0,0,0", cells(d, map))
+    test_assert_int("one tile", 1, tiles(d))
+    test_assert_int("red", RED, pixel(d, map, 0, 0, 0))
+    -- The same dot in another cell is the same tile, not a second one.
+    write(d, map, rect(8, 4, 1, 1), RED)
+    test_assert_word("same tile", "1,0,0,0,0,0,1,0", cells(d, map))
+    test_assert_int("still one", 1, tiles(d))
+    -- A different picture is a new tile.
+    write(d, map, rect(5, 1, 2, 2), BLUE)
+    test_assert_word("new tile", "1,2,0,0,0,0,1,0", cells(d, map))
+    test_assert_int("two tiles", 2, tiles(d))
+    -- The first layer is an ordinary one and was never touched.
+    test_assert("L1 untouched", sprite_cel(doc_sprite(d), L1, 0) == 0)
+}
+
+-- The "done when" of Phase 6: editing one tile updates all its instances.
+task editing_one_tile_updates_all_its_instances() -> void {
+    pilot d = document()
+    pilot map = tm_map
+    write(d, map, rect(0, 0, 1, 1), RED)
+    write(d, map, rect(8, 4, 1, 1), RED)
+    write(d, map, rect(12, 0, 1, 1), RED)
+    test_assert_word("three", "1,0,0,1,0,0,1,0", cells(d, map))
+    -- One pixel drawn in the middle of one of the three...
+    pilot blue = img_filled(1, 1, BLUE)
+    pilot ue = ue_begin(d)
+    ue_end(d, ue, "middle", tx_set_pixels(d, map, 0, rect(10, 6, 1, 1), blue))
+    -- ...shows in all three, and it is still one tile.
+    pilot corners = [0, 0, 8, 4, 12, 0]
+    for each i in 0..3 {
+        pilot cx = corners[i * 2]
+        pilot cy = corners[i * 2 + 1]
+        test_assert_int("blue {cx},{cy}", BLUE, pixel(d, map, 0, cx + 2, cy + 2))
+        test_assert_int("red {cx},{cy}", RED, pixel(d, map, 0, cx, cy))
+    }
+    test_assert_int("one tile", 1, tiles(d))
+    test_assert_word("same cells", "1,0,0,1,0,0,1,0", cells(d, map))
+    -- The flattened picture shows it too.
+    pilot flat = compose(doc_sprite(d), 0)
+    test_assert_int("flat 2,2", BLUE, img_get(flat, 2, 2))
+    test_assert_int("flat 14,2", BLUE, img_get(flat, 14, 2))
+    -- One undo takes it out of all three.
+    doc_undo(d)
+    for each i in 0..3 {
+        test_assert_int("gone {i}", 0, pixel(d, map, 0, corners[i * 2] + 2, corners[i * 2 + 1] + 2))
+    }
+}
+
+task a_stroke_across_two_instances_of_a_tile_adds_up() -> void {
+    pilot d = document()
+    pilot map = tm_map
+    write(d, map, rect(0, 0, 1, 1), RED)
+    write(d, map, rect(4, 0, 1, 1), RED)
+    test_assert_word("two", "1,1,0,0,0,0,0,0", cells(d, map))
+    -- One write that puts a pixel at a different place in each of the two cells: as a
+    -- stroke does, it carries the pixels as they were for everything it did not change.
+    pilot pixels = sprite_read_region(doc_sprite(d), map, 0, rect(0, 0, 8, 4))
+    img_set(pixels, 3, 3, BLUE)
+    img_set(pixels, 5, 2, BLUE)
+    pilot ue = ue_begin(d)
+    ue_end(d, ue, "stroke", tx_set_pixels(d, map, 0, rect(0, 0, 8, 4), pixels))
+    -- Both changes are in the tile, so both cells show both.
+    for each cell in [0, 4] {
+        test_assert_int("3,3 in {cell}", BLUE, pixel(d, map, 0, cell + 3, 3))
+        test_assert_int("1,2 in {cell}", BLUE, pixel(d, map, 0, cell + 1, 2))
+        test_assert_int("red in {cell}", RED, pixel(d, map, 0, cell, 0))
+    }
+    test_assert_int("one tile", 1, tiles(d))
+}
+
+task tiles_that_become_alike_are_merged_and_empty_ones_dropped() -> void {
+    pilot d = document()
+    pilot map = tm_map
+    write(d, map, rect(0, 0, 4, 4), RED)
+    write(d, map, rect(4, 0, 4, 4), BLUE)
+    write(d, map, rect(8, 0, 2, 2), BLUE)
+    test_assert_word("three tiles", "1,2,3,0,0,0,0,0", cells(d, map))
+    -- Painting the blue tile red makes it the red tile.
+    pilot red = img_filled(4, 4, RED)
+    pilot mut ue = ue_begin(d)
+    ue_end(d, ue, "repaint", tx_set_pixels(d, map, 0, rect(4, 0, 4, 4), red))
+    test_assert_word("merged", "1,1,2,0,0,0,0,0", cells(d, map))
+    test_assert_int("two tiles", 2, tiles(d))
+    -- Erasing all of a tile takes it off the map and out of the set.
+    pilot blank = img_new(4, 4)
+    ue = ue_begin(d)
+    ue_end(d, ue, "erase", tx_set_pixels(d, map, 0, rect(8, 0, 4, 4), blank))
+    test_assert_word("dropped", "1,1,0,0,0,0,0,0", cells(d, map))
+    test_assert_int("one tile", 1, tiles(d))
+    -- Both red cells are one tile: erasing one erases the other.
+    write(d, map, rect(0, 0, 4, 4), 0)
+    test_assert("no grid", sprite_grid(doc_sprite(d), map, 0) == 0)
+    test_assert("no cel", sprite_cel(doc_sprite(d), map, 0) == 0)
+    test_assert_int("no tiles", 0, tiles(d))
+}
+
+task tiles_are_placed_by_number() -> void {
+    pilot d = document()
+    pilot map = tm_map
+    write(d, map, rect(0, 0, 4, 4), RED)
+    pilot mut ue = ue_begin(d)
+    pilot placed = more(more(more(triples(2, 1, 1), 3, 1, 1), 9, 9, 1), 1, 0, 7)
+    ue_end(d, ue, "place", tx_set_tiles(d, map, 0, placed))
+    test_assert_word("placed", "1,0,0,0,0,0,1,1", cells(d, map))
+    test_assert_int("red", RED, pixel(d, map, 0, 13, 6))
+    -- Placing "no tile" clears a cell; the tile itself stays in the set.
+    ue = ue_begin(d)
+    ue_end(d, ue, "clear", tx_set_tiles(d, map, 0, more(triples(0, 0, 0), 2, 1, 0)))
+    test_assert_word("cleared", "0,0,0,0,0,0,0,1", cells(d, map))
+    test_assert_int("tile kept", 1, tiles(d))
+    doc_begin(d)
+    test_assert_int("not a tilemap", -SE_NOT_A_TILEMAP, one(d, "Tiles", tx_set_tiles(d, L1, 0, triples(0, 0, 1))))
+    test_assert_int("not a tilemap id", 1, sp_err_a)
+    doc_begin(d)
+    test_assert_int("frame 3", -SE_UNKNOWN_FRAME, one(d, "Tiles", tx_set_tiles(d, map, 3, triples(0, 0, 1))))
+    test_assert_int("frame 3 err", 3, sp_err_a)
+    doc_begin(d)
+    test_assert_int("tileset 9", -SE_UNKNOWN_TILESET, one(d, "Add", tx_add_tilemap_layer(d, slot(0, 0), "Stray", 9)))
+    test_assert_int("tileset 9 err", 9, sp_err_a)
+}
+
+task two_layers_and_frames_of_one_tileset_change_together() -> void {
+    pilot d = document()
+    pilot map = tm_map
+    pilot tileset = tileset_id(hp_get(sprite_tilesets(doc_sprite(d)), 0))
+    doc_begin(d)
+    pilot mut r = tx_add_frame(d, 1, -1)
+    if r >= 0 { r = tx_add_tilemap_layer(d, slot(0, 2), "Other", tileset) }
+    pilot other = one(d, "Tilemap", r)
+    test_assert("other", other > 0)
+    write(d, map, rect(0, 0, 4, 4), RED)
+    doc_begin(d)
+    r = tx_set_tiles(d, other, 0, triples(3, 1, 1))
+    if r >= 0 { r = tx_set_tiles(d, map, 1, triples(1, 0, 1)) }
+    test_assert("placed", one(d, "Place", r) >= 0)
+
+    pilot blue = img_filled(1, 1, BLUE)
+    pilot mut ue = ue_begin(d)
+    ue_end(d, ue, "other pixel", tx_set_pixels(d, other, 0, rect(13, 5, 1, 1), blue))
+    test_assert_int("map 0", BLUE, pixel(d, map, 0, 1, 1))
+    test_assert_int("map 1", BLUE, pixel(d, map, 1, 5, 1))
+    test_assert_int("other", BLUE, pixel(d, other, 0, 13, 5))
+    -- Frames carry their tiles along; so does a copy of the layer.
+    ue = ue_begin(d)
+    ue_end(d, ue, "move frame", tx_move_frame(d, 0, 1))
+    test_assert_int("moved 0", 1, grid_get(sprite_grid(doc_sprite(d), map, 0), 1, 0))
+    test_assert_int("moved 1", 1, grid_get(sprite_grid(doc_sprite(d), map, 1), 0, 0))
+    ue = ue_begin(d)
+    ue_end(d, ue, "remove frame", tx_remove_frame(d, 0))
+    test_assert_int("removed", 1, grid_get(sprite_grid(doc_sprite(d), map, 0), 0, 0))
+    ue = ue_begin(d)
+    pilot twin = ue_end(d, ue, "duplicate", tx_duplicate_layer(d, map))
+    test_assert("same grid", grid_equal(sprite_grid(doc_sprite(d), twin, 0), sprite_grid(doc_sprite(d), map, 0)))
+    write(d, twin, rect(0, 3, 1, 1), BLUE)
+    test_assert_int("shared tiles", BLUE, pixel(d, map, 0, 0, 3))
+    -- Deleting a tilemap layer and bringing it back keeps its tiles.
+    ue = ue_begin(d)
+    ue_end(d, ue, "remove other", tx_remove_layer(d, other))
+}
+
+task what_tilemaps_do_not_allow_is_refused() -> void {
+    pilot d = document()
+    pilot map = tm_map
+    write(d, map, rect(0, 0, 4, 4), RED)
+    doc_begin(d)
+    one(d, "Frame", tx_add_frame(d, 1, -1))
+    doc_begin(d)
+    test_assert_int("resize", -SE_HAS_TILEMAPS, one(d, "x", tx_resize_canvas(d, 32, 8, 0, 0)))
+    doc_begin(d)
+    test_assert_int("scale", -SE_HAS_TILEMAPS, one(d, "x", tx_scale_sprite(d, 32, 16)))
+    doc_begin(d)
+    test_assert_int("copy cel", -SE_TILEMAP_CEL, one(d, "x", tx_move_cel(d, map, 0, map, 1, true)))
+    doc_begin(d)
+    test_assert_int("move cel", -SE_TILEMAP_CEL, one(d, "x", tx_move_cel(d, L1, 0, map, 1, false)))
+    pilot frames = hp_with_capacity(1)
+    hp_push(frames, 1)
+    doc_begin(d)
+    test_assert_int("link", -SE_TILEMAP_CEL, one(d, "x", tx_link_cels(d, map, 0, frames)))
+    -- A layer cannot be merged down onto a tilemap, but a tilemap can be merged down.
+    doc_begin(d)
+    pilot upper = one(d, "Add", tx_add_layer(d, slot(0, 2), "Upper", false))
+    doc_begin(d)
+    test_assert_int("onto tilemap", -SE_NOTHING_BELOW, one(d, "x", tx_merge_down(d, upper)))
+    doc_begin(d)
+    test_assert_int("tilemap merges", L1, one(d, "Merge", tx_merge_down(d, map)))
+    test_assert_int("merged red", RED, pixel(d, L1, 0, 2, 2))
+    -- A locked tilemap takes neither pixels nor tiles.
+    doc_undo(d)
+    doc_begin(d)
+    pilot props = doc_layer_props(d, map)
+    props_set_image(props, props_opacity(props), props_blend(props), true, props_alpha_lock(props))
+    one(d, "Lock", tx_update_layer(d, map, props))
+    test_assert("locked", layer_locked(sprite_layer(doc_sprite(d), map)))
+    doc_begin(d)
+    test_assert_int("no tiles", -SE_LAYER_LOCKED, one(d, "x", tx_set_tiles(d, map, 0, triples(0, 0, 0))))
+    test_assert_int("locked id", map, sp_err_a)
+}
+
+task slice(name: word, r: Rect) -> int {
+    give back slice_new(name, r, BLUE)
+}
+
+task slices_are_added_changed_and_removed() -> void {
+    pilot d = document()
+    pilot mut ue = ue_begin(d)
+    pilot index = ue_end(d, ue, "add", tx_add_slice(d, slice("Button", rect(1, 1, 6, 4))))
+    test_assert_int("index 0", 0, index)
+    pilot nine = slice("Panel", rect(8, 0, 8, 8))
+    slice_set_center(nine, true, rect(2, 2, 4, 4))
+    slice_set_pivot(nine, true, 4, 7)
+    ue = ue_begin(d)
+    ue_end(d, ue, "set", tx_set_slice(d, 0, slice_clone(nine)))
+    test_assert_int("one slice", 1, hp_len(sprite_slices(doc_sprite(d))))
+    test_assert("nine", slice_equal(hp_get(sprite_slices(doc_sprite(d)), 0), nine))
+    -- Slices are not pixels: nothing is redrawn.
+    doc_take_damage(d)
+    ue = ue_begin(d)
+    ue_end(d, ue, "other", tx_add_slice(d, slice("Other", rect(0, 0, 2, 2))))
+    test_assert("no damage", rect_is_empty(doc_take_damage(d)))
+    doc_set_active_slice(d, 1)
+    ue = ue_begin(d)
+    ue_end(d, ue, "remove", tx_remove_slice(d, 0))
+    doc_begin(d)
+    one(d, "Remove", tx_remove_slice(d, 0))
+    -- The selected slice is gone, so nothing is selected.
+    test_assert_int("none selected", -1, doc_active_slice(d))
+    doc_begin(d)
+    test_assert_int("blank name", -SE_INVALID_SLICE, one(d, "x", tx_add_slice(d, slice(" ", rect(0, 0, 2, 2)))))
+    doc_begin(d)
+    test_assert_int("empty rect", -SE_INVALID_SLICE, one(d, "x", tx_add_slice(d, slice("Empty", rect_empty()))))
+    doc_begin(d)
+    test_assert_int("remove 4", -SE_UNKNOWN_SLICE, one(d, "x", tx_remove_slice(d, 4)))
+    test_assert_int("remove 4 err", 4, sp_err_a)
+    doc_begin(d)
+    test_assert_int("set 4", -SE_UNKNOWN_SLICE, one(d, "x", tx_set_slice(d, 4, slice("x", rect(0, 0, 1, 1)))))
+}
+
+task main() {
+    drawing_on_an_empty_cell_makes_a_tile_and_alike_cells_share_it()
+    editing_one_tile_updates_all_its_instances()
+    a_stroke_across_two_instances_of_a_tile_adds_up()
+    tiles_that_become_alike_are_merged_and_empty_ones_dropped()
+    tiles_are_placed_by_number()
+    two_layers_and_frames_of_one_tileset_change_together()
+    what_tilemaps_do_not_allow_is_refused()
+    slices_are_added_changed_and_removed()
+}
