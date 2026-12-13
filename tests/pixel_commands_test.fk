@@ -1,0 +1,535 @@
+-- The ink, pattern, symmetry, palette and reference layer commands (acms-app
+-- pixel_commands.rs tests), run through the registry.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use std::string::{string_starts_with}
+use self::heap::{hp_len, hp_get, hp_clear, hp_push}
+use self::command::{params_new, params_with_int, params_with_bool, params_with_text, params_with_color}
+use self::color::{rgb}
+use self::geom::{Rect, rect}
+use self::image::{Image, img_filled, img_get, img_free}
+use self::selection::{mask_from_rect, mask_equal}
+use self::pattern::{Pattern, PATTERN_BAYER8, pattern_id, pattern_picks_first}
+use self::palette::{pal_len, pal_color, pal_colors, pal_ramp_count, pal_ramp, pal_nearest, hue}
+use self::layer::{SYM_OFF, SYM_HORIZONTAL, SYM_VERTICAL, SYM_BOTH, SYM_RADIAL, layer_id, layer_name, layer_is_reference, layer_ref_rect, layer_opacity}
+use self::sprite::{sprite_palette, sprite_symmetry, sprite_symmetry_count, sprite_layers, sprite_layer, sprite_cel_count, sprite_clone, sprite_equal, sprite_free}
+use self::document::{doc_active_layer, tx_set_selection}
+use self::stroke::{brush_is_custom}
+use self::tool::{BUTTON_PRIMARY, OPT_INK, OPT_DENSITY, OPT_PIXEL_PERFECT, OPT_TILED, INK_KIND_DITHER, INK_KIND_SHADE, opt_get, opt_flag, opt_pattern, pointer_event}
+use self::editor::{ed_options, ed_brush, ed_set_primary, ed_set_secondary, ed_primary, ed_draw_block, ed_pointer_down, ed_pointer_move, ed_pointer_up}
+use self::iofile::{io_read_file, io_write_atomically}
+use self::png::{png_encode, png_decode}
+use self::testkit::{testkit_temp_path, testkit_cleanup}
+use self::appstate::{AppState, DLG_NONE, DLG_RAMP, FR_NONE, FR_IMPORT_PALETTE, FR_EXPORT_PALETTE, FR_REFERENCE_IMAGE, log_len, log_at, st_has_unsaved_changes}
+use self::cmdkit::{tx_open, tx_close}
+use self::cmdfixture::{FX_RED, FX_L1, fixture_new, fixture_with_sprite, run, run_with, is_enabled, int_param, text_param, size_params, path_params, sprite_of, doc_of, draw_line, pixel, message, message_says, says, history_len, history_at, history_tail}
+
+pilot GREEN = 0x00FF00FF
+pilot BLACK = 0x000000FF
+pilot WHITE = 0xFFFFFFFF
+
+task options(st: AppState) -> int {
+    give back ed_options(st.ed)
+}
+
+task palette(st: AppState) -> int {
+    give back sprite_palette(sprite_of(st))
+}
+
+-- The palette's colours as hex words joined by spaces.
+task colors(st: AppState) -> word {
+    pilot p = palette(st)
+    pilot mut out = ""
+    for each i in 0..pal_len(p) {
+        if i > 0 { out = out + " " }
+        out = out + hex(pal_color(p, i))
+    }
+    give back out
+}
+
+pilot HEX = "0123456789ABCDEF"
+
+task hex(c: int) -> word {
+    pilot mut out = ""
+    for each k in 0..8 {
+        pilot shift = 28 - 4 * k
+        out = out + HEX.substring((c >> shift) & 15, 1)
+    }
+    give back out
+}
+
+-- A ramp's colours, like colors.
+task ramp(st: AppState, i: int) -> word {
+    pilot r = pal_ramp(palette(st), i)
+    pilot mut out = ""
+    for each k in 0..hp_len(r) {
+        if k > 0 { out = out + " " }
+        out = out + hex(hp_get(r, k))
+    }
+    give back out
+}
+
+task set_swatches(st: AppState, picks: List<int>) -> void {
+    hp_clear(st.swatch_selection)
+    for each i in 0..picks.length() { hp_push(st.swatch_selection, picks[i]) }
+}
+
+task select_rect(st: AppState, r: Rect) -> void {
+    pilot d = tx_open(st)
+    tx_close(d, "Select", tx_set_selection(d, mask_from_rect(16, 16, r)))
+}
+
+task ink_pattern_and_pipeline_settings() -> void {
+    pilot st = fixture_new()
+    run_with(st, "tool.set_ink", text_param("ink", "dither"))
+    test_assert_int("dither ink", INK_KIND_DITHER, opt_get(options(st), OPT_INK))
+    run(st, "ink.shade")
+    test_assert_int("shade ink", INK_KIND_SHADE, opt_get(options(st), OPT_INK))
+    run_with(st, "tool.set_ink", text_param("ink", "glitter"))
+    test_assert("bad ink", message_says(st, "simple, dither, shade"))
+    test_assert_int("ink kept", INK_KIND_SHADE, opt_get(options(st), OPT_INK))
+
+    run_with(st, "tool.set_pattern", text_param("pattern", "bayer8"))
+    test_assert_word("bayer8", "bayer8", pattern_id(opt_pattern(options(st))))
+    run_with(st, "tool.set_pattern", text_param("pattern", "custom"))
+    test_assert("no custom yet", message_says(st, "no custom pattern yet"))
+    run_with(st, "tool.set_pattern", text_param("pattern", "plaid"))
+    test_assert("bad pattern", message_says(st, "checker"))
+    test_assert_word("pattern kept", "bayer8", pattern_id(opt_pattern(options(st))))
+
+    pilot given: List<int> = [30, -5, 900]
+    pilot kept: List<int> = [30, 0, 100]
+    for each i in 0..3 {
+        run_with(st, "tool.set_density", int_param("density", given[i]))
+        test_assert_int("density", kept[i], opt_get(options(st), OPT_DENSITY))
+    }
+
+    run(st, "tool.set_pixel_perfect")
+    test_assert("pixel perfect", opt_flag(options(st), OPT_PIXEL_PERFECT))
+    run_with(st, "tool.set_pixel_perfect", params_with_bool(params_new(), "on", true))
+    test_assert("pixel perfect stays", opt_flag(options(st), OPT_PIXEL_PERFECT))
+    run(st, "tool.set_pixel_perfect")
+    test_assert("pixel perfect off", not opt_flag(options(st), OPT_PIXEL_PERFECT))
+
+    run(st, "view.toggle_tiled")
+    test_assert("tiled", opt_flag(options(st), OPT_TILED))
+    run_with(st, "view.toggle_tiled", params_with_bool(params_new(), "on", false))
+    test_assert("not tiled", not opt_flag(options(st), OPT_TILED))
+}
+
+-- The sprite's symmetry as "kind" or "kind count" for radial.
+task symmetry(st: AppState) -> word {
+    pilot s = sprite_of(st)
+    pilot kind = sprite_symmetry(s)
+    if kind == SYM_RADIAL {
+        pilot n = sprite_symmetry_count(s)
+        give back "radial {n}"
+    }
+    give back "{kind}"
+}
+
+task radial(count: int) -> int {
+    give back params_with_int(text_param("mode", "radial"), "count", count)
+}
+
+task symmetry_is_set_per_sprite_and_mirrors_what_is_drawn() -> void {
+    pilot none = fixture_new()
+    test_assert("symmetry needs a sprite", not is_enabled(none, "symmetry.horizontal"))
+
+    pilot st = fixture_with_sprite()
+    run(st, "symmetry.horizontal")
+    test_assert_word("horizontal", "{SYM_HORIZONTAL}", symmetry(st))
+    -- A way of working, not a change to the picture.
+    test_assert_int("no step", 0, history_len(st))
+    test_assert("nothing to save", not st_has_unsaved_changes(st))
+
+    draw_line(st, 3)
+    test_assert_int("drawn", FX_RED, pixel(st, 2, 3))
+    test_assert_int("mirrored", FX_RED, pixel(st, 13, 3))
+    test_assert_word("one stroke", "Pencil", history_tail(st, 1))
+    test_assert_int("one step", 1, history_len(st))
+
+    run(st, "symmetry.radial")
+    test_assert_word("radial", "radial 6", symmetry(st))
+    run_with(st, "symmetry.set", radial(5))
+    test_assert_word("radial 5", "radial 5", symmetry(st))
+    run_with(st, "symmetry.set", radial(500))
+    test_assert_word("radial capped", "radial 16", symmetry(st))
+    -- The count is remembered for the next time radial is switched on.
+    run(st, "symmetry.off")
+    test_assert_word("off", "{SYM_OFF}", symmetry(st))
+    run(st, "symmetry.radial")
+    test_assert_word("radial remembered", "radial 16", symmetry(st))
+    run(st, "symmetry.vertical")
+    test_assert_word("vertical", "{SYM_VERTICAL}", symmetry(st))
+    run(st, "symmetry.both")
+    test_assert_word("both", "{SYM_BOTH}", symmetry(st))
+
+    run_with(st, "symmetry.set", text_param("mode", "spiral"))
+    test_assert("bad mode", message_says(st, "not a symmetry"))
+    test_assert_word("kept", "{SYM_BOTH}", symmetry(st))
+
+    -- Another sprite has its own setting.
+    run_with(st, "file.new", size_params(8, 8))
+    test_assert_word("own setting", "{SYM_OFF}", symmetry(st))
+}
+
+task symmetry_pixel_perfect_and_dither_are_one_undo_step_through_commands() -> void {
+    pilot st = fixture_with_sprite()
+    run(st, "symmetry.both")
+    run_with(st, "tool.set_pixel_perfect", params_with_bool(params_new(), "on", true))
+    run(st, "ink.dither")
+    run_with(st, "tool.set_pattern", text_param("pattern", "checker"))
+    ed_set_primary(st.ed, FX_RED)
+    ed_set_secondary(st.ed, GREEN)
+
+    pilot xs: List<int> = [1, 2, 2, 3, 3, 6]
+    pilot ys: List<int> = [1, 1, 2, 2, 3, 3]
+    ed_pointer_down(st.ed, pointer_event(xs[0], ys[0], BUTTON_PRIMARY))
+    for each i in 1..6 { ed_pointer_move(st.ed, pointer_event(xs[i], ys[i], BUTTON_PRIMARY)) }
+    ed_pointer_up(st.ed, pointer_event(xs[5], ys[5], BUTTON_PRIMARY))
+
+    test_assert_word("one step", "Pencil", history_tail(st, 1))
+    test_assert_int("only one step", 1, history_len(st))
+    -- The stairs became a diagonal, in two colours, in all four corners.
+    test_assert_int("corner cut a", 0, pixel(st, 2, 1))
+    test_assert_int("corner cut b", 0, pixel(st, 3, 2))
+    pilot dx: List<int> = [1, 2, 4, 14, 11, 1, 4, 13]
+    pilot dy: List<int> = [1, 2, 3, 1, 3, 14, 12, 13]
+    for each i in 0..8 {
+        pilot x = dx[i]
+        pilot y = dy[i]
+        pilot mut expected = GREEN
+        if (x + y) % 2 == 0 { expected = FX_RED }
+        test_assert_int("drawn ({x}, {y})", expected, pixel(st, x, y))
+    }
+    run(st, "edit.undo")
+    test_assert_int("undone", 0, sprite_cel_count(sprite_of(st)))
+}
+
+task a_brush_and_a_pattern_are_made_from_the_selection() -> void {
+    pilot st = fixture_with_sprite()
+    run(st, "brush.from_selection")
+    test_assert("empty brush", message_says(st, "nothing in it"))
+    test_assert("no custom brush", not brush_is_custom(ed_brush(st.ed)))
+
+    draw_line(st, 3)
+    select_rect(st, rect(2, 2, 3, 3))
+    run(st, "brush.from_selection")
+    test_assert_int("brush width", 3, ed_brush(st.ed).image.w)
+    test_assert_int("brush height", 1, ed_brush(st.ed).image.h)
+
+    -- Picking a plain shape again drops the custom brush.
+    run_with(st, "brush.set_shape", text_param("shape", "square"))
+    test_assert("plain again", not brush_is_custom(ed_brush(st.ed)))
+
+    run(st, "pattern.from_selection")
+    test_assert_int("dither ink", INK_KIND_DITHER, opt_get(options(st), OPT_INK))
+    pilot custom = opt_pattern(options(st))
+    test_assert_word("custom pattern", "custom", pattern_id(custom))
+    -- Row 1 of the 3 x 3 tile is the line.
+    test_assert("row 1 picks", pattern_picks_first(custom, 0, 1, 0))
+    test_assert("row 0 doesn't", not pattern_picks_first(custom, 0, 0, 0))
+
+    -- It can be put away and taken out again.
+    run_with(st, "tool.set_pattern", text_param("pattern", "bayer2"))
+    run_with(st, "tool.set_pattern", text_param("pattern", "custom"))
+    pilot back = opt_pattern(options(st))
+    test_assert("custom back", back.kind == custom.kind and mask_equal(back.tile, custom.tile))
+
+    select_rect(st, rect(0, 0, 16, 16))
+    run(st, "brush.from_selection")
+    test_assert("custom brush", brush_is_custom(ed_brush(st.ed)))
+    pilot big = fixture_new()
+    run_with(big, "file.new", size_params(100, 8))
+    run(big, "pattern.from_selection")
+    test_assert("empty pattern", message_says(big, "nothing in it"))
+}
+
+task colours_and_ramps_are_added_and_removed_as_undo_steps() -> void {
+    pilot st = fixture_with_sprite()
+    pilot start = colors(st)
+    pilot p0 = palette(st)
+    pilot n0 = pal_len(p0)
+    pilot c0 = hex(pal_color(p0, 0))
+    pilot c1 = hex(pal_color(p0, 1))
+    pilot c2 = hex(pal_color(p0, 2))
+    pilot c3 = hex(pal_color(p0, 3))
+    pilot c6 = hex(pal_color(p0, 6))
+    test_assert("no ramp without picks", not is_enabled(st, "palette.new_ramp"))
+    test_assert("nothing to remove", not is_enabled(st, "palette.remove_colors"))
+
+    pilot orange = rgb(255, 128, 1)
+    ed_set_primary(st.ed, orange)
+    run(st, "palette.add_color")
+    test_assert_int("added", orange, pal_color(palette(st), pal_len(palette(st)) - 1))
+    -- Already there: nothing happens.
+    run(st, "palette.add_color")
+    run_with(st, "palette.add_color", text_param("color", "#00000000"))
+    test_assert("transparent refused", message_says(st, "transparent"))
+    test_assert_int("one more colour", n0 + 1, pal_len(palette(st)))
+    test_assert_word("one step", "Add Colour", history_tail(st, 1))
+    test_assert_int("only one step", 1, history_len(st))
+
+    -- A ramp from the swatches picked in the panel, in the order they were picked.
+    set_swatches(st, [6, 3, 0])
+    run(st, "palette.new_ramp")
+    test_assert_int("one ramp", 1, pal_ramp_count(palette(st)))
+    test_assert_word("picked order", c6 + " " + c3 + " " + c0, ramp(st, 0))
+    run_with(st, "palette.new_ramp", text_param("indices", "1, 2"))
+    test_assert_word("from indices", c1 + " " + c2, ramp(st, 1))
+    run_with(st, "palette.new_ramp", text_param("indices", "4"))
+    test_assert("one colour", message_says(st, "at least two"))
+    run_with(st, "palette.new_ramp", text_param("indices", "one"))
+    test_assert("not a number", message_says(st, "not a position"))
+
+    run_with(st, "palette.delete_ramp", int_param("ramp", 0))
+    test_assert_int("one ramp left", 1, pal_ramp_count(palette(st)))
+    test_assert_word("the other ramp", c1 + " " + c2, ramp(st, 0))
+    run_with(st, "palette.delete_ramp", int_param("ramp", 7))
+    test_assert("missing ramp", message_says(st, "no such ramp"))
+
+    -- Removing a colour takes it out of the ramps as well.
+    set_swatches(st, [1])
+    run(st, "palette.remove_colors")
+    test_assert_int("removed", n0, pal_len(palette(st)))
+    test_assert_int("ramp gone", 0, pal_ramp_count(palette(st)))
+    test_assert_int("picks cleared", 0, hp_len(st.swatch_selection))
+
+    test_assert_int("five steps", 5, history_len(st))
+    test_assert_word("history", "Add Colour | New Ramp | New Ramp | Delete Ramp | Remove Colours", history_tail(st, 5))
+    for each i in 0..5 { run(st, "edit.undo") }
+    test_assert_word("all undone", start, colors(st))
+}
+
+task places(from: int, to: int) -> int {
+    give back params_with_int(int_param("from", from), "to", to)
+}
+
+task a_colour_is_moved_to_another_place_in_the_palette() -> void {
+    pilot st = fixture_with_sprite()
+    pilot start = colors(st)
+    pilot p0 = palette(st)
+    pilot first4 = hex(pal_color(p0, 1)) + " " + hex(pal_color(p0, 2)) + " " + hex(pal_color(p0, 3)) + " " + hex(pal_color(p0, 0))
+    set_swatches(st, [0])
+    run_with(st, "palette.move_color", places(0, 3))
+    test_assert_word("moved", first4, colors(st).substring(0, first4.length()))
+    test_assert_int("picks cleared", 0, hp_len(st.swatch_selection))
+    test_assert_word("one step", "Move Colour", history_tail(st, 1))
+    test_assert_int("only one step", 1, history_len(st))
+    run_with(st, "palette.move_color", places(0, 99))
+    test_assert("no such position", message_says(st, "no such position"))
+    run(st, "edit.undo")
+    test_assert_word("undone", start, colors(st))
+}
+
+task a_ramp_is_generated_between_the_two_colours() -> void {
+    pilot st = fixture_with_sprite()
+    pilot before = pal_len(palette(st))
+    run(st, "palette.generate_ramp")
+    test_assert_int("ramp dialog", DLG_RAMP, st.dlg_kind)
+    test_assert_int("five steps offered", 5, st.dlg_a)
+    st.dlg_kind = DLG_NONE
+    test_assert_int("no ramps yet", 0, pal_ramp_count(palette(st)))
+
+    -- Black to white: both ends are in the default palette, the two between are new.
+    run_with(st, "palette.generate_ramp", int_param("steps", 4))
+    pilot r = pal_ramp(palette(st), 0)
+    test_assert_int("four colours", 4, hp_len(r))
+    test_assert_int("starts black", BLACK, hp_get(r, 0))
+    test_assert_int("ends white", WHITE, hp_get(r, 3))
+    test_assert_int("two new colours", before + 2, pal_len(palette(st)))
+    test_assert_word("one step", "Generate Ramp", history_tail(st, 1))
+    test_assert_int("only one step", 1, history_len(st))
+
+    ed_set_secondary(st.ed, ed_primary(st.ed))
+    run_with(st, "palette.generate_ramp", int_param("steps", 4))
+    test_assert("same colours", message_says(st, "the same"))
+}
+
+task sorting_the_palette() -> void {
+    pilot st = fixture_with_sprite()
+    pilot start = colors(st)
+    pilot n = pal_len(palette(st))
+    set_swatches(st, [2, 3])
+    run(st, "palette.sort_brightness")
+    pilot p = palette(st)
+    test_assert_int("same size", n, pal_len(p))
+    test_assert_int("darkest first", BLACK, pal_color(p, 0))
+    test_assert_int("brightest last", WHITE, pal_color(p, n - 1))
+    test_assert_int("picks cleared", 0, hp_len(st.swatch_selection))
+
+    run(st, "palette.sort_hue")
+    -- Black and white have no hue and come first; the rest go round the colour wheel.
+    pilot q = palette(st)
+    test_assert_int("black first", BLACK, pal_color(q, 0))
+    test_assert_int("white second", WHITE, pal_color(q, 1))
+    pilot mut last = -1
+    pilot mut hues = 0
+    for each i in 2..pal_len(q) {
+        pilot h = hue(pal_color(q, i))
+        if h >= 0 {
+            hues = hues + 1
+            test_assert("round the wheel", h >= last)
+            last = h
+        }
+    }
+    test_assert_int("every other colour has a hue", n - 2, hues)
+    test_assert_word("history", "Sort Palette by Brightness | Sort Palette by Hue", history_tail(st, 2))
+    test_assert_int("two steps", 2, history_len(st))
+    run(st, "edit.undo")
+    run(st, "edit.undo")
+    test_assert_word("undone", start, colors(st))
+}
+
+task replacing_a_colour_and_reducing_to_the_palette() -> void {
+    pilot st = fixture_with_sprite()
+    draw_line(st, 3)
+    ed_set_secondary(st.ed, GREEN)
+    run(st, "palette.replace_color")
+    test_assert_int("replaced", GREEN, pixel(st, 5, 3))
+    test_assert_word("logged", "Replaced #FF0000 with #00FF00 in 9 pixels", log_at(log_len() - 1))
+    run(st, "edit.undo")
+    test_assert_int("undone", FX_RED, pixel(st, 5, 3))
+
+    run_with(st, "palette.replace_color", params_with_color(params_with_color(params_new(), "from", FX_RED), "to", FX_RED))
+    test_assert("same colour", message_says(st, "nothing to replace"))
+
+    -- Pure red is not in the default palette; its red is the nearest.
+    run(st, "palette.reduce")
+    pilot nearest = pal_nearest(palette(st), FX_RED)
+    test_assert("not pure red", nearest != FX_RED)
+    test_assert_int("reduced", nearest, pixel(st, 5, 3))
+    test_assert_word("last step", "Reduce to Palette", history_tail(st, 1))
+    run(st, "edit.undo")
+    test_assert_int("reduce undone", FX_RED, pixel(st, 5, 3))
+}
+
+task palettes_are_exported_and_imported() -> void {
+    pilot st = fixture_with_sprite()
+    pilot start = colors(st)
+    run(st, "palette.export")
+    test_assert_int("export asks", FR_EXPORT_PALETTE, st.fr_kind)
+    st.fr_kind = FR_NONE
+    run(st, "palette.import")
+    test_assert_int("import asks", FR_IMPORT_PALETTE, st.fr_kind)
+    st.fr_kind = FR_NONE
+
+    pilot gpl = testkit_temp_path("export.gpl")
+    run_with(st, "palette.export", path_params(gpl))
+    pilot written = io_read_file(gpl).to_word()
+    test_assert("a GIMP palette", string_starts_with(written, "GIMP Palette"))
+    test_assert_int("exporting is not a step", 0, history_len(st))
+
+    pilot hexfile = testkit_temp_path("import.hex")
+    fs::write(hexfile, "ff0000\n00ff00\n")
+    run_with(st, "palette.import", path_params(hexfile))
+    test_assert_word("imported", "FF0000FF 00FF00FF", colors(st))
+    test_assert_word("one step", "Import Palette", history_tail(st, 1))
+    test_assert_int("only one step", 1, history_len(st))
+    test_assert("logged", string_starts_with(log_at(log_len() - 1), "Imported 2 colours"))
+
+    -- What was exported comes back as it was.
+    run_with(st, "palette.import", path_params(gpl))
+    test_assert_word("round trip", start, colors(st))
+
+    pilot odd = testkit_temp_path("import.txt")
+    fs::write(odd, "ff0000")
+    run_with(st, "palette.import", path_params(odd))
+    test_assert("unknown kind", message_says(st, ".gpl, .hex, .pal and .png"))
+    run_with(st, "palette.export", path_params(odd))
+    test_assert("can't write it", message_says(st, "Could not write"))
+    pilot broken = testkit_temp_path("broken.hex")
+    fs::write(broken, "ff0000\nwhat\n")
+    run_with(st, "palette.import", path_params(broken))
+    test_assert("bad line", message_says(st, "line 2"))
+    test_assert_word("unchanged", start, colors(st))
+    testkit_cleanup(gpl)
+    testkit_cleanup(hexfile)
+    testkit_cleanup(odd)
+    testkit_cleanup(broken)
+}
+
+-- A w x h PNG of one colour, at a temporary path.
+task picture(name: word, w: int, h: int) -> word {
+    pilot img = img_filled(w, h, rgb(10, 200, 90))
+    pilot path = testkit_temp_path(name)
+    pilot bytes = png_encode(img)
+    io_write_atomically(path, bytes)
+    img_free(img)
+    give back path
+}
+
+task a_reference_layer_is_added_shown_and_saved_but_never_drawn_on() -> void {
+    pilot st = fixture_with_sprite()
+    draw_line(st, 3)
+    run(st, "layer.add_reference")
+    test_assert_int("asks for a picture", FR_REFERENCE_IMAGE, st.fr_kind)
+    st.fr_kind = FR_NONE
+
+    pilot file = picture("reference.png", 8, 4)
+    run_with(st, "layer.add_reference", path_params(file))
+    -- It goes underneath, and the layer being drawn on stays selected.
+    pilot bottom = hp_get(sprite_layers(sprite_of(st)), 0)
+    test_assert_int("drawing layer stays selected", FX_L1, doc_active_layer(doc_of(st)))
+    pilot name = layer_name(bottom)
+    test_assert("named after the file", says(name, "reference"))
+    test_assert("a reference", layer_is_reference(bottom))
+    pilot r = layer_ref_rect(bottom)
+    test_assert("fitted", r.x == 0 and r.y == 4 and r.w == 16 and r.h == 8)
+    test_assert_word("last step", "Add Reference Layer", history_tail(st, 1))
+
+    -- Its opacity changes like a layer's; it has no blend mode and cannot be drawn on.
+    pilot ref_id = layer_id(bottom)
+    run_with(st, "layer.select", int_param("layer", ref_id))
+    run_with(st, "layer.set_opacity", int_param("opacity", 60))
+    test_assert_int("opacity", 60, layer_opacity(sprite_layer(sprite_of(st), ref_id)))
+    run_with(st, "layer.set_blend", text_param("blend", "multiply"))
+    test_assert("no blend", message_says(st, "not an image layer"))
+    test_assert("drawing is blocked", ed_draw_block(st.ed) != 0)
+    pilot steps = history_len(st)
+    draw_line(st, 8)
+    test_assert_int("nothing drawn", steps, history_len(st))
+    test_assert("no merge", not is_enabled(st, "layer.merge_down"))
+
+    -- It is in the saved file, and not in an exported picture.
+    pilot saved = testkit_temp_path("reference.acms")
+    run_with(st, "file.save_as", path_params(saved))
+    pilot exported = testkit_temp_path("reference-export.png")
+    run_with(st, "file.export_png", path_params(exported))
+    pilot flat = png_decode(io_read_file(exported))
+    test_assert_int("drawing exported", FX_RED, img_get(flat, 5, 3))
+    test_assert_int("reference not exported", 0, img_get(flat, 5, 8))
+
+    pilot before = sprite_clone(sprite_of(st))
+    run(st, "file.close")
+    run_with(st, "file.open", path_params(saved))
+    test_assert("saved with it", sprite_equal(sprite_of(st), before))
+    sprite_free(before)
+
+    run(st, "edit.undo")
+    pilot missing = testkit_temp_path("no-such.png")
+    run_with(st, "layer.add_reference", path_params(missing))
+    test_assert("missing picture", message_says(st, "Could not read"))
+    pilot not_a_picture = testkit_temp_path("not-a-picture.png")
+    fs::write(not_a_picture, "hello")
+    run_with(st, "layer.add_reference", path_params(not_a_picture))
+    test_assert("not a picture", message_says(st, "Could not read"))
+    testkit_cleanup(file)
+    testkit_cleanup(saved)
+    testkit_cleanup(exported)
+    testkit_cleanup(not_a_picture)
+}
+
+task main() {
+    ink_pattern_and_pipeline_settings()
+    symmetry_is_set_per_sprite_and_mirrors_what_is_drawn()
+    symmetry_pixel_perfect_and_dither_are_one_undo_step_through_commands()
+    a_brush_and_a_pattern_are_made_from_the_selection()
+    colours_and_ramps_are_added_and_removed_as_undo_steps()
+    a_colour_is_moved_to_another_place_in_the_palette()
+    a_ramp_is_generated_between_the_two_colours()
+    sorting_the_palette()
+    replacing_a_colour_and_reducing_to_the_palette()
+    palettes_are_exported_and_imported()
+    a_reference_layer_is_added_shown_and_saved_but_never_drawn_on()
+}
