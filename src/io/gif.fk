@@ -1,0 +1,803 @@
+-- acms::gif: writing animated GIFs the way the Rust build does, byte for byte. Port of the
+-- parts of the gif crate (0.14), weezl (0.1, its LZW encoder) and color_quant (1.1, NeuQuant)
+-- that ACMS uses: Frame::from_rgba_speed with speed 10, an encoder without a global palette
+-- that loops for ever, and frames that are cleared to the background after they are shown.
+-- Also a small reader of such files, for checking what was written.
+use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_base, hp_at, hp_put, hp_push, hp_free, hp_with_capacity}
+use self::table::{im_new, im_put, im_get, im_len, im_free, im_sorted_keys}
+use self::image::{Image, img_new}
+
+-- GIF block and extension bytes.
+pilot GIF_EXTENSION = 33
+pilot GIF_IMAGE = 44
+pilot GIF_TRAILER = 59
+pilot GIF_CONTROL = 249
+pilot GIF_APPLICATION = 255
+-- "Restore to background": each frame replaces the one before instead of being drawn over it.
+pilot GIF_DISPOSE_BACKGROUND = 2
+-- LZW codes are at most 12 bits, so a dictionary has at most 4096 entries.
+pilot LZW_MAX_CODESIZE = 12
+pilot LZW_MAX_ENTRIES = 4096
+
+task gif_le16(out: ByteBuffer, v: int) -> void {
+    out.write_byte(v & 255)
+    out.write_byte((v >> 8) & 255)
+}
+
+-- Starts a GIF of `w` × `h` pixels (each at most 65535): the screen descriptor with an
+-- empty global colour table, and the NETSCAPE2.0 block that makes it loop for ever.
+task gif_begin(out: ByteBuffer, w: int, h: int) -> void {
+    out.write_word("GIF89a")
+    gif_le16(out, w)
+    gif_le16(out, h)
+    -- The table flag is set, with a size of 0: the gif crate writes two black entries.
+    out.write_byte(128)
+    out.write_byte(0)
+    out.write_byte(0)
+    for each i in 0..6 { out.write_byte(0) }
+    out.write_byte(GIF_EXTENSION)
+    out.write_byte(GIF_APPLICATION)
+    out.write_byte(11)
+    out.write_word("NETSCAPE2.0")
+    out.write_byte(3)
+    out.write_byte(1)
+    gif_le16(out, 0)
+    out.write_byte(0)
+}
+
+task gif_end(out: ByteBuffer) -> void {
+    out.write_byte(GIF_TRAILER)
+}
+
+-- The size bits of a colour table of `n` colours: the table holds 2 << bits entries.
+task gif_flag_size(n: int) -> int {
+    pilot mut v = n
+    if v < 2 { v = 2 }
+    if v > 255 { v = 255 }
+    pilot mut bits = 0
+    while (1 << bits) < v { bits = bits + 1 }
+    give back bits - 1
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Turning a picture into palette indices (gif::Frame::from_rgba_speed).
+
+-- What the last gif_quantize made: the palette (packed colours, alpha ignored), the
+-- transparent index or -1, and one index per pixel.
+pilot mut gq_palette = 0
+pilot mut gq_transparent = -1
+
+-- The pixels of `img` the way a GIF sees them: every pixel that is not fully transparent
+-- becomes opaque, and every transparent one becomes the first transparent pixel. Gives
+-- back a heap vector the caller frees; gq_first_clear says what the transparent one is.
+pilot mut gq_has_clear = false
+pilot mut gq_first_clear = 0
+
+task gif_flatten(img: Image) -> int {
+    pilot n = img.w * img.h
+    pilot out = hp_new(n, 0)
+    pilot ob = hp_base(out)
+    pilot sb = hp_base(img.px)
+    gq_has_clear = false
+    gq_first_clear = 0
+    for each i in 0..n {
+        pilot c = hp_at(sb + i)
+        if (c & 255) != 0 {
+            hp_put(ob + i, c | 255)
+        } else if gq_has_clear {
+            hp_put(ob + i, gq_first_clear)
+        } else {
+            gq_has_clear = true
+            gq_first_clear = c
+            hp_put(ob + i, c)
+        }
+    }
+    give back out
+}
+
+-- Palette indices for `img`, as a ByteBuffer the caller releases; sets gq_palette (a heap
+-- vector of colours the caller frees) and gq_transparent.
+task gif_quantize(img: Image) -> ByteBuffer {
+    pilot pixels = gif_flatten(img)
+    pilot n = hp_len(pixels)
+    pilot base = hp_base(pixels)
+    pilot seen = im_new()
+    pilot mut i = 0
+    while i < n and im_len(seen) <= 256 {
+        im_put(seen, hp_at(base + i), 1)
+        i = i + 1
+    }
+    pilot mut indices = ByteBuffer::with_capacity(n)
+    if im_len(seen) > 256 {
+        im_free(seen)
+        nq_learn(pixels)
+        gq_palette = hp_with_capacity(256)
+        for each k in 0..256 {
+            hp_push(gq_palette, (nq_cr[k] << 24) | (nq_cg[k] << 16) | (nq_cb[k] << 8) | 255)
+        }
+        for each k in 0..n { indices.write_byte(nq_index_of(hp_at(base + k))) }
+        gq_transparent = -1
+        if gq_has_clear { gq_transparent = nq_index_of(gq_first_clear) }
+        hp_free(pixels)
+        give back indices
+    }
+    -- Few enough colours for an exact palette, in the order of their r, g, b, a bytes.
+    pilot sorted = im_sorted_keys(seen)
+    pilot lookup = im_new()
+    gq_palette = hp_with_capacity(hp_len(sorted))
+    for each k in 0..hp_len(sorted) {
+        pilot c = hp_get(sorted, k)
+        im_put(lookup, c, k)
+        hp_push(gq_palette, c)
+    }
+    for each k in 0..n { indices.write_byte(im_get(lookup, hp_at(base + k), 0)) }
+    gq_transparent = -1
+    if gq_has_clear { gq_transparent = im_get(lookup, gq_first_clear, 0) }
+    hp_free(sorted)
+    im_free(lookup)
+    im_free(seen)
+    hp_free(pixels)
+    give back indices
+}
+
+-- ---------------------------------------------------------------------------------------
+-- NeuQuant (color_quant 1.1.0), for frames with more than 256 colours: 256 neurons, sample
+-- factor 10. Kept to the crate's arithmetic step by step, so it picks the same palette.
+
+pilot NQ_NETSIZE = 256
+pilot NQ_SAMPLEFAC = 10
+pilot NQ_RADIUS_DEC = 30
+pilot NQ_INIT_ALPHA = 1024
+-- 1 / 1024 and BETA * GAMMA (= 1).
+pilot NQ_BETA = 0.0009765625
+pilot NQ_BETAGAMMA = 1.0
+-- Larger than any distance, as f64::MAX is in the crate.
+pilot NQ_FAR = 1000000000000.0
+
+pilot mut nq_r: List<num> = []
+pilot mut nq_g: List<num> = []
+pilot mut nq_b: List<num> = []
+pilot mut nq_a: List<num> = []
+pilot mut nq_bias: List<num> = []
+pilot mut nq_freq: List<num> = []
+pilot mut nq_cr: List<int> = []
+pilot mut nq_cg: List<int> = []
+pilot mut nq_cb: List<int> = []
+pilot mut nq_ca: List<int> = []
+pilot mut nq_netindex: List<int> = []
+
+task nq_abs(v: num) -> num {
+    if v < 0.0 { give back 0.0 - v }
+    give back v
+}
+
+-- f64::round (halves away from zero), clamped to a byte.
+task nq_round_byte(v: num) -> int {
+    pilot mut x = v
+    pilot negative = x < 0.0
+    if negative { x = 0.0 - x }
+    pilot f = math::floor(x)
+    pilot mut r = f.to_int()
+    if x - f >= 0.5 { r = r + 1 }
+    if negative { r = 0 - r }
+    if r < 0 { give back 0 }
+    if r > 255 { give back 255 }
+    give back r
+}
+
+task nq_move(i: int, alpha: num, b: num, g: num, r: num, a: num) -> void {
+    nq_b[i] = nq_b[i] - alpha * (nq_b[i] - b)
+    nq_g[i] = nq_g[i] - alpha * (nq_g[i] - g)
+    nq_r[i] = nq_r[i] - alpha * (nq_r[i] - r)
+    nq_a[i] = nq_a[i] - alpha * (nq_a[i] - a)
+}
+
+task nq_alter_neighbour(alpha: num, rad: int, i: int, b: num, g: num, r: num, a: num) -> void {
+    pilot mut lo = i - rad
+    if lo < 0 { lo = 0 }
+    pilot mut hi = i + rad
+    if hi > NQ_NETSIZE { hi = NQ_NETSIZE }
+    pilot mut j = i + 1
+    pilot mut k = i - 1
+    pilot mut q = 0
+    while j < hi or k > lo {
+        pilot rad_sq = rad.to_num() * rad.to_num()
+        pilot a2 = (alpha * (rad_sq - q.to_num() * q.to_num())) / rad_sq
+        q = q + 1
+        if j < hi {
+            nq_move(j, a2, b, g, r, a)
+            j = j + 1
+        }
+        if k > lo {
+            nq_move(k, a2, b, g, r, a)
+            k = k - 1
+        }
+    }
+}
+
+task nq_contest(b: num, g: num, r: num, a: num) -> int {
+    pilot mut bestd = NQ_FAR
+    pilot mut bestbiasd = NQ_FAR
+    pilot mut bestpos = -1
+    pilot mut bestbiaspos = -1
+    for each i in 0..NQ_NETSIZE {
+        pilot biased = bestbiasd + nq_bias[i]
+        pilot mut dist = nq_abs(nq_b[i] - b)
+        dist = dist + nq_abs(nq_r[i] - r)
+        if dist < bestd or dist < biased {
+            dist = dist + nq_abs(nq_g[i] - g)
+            dist = dist + nq_abs(nq_a[i] - a)
+            if dist < bestd {
+                bestd = dist
+                bestpos = i
+            }
+            pilot biasdist = dist - nq_bias[i]
+            if biasdist < bestbiasd {
+                bestbiasd = biasdist
+                bestbiaspos = i
+            }
+        }
+        nq_freq[i] = nq_freq[i] - NQ_BETA * nq_freq[i]
+        nq_bias[i] = nq_bias[i] + NQ_BETAGAMMA * nq_freq[i]
+    }
+    nq_freq[bestpos] = nq_freq[bestpos] + NQ_BETA
+    nq_bias[bestpos] = nq_bias[bestpos] - NQ_BETAGAMMA
+    give back bestbiaspos
+}
+
+-- Trains the network on `pixels` (a heap vector of packed colours) and builds the colour
+-- map and its index.
+task nq_learn(pixels: int) -> void {
+    nq_r.clear()
+    nq_g.clear()
+    nq_b.clear()
+    nq_a.clear()
+    nq_bias.clear()
+    nq_freq.clear()
+    nq_cr.clear()
+    nq_cg.clear()
+    nq_cb.clear()
+    nq_ca.clear()
+    nq_netindex.clear()
+    pilot freq = 1.0 / NQ_NETSIZE.to_num()
+    for each i in 0..NQ_NETSIZE {
+        pilot tmp = i.to_num() * 256.0 / NQ_NETSIZE.to_num()
+        pilot mut a = 255.0
+        if i < 16 { a = i.to_num() * 16.0 }
+        nq_r.push(tmp)
+        nq_g.push(tmp)
+        nq_b.push(tmp)
+        nq_a.push(a)
+        nq_freq.push(freq)
+        nq_bias.push(0.0)
+        nq_cr.push(0)
+        nq_cg.push(0)
+        nq_cb.push(0)
+        nq_ca.push(255)
+    }
+    for each i in 0..256 { nq_netindex.push(0) }
+
+    pilot base = hp_base(pixels)
+    pilot initrad = NQ_NETSIZE / 8
+    pilot radiusbiasshift = 6
+    pilot mut bias_radius = initrad * (1 << radiusbiasshift)
+    pilot alphadec = 30 + ((NQ_SAMPLEFAC - 1) / 3)
+    pilot lengthcount = hp_len(pixels)
+    pilot samplepixels = lengthcount / NQ_SAMPLEFAC
+    pilot mut n_cycles = NQ_NETSIZE >> 1
+    if n_cycles <= 100 { n_cycles = 100 }
+    pilot mut delta = samplepixels / n_cycles
+    if delta == 0 { delta = 1 }
+    pilot mut alpha = NQ_INIT_ALPHA
+    pilot mut rad = bias_radius >> radiusbiasshift
+    if rad <= 1 { rad = 0 }
+    -- Four primes near 500; the first that does not divide the pixel count.
+    pilot mut step = 503
+    if lengthcount % 503 != 0 { step = 503 }
+    if lengthcount % 478 != 0 { step = 478 }
+    if lengthcount % 491 != 0 { step = 491 }
+    if lengthcount % 499 != 0 { step = 499 }
+
+    pilot mut pos = 0
+    pilot mut i = 0
+    while i < samplepixels {
+        pilot c = hp_at(base + pos)
+        pilot r = ((c >> 24) & 255).to_num()
+        pilot g = ((c >> 16) & 255).to_num()
+        pilot b = ((c >> 8) & 255).to_num()
+        pilot a = (c & 255).to_num()
+        pilot j = nq_contest(b, g, r, a)
+        pilot alpha_ = (1.0 * alpha.to_num()) / NQ_INIT_ALPHA.to_num()
+        nq_move(j, alpha_, b, g, r, a)
+        if rad > 0 { nq_alter_neighbour(alpha_, rad, j, b, g, r, a) }
+        pos = pos + step
+        while pos >= lengthcount { pos = pos - lengthcount }
+        i = i + 1
+        if i % delta == 0 {
+            alpha = alpha - alpha / alphadec
+            bias_radius = bias_radius - bias_radius / NQ_RADIUS_DEC
+            rad = bias_radius >> radiusbiasshift
+            if rad <= 1 { rad = 0 }
+        }
+    }
+
+    for each k in 0..NQ_NETSIZE {
+        nq_cb[k] = nq_round_byte(nq_b[k])
+        nq_cg[k] = nq_round_byte(nq_g[k])
+        nq_cr[k] = nq_round_byte(nq_r[k])
+        nq_ca[k] = nq_round_byte(nq_a[k])
+    }
+    nq_build_netindex()
+}
+
+task nq_swap(i: int, j: int) -> void {
+    pilot r = nq_cr[i]
+    pilot g = nq_cg[i]
+    pilot b = nq_cb[i]
+    pilot a = nq_ca[i]
+    nq_cr[i] = nq_cr[j]
+    nq_cg[i] = nq_cg[j]
+    nq_cb[i] = nq_cb[j]
+    nq_ca[i] = nq_ca[j]
+    nq_cr[j] = r
+    nq_cg[j] = g
+    nq_cb[j] = b
+    nq_ca[j] = a
+}
+
+-- Selection sort of the colour map by green, and the index of where each green starts.
+task nq_build_netindex() -> void {
+    pilot mut previouscol = 0
+    pilot mut startpos = 0
+    for each i in 0..NQ_NETSIZE {
+        pilot mut smallpos = i
+        pilot mut smallval = nq_cg[i]
+        for each j in (i + 1)..NQ_NETSIZE {
+            if nq_cg[j] < smallval {
+                smallpos = j
+                smallval = nq_cg[j]
+            }
+        }
+        if i != smallpos { nq_swap(i, smallpos) }
+        if smallval != previouscol {
+            nq_netindex[previouscol] = (startpos + i) >> 1
+            for each j in (previouscol + 1)..smallval { nq_netindex[j] = i }
+            previouscol = smallval
+            startpos = i
+        }
+    }
+    pilot max_netpos = NQ_NETSIZE - 1
+    nq_netindex[previouscol] = (startpos + max_netpos) >> 1
+    for each j in (previouscol + 1)..256 { nq_netindex[j] = max_netpos }
+}
+
+-- How far colour map entry `k` is from (b, g, r, a), stopping early as the crate does: -1
+-- when even its green is too far (the search ends), else the distance or `bestd` when it is
+-- no better.
+task nq_distance(k: int, b: int, g: int, r: int, a: int, bestd: int) -> int {
+    pilot mut e = nq_cg[k] - g
+    pilot mut dist = e * e
+    if dist >= bestd { give back -1 }
+    e = nq_cb[k] - b
+    dist = dist + e * e
+    if dist >= bestd { give back bestd }
+    e = nq_cr[k] - r
+    dist = dist + e * e
+    if dist >= bestd { give back bestd }
+    e = nq_ca[k] - a
+    dist = dist + e * e
+    if dist >= bestd { give back bestd }
+    give back dist
+}
+
+task nq_index_of(c: int) -> int {
+    pilot r = (c >> 24) & 255
+    pilot g = (c >> 16) & 255
+    pilot b = (c >> 8) & 255
+    pilot a = c & 255
+    pilot mut bestd = 1 << 30
+    pilot mut best = 0
+    pilot mut i = nq_netindex[g]
+    pilot mut j = 0
+    if i > 0 { j = i - 1 }
+    pilot mut going = true
+    while going and (i < NQ_NETSIZE or j > 0) {
+        if i < NQ_NETSIZE {
+            pilot d = nq_distance(i, b, g, r, a, bestd)
+            if d < 0 {
+                going = false
+            } else {
+                if d < bestd {
+                    bestd = d
+                    best = i
+                }
+                i = i + 1
+            }
+        }
+        if going and j > 0 {
+            pilot d = nq_distance(j, b, g, r, a, bestd)
+            if d < 0 {
+                going = false
+            } else {
+                if d < bestd {
+                    bestd = d
+                    best = j
+                }
+                j = j - 1
+            }
+        }
+    }
+    give back best
+}
+
+-- ---------------------------------------------------------------------------------------
+-- LZW, least significant bit first, as weezl writes it for GIF.
+
+-- The dictionary: slot code * 256 + byte holds stamp * 8192 + the code it leads to. Only
+-- entries with the current stamp count, so clearing the dictionary is a new stamp.
+pilot mut lzw_table = 0
+pilot mut lzw_stamp = 0
+pilot mut lzw_acc = 0
+pilot mut lzw_bits = 0
+pilot mut lzw_size = 0
+
+task lzw_emit(data: ByteBuffer, code: int) -> void {
+    lzw_acc = lzw_acc | (code << lzw_bits)
+    lzw_bits = lzw_bits + lzw_size
+    while lzw_bits >= 8 {
+        data.write_byte(lzw_acc & 255)
+        lzw_acc = lzw_acc >> 8
+        lzw_bits = lzw_bits - 8
+    }
+}
+
+task lzw_next_stamp() -> void {
+    lzw_stamp = lzw_stamp + 1
+    if lzw_table == 0 or lzw_stamp >= (1 << 40) {
+        if lzw_table != 0 { hp_free(lzw_table) }
+        lzw_table = hp_new((LZW_MAX_ENTRIES + 1) * 256, 0)
+        lzw_stamp = 1
+    }
+}
+
+-- Writes the image data block for `indices`: the minimum code size, then the LZW codes in
+-- sub-blocks of at most 255 bytes, then an empty one.
+task gif_write_indices(out: ByteBuffer, indices: ByteBuffer) -> void {
+    pilot n = indices.length()
+    -- The code size follows the largest index, looking no further once one is above 127.
+    pilot mut max_byte = 0
+    pilot mut k = 0
+    while k < n and max_byte <= 127 {
+        pilot v = indices.byte_at(k)
+        if v > max_byte { max_byte = v }
+        k = k + 1
+    }
+    pilot mut need = max_byte + 1
+    if need < 4 { need = 4 }
+    pilot mut min_size = 0
+    while (1 << min_size) < need { min_size = min_size + 1 }
+
+    pilot clear = 1 << min_size
+    pilot end = clear + 1
+    pilot mut data = ByteBuffer::with_capacity(n / 2 + 16)
+    lzw_next_stamp()
+    pilot tb = hp_base(lzw_table)
+    lzw_acc = 0
+    lzw_bits = 0
+    lzw_size = min_size + 1
+    pilot mut keys = clear + 2
+    lzw_emit(data, clear)
+    pilot mut current = clear
+    for each p in 0..n {
+        pilot byte = indices.byte_at(p)
+        if current == clear {
+            current = byte
+        } else {
+            pilot slot = tb + current * 256 + byte
+            pilot v = hp_at(slot)
+            if (v >> 13) == lzw_stamp {
+                current = v & 8191
+            } else {
+                hp_put(slot, (lzw_stamp << 13) | keys)
+                keys = keys + 1
+                lzw_emit(data, current)
+                if keys > (1 << lzw_size) and lzw_size < LZW_MAX_CODESIZE { lzw_size = lzw_size + 1 }
+                if keys > LZW_MAX_ENTRIES {
+                    lzw_emit(data, clear)
+                    lzw_next_stamp()
+                    keys = clear + 2
+                    lzw_size = min_size + 1
+                }
+                current = byte
+            }
+        }
+    }
+    if current != clear {
+        lzw_emit(data, current)
+        if keys > (1 << lzw_size) - 1 and lzw_size < LZW_MAX_CODESIZE { lzw_size = lzw_size + 1 }
+    }
+    lzw_emit(data, end)
+    if lzw_bits > 0 { data.write_byte(lzw_acc & 255) }
+
+    out.write_byte(min_size)
+    pilot total = data.length()
+    pilot mut at = 0
+    while at < total {
+        pilot mut size = total - at
+        if size > 255 { size = 255 }
+        out.write_byte(size)
+        for each q in at..(at + size) { out.write_byte(data.byte_at(q)) }
+        at = at + size
+    }
+    out.write_byte(0)
+    data.release()
+}
+
+-- Adds `img` (as large as the GIF) as a frame shown for `delay` hundredths of a second.
+task gif_add_frame(out: ByteBuffer, img: Image, delay: int) -> void {
+    pilot indices = gif_quantize(img)
+    pilot colours = hp_len(gq_palette)
+    -- Graphic control extension: transparency and how the frame is disposed of.
+    out.write_byte(GIF_EXTENSION)
+    out.write_byte(GIF_CONTROL)
+    out.write_byte(4)
+    pilot mut flags = GIF_DISPOSE_BACKGROUND << 2
+    if gq_transparent >= 0 { flags = flags | 1 }
+    out.write_byte(flags)
+    gif_le16(out, delay)
+    if gq_transparent >= 0 { out.write_byte(gq_transparent) } else { out.write_byte(0) }
+    out.write_byte(0)
+    -- Image descriptor with a local colour table.
+    pilot table_size = gif_flag_size(colours)
+    out.write_byte(GIF_IMAGE)
+    gif_le16(out, 0)
+    gif_le16(out, 0)
+    gif_le16(out, img.w)
+    gif_le16(out, img.h)
+    out.write_byte(128 | table_size)
+    for each k in 0..colours {
+        pilot c = hp_get(gq_palette, k)
+        out.write_byte((c >> 24) & 255)
+        out.write_byte((c >> 16) & 255)
+        out.write_byte((c >> 8) & 255)
+    }
+    pilot padding = (2 << table_size) - colours
+    for each k in 0..(padding * 3) { out.write_byte(0) }
+    hp_free(gq_palette)
+    gq_palette = 0
+    gif_write_indices(out, indices)
+    indices.release()
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Reading GIFs back: every frame as its own picture (transparent where its transparent
+-- index is), not drawn over the ones before.
+
+-- After gif_read: the screen size, and per frame 6 ints: pixels (a heap vector the caller
+-- frees), delay, left, top, width, height. gr_failed when the file could not be read.
+pilot mut gr_width = 0
+pilot mut gr_height = 0
+pilot mut gr_failed = false
+pilot GR_STRIDE = 6
+
+task gr_u16(b: ByteBuffer, at: int) -> int {
+    give back b.byte_at(at) | (b.byte_at(at + 1) << 8)
+}
+
+-- Packed colours of a colour table of `count` entries at `at`.
+task gr_table(b: ByteBuffer, at: int, count: int) -> int {
+    pilot t = hp_new(count, 0)
+    for each k in 0..count {
+        pilot o = at + k * 3
+        hp_set(t, k, (b.byte_at(o) << 24) | (b.byte_at(o + 1) << 16) | (b.byte_at(o + 2) << 8) | 255)
+    }
+    give back t
+}
+
+-- Decodes LZW data into at most `want` indices.
+task gr_lzw(data: ByteBuffer, min_size: int, want: int) -> ByteBuffer {
+    pilot mut out = ByteBuffer::with_capacity(want)
+    pilot clear = 1 << min_size
+    pilot end = clear + 1
+    pilot prefix = hp_new(LZW_MAX_ENTRIES, 0)
+    pilot suffix = hp_new(LZW_MAX_ENTRIES, 0)
+    pilot first = hp_new(LZW_MAX_ENTRIES, 0)
+    pilot stack = hp_new(LZW_MAX_ENTRIES + 1, 0)
+    for each k in 0..clear {
+        hp_set(suffix, k, k)
+        hp_set(first, k, k)
+        hp_set(prefix, k, -1)
+    }
+    pilot mut size = min_size + 1
+    pilot mut next = end + 1
+    pilot mut prev = -1
+    pilot mut acc = 0
+    pilot mut bits = 0
+    pilot mut at = 0
+    pilot total = data.length()
+    pilot mut going = true
+    while going {
+        while bits < size and at < total {
+            acc = acc | (data.byte_at(at) << bits)
+            at = at + 1
+            bits = bits + 8
+        }
+        if bits < size {
+            going = false
+        } else {
+            pilot code = acc & ((1 << size) - 1)
+            acc = acc >> size
+            bits = bits - size
+            if code == clear {
+                size = min_size + 1
+                next = end + 1
+                prev = -1
+            } else if code == end {
+                going = false
+            } else if prev < 0 {
+                if code >= clear {
+                    gr_failed = true
+                    going = false
+                } else {
+                    out.write_byte(code)
+                    prev = code
+                }
+            } else if code > next {
+                gr_failed = true
+                going = false
+            } else {
+                -- The string of `code`, or for the code about to be made, prev's plus its first.
+                pilot mut c = code
+                pilot mut depth = 0
+                if code == next {
+                    hp_set(stack, 0, hp_get(first, prev))
+                    depth = 1
+                    c = prev
+                }
+                while c >= 0 {
+                    hp_set(stack, depth, hp_get(suffix, c))
+                    depth = depth + 1
+                    c = hp_get(prefix, c)
+                }
+                for each q in 0..depth { out.write_byte(hp_get(stack, depth - 1 - q)) }
+                if next < LZW_MAX_ENTRIES {
+                    hp_set(prefix, next, prev)
+                    hp_set(first, next, hp_get(first, prev))
+                    if code == next {
+                        hp_set(suffix, next, hp_get(first, prev))
+                    } else {
+                        hp_set(suffix, next, hp_get(first, code))
+                    }
+                    next = next + 1
+                    if next == (1 << size) and size < LZW_MAX_CODESIZE { size = size + 1 }
+                }
+                prev = code
+            }
+        }
+    }
+    hp_free(prefix)
+    hp_free(suffix)
+    hp_free(first)
+    hp_free(stack)
+    give back out
+}
+
+-- Reads every frame of a GIF. Gives back the frame vector (see gr_width).
+task gif_read(b: ByteBuffer) -> int {
+    pilot frames = hp_with_capacity(GR_STRIDE * 4)
+    gr_failed = false
+    gr_width = 0
+    gr_height = 0
+    pilot total = b.length()
+    if total < 13 or b.byte_at(0) != 71 or b.byte_at(1) != 73 or b.byte_at(2) != 70 {
+        gr_failed = true
+        give back frames
+    }
+    gr_width = gr_u16(b, 6)
+    gr_height = gr_u16(b, 8)
+    pilot packed = b.byte_at(10)
+    pilot mut at = 13
+    pilot mut global = 0
+    if (packed & 128) != 0 {
+        pilot count = 2 << (packed & 7)
+        global = gr_table(b, at, count)
+        at = at + count * 3
+    }
+    pilot mut delay = 0
+    pilot mut trns = -1
+    pilot mut going = true
+    while going and at < total {
+        pilot kind = b.byte_at(at)
+        if kind == GIF_TRAILER {
+            going = false
+        } else if kind == GIF_EXTENSION {
+            pilot label = b.byte_at(at + 1)
+            if label == GIF_CONTROL {
+                pilot flags = b.byte_at(at + 3)
+                delay = gr_u16(b, at + 4)
+                trns = -1
+                if (flags & 1) != 0 { trns = b.byte_at(at + 6) }
+            }
+            at = at + 2
+            while at < total and b.byte_at(at) != 0 { at = at + 1 + b.byte_at(at) }
+            at = at + 1
+        } else if kind == GIF_IMAGE {
+            pilot left = gr_u16(b, at + 1)
+            pilot top = gr_u16(b, at + 3)
+            pilot w = gr_u16(b, at + 5)
+            pilot h = gr_u16(b, at + 7)
+            pilot flags = b.byte_at(at + 9)
+            at = at + 10
+            pilot mut table = global
+            pilot mut local = false
+            if (flags & 128) != 0 {
+                pilot count = 2 << (flags & 7)
+                table = gr_table(b, at, count)
+                at = at + count * 3
+                local = true
+            }
+            pilot min_size = b.byte_at(at)
+            at = at + 1
+            pilot mut data = ByteBuffer::new()
+            while at < total and b.byte_at(at) != 0 {
+                pilot size = b.byte_at(at)
+                for each q in (at + 1)..(at + 1 + size) { data.write_byte(b.byte_at(q)) }
+                at = at + 1 + size
+            }
+            at = at + 1
+            pilot indices = gr_lzw(data, min_size, w * h)
+            data.release()
+            pilot px = hp_new(w * h, 0)
+            pilot count = indices.length()
+            for each q in 0..(w * h) {
+                if q < count {
+                    pilot idx = indices.byte_at(q)
+                    if idx != trns and table != 0 and idx < hp_len(table) { hp_set(px, q, hp_get(table, idx)) }
+                }
+            }
+            if count < w * h { gr_failed = true }
+            indices.release()
+            if local { hp_free(table) }
+            hp_push(frames, px)
+            hp_push(frames, delay)
+            hp_push(frames, left)
+            hp_push(frames, top)
+            hp_push(frames, w)
+            hp_push(frames, h)
+            delay = 0
+            trns = -1
+        } else {
+            gr_failed = true
+            going = false
+        }
+    }
+    if global != 0 { hp_free(global) }
+    give back frames
+}
+
+task gr_count(frames: int) -> int {
+    give back hp_len(frames) / GR_STRIDE
+}
+
+-- The picture of frame `i`; it shares the pixels in the frame vector.
+task gr_image(frames: int, i: int) -> Image {
+    pilot o = i * GR_STRIDE
+    give back Image { w: hp_get(frames, o + 4), h: hp_get(frames, o + 5), px: hp_get(frames, o) }
+}
+
+task gr_delay(frames: int, i: int) -> int {
+    give back hp_get(frames, i * GR_STRIDE + 1)
+}
+
+task gr_left(frames: int, i: int) -> int {
+    give back hp_get(frames, i * GR_STRIDE + 2)
+}
+
+task gr_top(frames: int, i: int) -> int {
+    give back hp_get(frames, i * GR_STRIDE + 3)
+}
+
+task gr_free(frames: int) -> void {
+    for each i in 0..gr_count(frames) { hp_free(hp_get(frames, i * GR_STRIDE)) }
+    hp_free(frames)
+}
