@@ -153,7 +153,7 @@ task cmd_run0(reg: int, st: AppState, id: word) -> int {
 
 task trim_ellipsis(name: word) -> word {
     pilot mut out = name
-    while out.length() >= 3 and out.substring(out.length() - 3, out.length()) == "…" {
+    while out.length() >= 3 and out.substring(out.length() - 3, 3) == "…" {
         out = out.substring(0, out.length() - 3)
     }
     give back out

@@ -521,10 +521,10 @@ task file_name(path: word) -> word {
     pilot n = path.length()
     pilot mut start = 0
     for each i in 0..n {
-        pilot ch = path.substring(i, i + 1)
+        pilot ch = path.substring(i, 1)
         if ch == "/" or ch == "\\" { start = i + 1 }
     }
-    give back path.substring(start, n)
+    give back path.substring(start, n - start)
 }
 
 -- AppState::title_of: the file name, with a mark when it has unsaved changes.

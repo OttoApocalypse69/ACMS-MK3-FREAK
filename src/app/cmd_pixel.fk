@@ -81,7 +81,7 @@ task parse_position(text: word) -> int {
     if n == 0 { give back -1 }
     pilot mut v = 0
     for each i in 0..n {
-        pilot d = digit_value(text.substring(i, i + 1))
+        pilot d = digit_value(text.substring(i, 1))
         if d < 0 { give back -1 }
         v = v * 10 + d
     }
@@ -98,8 +98,8 @@ task indices(st: AppState, p: int) -> int {
     pilot n = text.length()
     pilot mut start = 0
     for each i in 0..(n + 1) {
-        if i == n or text.substring(i, i + 1) == "," {
-            pilot part = text.substring(start, i).trim()
+        if i == n or text.substring(i, 1) == "," {
+            pilot part = text.substring(start, i - start).trim()
             if part.length() > 0 {
                 pilot v = parse_position(part)
                 if v < 0 {

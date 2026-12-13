@@ -28,7 +28,7 @@ task sentence(message: word) -> word {
     pilot n = message.length()
     if n == 0 { give back message }
     pilot mut out = ascii_upper(message.substring(0, 1)) + message.substring(1, n)
-    pilot last = out.substring(out.length() - 1, out.length())
+    pilot last = out.substring(out.length() - 1, 1)
     if last != "." and last != "!" and last != "?" { out = out + "." }
     give back out
 }
@@ -39,7 +39,7 @@ pilot UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 -- One character in capitals, if it is an ASCII letter (the messages start with one).
 task ascii_upper(ch: word) -> word {
     for each i in 0..26 {
-        if LOWER.substring(i, i + 1) == ch { give back UPPER.substring(i, i + 1) }
+        if LOWER.substring(i, 1) == ch { give back UPPER.substring(i, 1) }
     }
     give back ch
 }
