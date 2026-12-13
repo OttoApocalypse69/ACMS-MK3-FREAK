@@ -214,7 +214,7 @@ task painter_rect(p: Painter, r: ERect, radius: int, fill: int, stroke_w: num, s
 }
 
 task painter_rect_filled(p: Painter, r: ERect, radius: int, fill: int) -> int {
-    give back painter_rect_at(p, -1, r, radius, radius, radius, radius, fill, 0.0, TRANSPARENT, SK_INSIDE)
+    give back painter_rect_at(p, -1, r, radius, radius, radius, radius, fill, 0.0, TRANSPARENT, SK_OUTSIDE)
 }
 
 task painter_rect_stroke(p: Painter, r: ERect, radius: int, stroke_w: num, stroke_c: int, kind: int) -> int {
@@ -404,6 +404,10 @@ shape Ui {
     menu_tag: int
     depth: int
     remembered: bool
+    -- UiStackInfo's frame fill (TRANSPARENT if the Ui is not a frame's content).
+    frame_fill: int
+    -- Where this Ui's UiStack starts in ui_stk (a Ui made with ui_new starts its own).
+    stack_base: int
 }
 
 pilot mut ui_stk: List<Ui> = []
@@ -437,6 +441,7 @@ shape UiBuilder {
     sense: int
     kind: int
     menu_tag: int
+    frame_fill: int
 }
 
 -- The Style slot of a UiBuilder without one (never read; shapes cannot be left empty).
@@ -448,7 +453,7 @@ task ub_style_placeholder() -> Style {
 }
 
 task ub_new() -> UiBuilder {
-    give back UiBuilder { has_id_salt: false, id_salt: 0, has_explicit_id: false, explicit_id: 0, layer: -1, has_max_rect: false, max_rect: rect(0.0, 0.0, 0.0, 0.0), has_layout: false, layout: layout_top_down(ALIGN_MIN), disabled: false, invisible: false, sizing_pass: false, has_style: false, style: ub_style_placeholder(), sense: SENSE_HOVER, kind: UK_NONE, menu_tag: MENU_TAG_NONE }
+    give back UiBuilder { has_id_salt: false, id_salt: 0, has_explicit_id: false, explicit_id: 0, layer: -1, has_max_rect: false, max_rect: rect(0.0, 0.0, 0.0, 0.0), has_layout: false, layout: layout_top_down(ALIGN_MIN), disabled: false, invisible: false, sizing_pass: false, has_style: false, style: ub_style_placeholder(), sense: SENSE_HOVER, kind: UK_NONE, menu_tag: MENU_TAG_NONE, frame_fill: TRANSPARENT }
 }
 
 task ub_max_rect(b: UiBuilder, r: ERect) -> UiBuilder {
@@ -482,6 +487,11 @@ task ub_kind(b: UiBuilder, k: int) -> UiBuilder {
 task ub_style(b: UiBuilder, s: Style) -> UiBuilder {
     b.has_style = true
     b.style = s
+    give back b
+}
+
+task ub_frame_fill(b: UiBuilder, c: int) -> UiBuilder {
+    b.frame_fill = c
     give back b
 }
 
@@ -898,9 +908,11 @@ task ui_new_root(id: int, s: Style) -> Ui {
     pilot c = initial_cursor(l, max_rect)
     pilot seed = next_widget_space_ignore_wrap_justify(l, c, max_rect, 0.0, 0.0)
     pilot p = Painter { layer: layer_background(), clip: max_rect, opacity: 1.0, invisible: false }
-    pilot u = Ui { id: id, unique_id: id, next_auto: id_with_word(id, "auto"), painter: p, style: s, style_owned: false, layout: l, min_rect: rect_from_center_size(center_of(seed), center_of_y(seed), 0.0, 0.0), max_rect: max_rect, cursor: c, grid: -1, enabled: true, sizing_pass: false, sense: SENSE_HOVER, kind: UK_ROOT, menu_tag: MENU_TAG_NONE, depth: 0, remembered: false }
+    pilot u = Ui { id: id, unique_id: id, next_auto: id_with_word(id, "auto"), painter: p, style: s, style_owned: false, layout: l, min_rect: rect_from_center_size(center_of(seed), center_of_y(seed), 0.0, 0.0), max_rect: max_rect, cursor: c, grid: -1, enabled: true, sizing_pass: false, sense: SENSE_HOVER, kind: UK_ROOT, menu_tag: MENU_TAG_NONE, depth: 0, remembered: false, frame_fill: TRANSPARENT, stack_base: 0 }
     ui_stk.clear()
     ui_stk.push(u)
+    global_style.clear()
+    global_style.push(s)
     create_widget(u.unique_id, rect_nothing(), rect_nothing(), SENSE_HOVER, p.layer, true)
     give back u
 }
@@ -911,6 +923,70 @@ task center_of(r: ERect) -> num {
 
 task center_of_y(r: ERect) -> num {
     give back midpoint(r.y0, r.y1)
+}
+
+-- Context::global_style: the style of this pass's root Ui.
+pilot mut global_style: List<Style> = []
+
+-- Ui::new in the middle of a pass (egui_dock's tab bodies): a Ui with no parent in its
+-- UiStack. It sits in ui_stk above `host`, the Ui being built when it is made.
+task ui_new(host: Ui, id: int, b: UiBuilder) -> Ui {
+    pilot mut max_rect = screen_rect()
+    if b.has_max_rect { max_rect = b.max_rect }
+    pilot mut l = layout_top_down(ALIGN_MIN)
+    if b.has_layout { l = b.layout }
+    pilot mut lay = layer_background()
+    if b.layer >= 0 { lay = b.layer }
+    pilot mut s = global_style[0]
+    if b.has_style { s = b.style }
+    pilot c = initial_cursor(l, max_rect)
+    pilot seed = next_widget_space_ignore_wrap_justify(l, c, max_rect, 0.0, 0.0)
+    pilot p = Painter { layer: lay, clip: max_rect, opacity: 1.0, invisible: false }
+    pilot d = host.depth + 1
+    pilot u = Ui { id: id, unique_id: id, next_auto: id_with_word(id, "auto"), painter: p, style: s, style_owned: false, layout: l, min_rect: rect_from_center_size(center_of(seed), center_of_y(seed), 0.0, 0.0), max_rect: max_rect, cursor: c, grid: -1, enabled: true, sizing_pass: b.sizing_pass, sense: b.sense, kind: b.kind, menu_tag: b.menu_tag, depth: d, remembered: false, frame_fill: b.frame_fill, stack_base: d }
+    ui_stk_set(u)
+    create_widget(u.unique_id, rect_nothing(), rect_nothing(), b.sense, lay, true)
+    if b.disabled or b.invisible { ui_disable(u) }
+    if b.invisible { ui_set_invisible(u) }
+    give back u
+}
+
+-- UiStack::bg_color: the frame fills from this Ui up to its stack's root, blended.
+task ui_bg_color(u: Ui) -> int {
+    pilot mut total = TRANSPARENT
+    pilot mut d = u.depth
+    pilot mut going = true
+    while going and d >= u.stack_base {
+        pilot fill = ui_stk[d].frame_fill
+        if fill != TRANSPARENT {
+            total = color_add(gamma_multiply_u8(fill, 255 - (total & 255)), total)
+            if (total & 255) == 255 { going = false }
+        }
+        d = d - 1
+    }
+    give back total
+}
+
+-- Color32::gamma_multiply_u8.
+task gamma_multiply_u8(c: int, f: int) -> int {
+    pilot r = ((c.shr_logical(24) & 255) * f + 127) / 255
+    pilot g = ((c.shr_logical(16) & 255) * f + 127) / 255
+    pilot b = ((c.shr_logical(8) & 255) * f + 127) / 255
+    pilot a = ((c & 255) * f + 127) / 255
+    give back r * 16777216 + g * 65536 + b * 256 + a
+}
+
+-- Color32 + Color32 (saturating per channel).
+task color_add(x: int, y: int) -> int {
+    pilot mut out = 0
+    pilot mut shift = 16777216
+    for each k in 0..4 {
+        pilot mut v = (x / shift % 256) + (y / shift % 256)
+        if v > 255 { v = 255 }
+        out = out + v * shift
+        shift = shift / 256
+    }
+    give back out
 }
 
 -- Context::create_widget.
@@ -953,7 +1029,7 @@ task ui_child(parent: Ui, b: UiBuilder) -> Ui {
     parent.next_auto = parent.next_auto.wrapping_add(1)
     pilot c = initial_cursor(l, max_rect)
     pilot seed = next_widget_space_ignore_wrap_justify(l, c, max_rect, 0.0, 0.0)
-    pilot u = Ui { id: stable, unique_id: unique, next_auto: unique.wrapping_add(1), painter: p, style: s, style_owned: false, layout: l, min_rect: rect_from_center_size(center_of(seed), center_of_y(seed), 0.0, 0.0), max_rect: max_rect, cursor: c, grid: -1, enabled: enabled, sizing_pass: sizing, sense: b.sense, kind: b.kind, menu_tag: b.menu_tag, depth: parent.depth + 1, remembered: false }
+    pilot u = Ui { id: stable, unique_id: unique, next_auto: unique.wrapping_add(1), painter: p, style: s, style_owned: false, layout: l, min_rect: rect_from_center_size(center_of(seed), center_of_y(seed), 0.0, 0.0), max_rect: max_rect, cursor: c, grid: -1, enabled: enabled, sizing_pass: sizing, sense: b.sense, kind: b.kind, menu_tag: b.menu_tag, depth: parent.depth + 1, remembered: false, frame_fill: b.frame_fill, stack_base: parent.stack_base }
     if b.disabled { ui_disable(u) }
     ui_stk_set(u)
     create_widget(u.unique_id, rect_nothing(), rect_nothing(), b.sense, p.layer, u.enabled)
