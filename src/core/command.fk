@@ -1,0 +1,553 @@
+-- acms::command: the command registry. Port of acms-core/src/command.rs.
+--
+-- Every action in the app is a command. Menus, shortcuts, the command palette and scripts
+-- all look commands up in one registry and run them through it.
+--
+-- Rust keeps a boxed `run` and `enabled` closure in each command. FREAK has no closures,
+-- so a command holds two numbers instead: an action code and an enabled code (0 = always
+-- enabled). The host owns the tasks those codes stand for and runs a command like this:
+--
+--     pilot c = reg_get(r, id)
+--     pilot checked = reg_check(r, id, params)      -- -CE_UNKNOWN / -CE_BAD_PARAMS
+--     if checked < 0 { give back checked }
+--     if not host_enabled(ctx, cmd_enabled_code(c)) { params_free(checked); give back ce_disabled(id) }
+--     pilot r = host_run(ctx, cmd_action(c), checked)  -- 0, or ce_failed("why")
+--     params_free(checked)
+--
+-- which is the order the Rust registry checks things in: unknown id, then parameters, then
+-- the enabled check, then the run.
+--
+-- Errors are CE_* codes. Tasks that fail give back -code; the id (or reason) that goes
+-- with the last error is in ce_subject and ce_reason, and ce_message(code) is the text the
+-- Rust error displays as.
+use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_free, hp_insert, hp_remove, hp_with_capacity}
+use self::table::{wt_new, wt_get, wt_clone, wt_free}
+use self::color::{color_from_hex}
+
+-- Why a command could not be registered or run.
+pilot CE_UNKNOWN = 1
+pilot CE_DUPLICATE = 2
+pilot CE_DISABLED = 3
+pilot CE_BAD_PARAMS = 4
+-- The command ran and reported a problem.
+pilot CE_FAILED = 5
+
+pilot mut ce_subject: word = ""
+pilot mut ce_reason: word = ""
+
+task ce_fail(code: int, subject: word, reason: word) -> int {
+    ce_subject = subject
+    ce_reason = reason
+    give back 0 - code
+}
+
+-- For a host's run task: the command ran and reported a problem.
+task ce_failed(reason: word) -> int {
+    give back ce_fail(CE_FAILED, "", reason)
+}
+
+-- For a host: the command exists but is not enabled for this context.
+task ce_disabled(id: word) -> int {
+    give back ce_fail(CE_DISABLED, id, "")
+}
+
+-- The text of the last error of this kind (code may be given as -code too).
+task ce_message(code: int) -> word {
+    pilot mut kind = code
+    if kind < 0 { kind = 0 - kind }
+    pilot subject = ce_subject
+    pilot reason = ce_reason
+    if kind == CE_UNKNOWN { give back "unknown command `{subject}`" }
+    if kind == CE_DUPLICATE { give back "command `{subject}` is already registered" }
+    if kind == CE_DISABLED { give back "command `{subject}` is not available right now" }
+    if kind == CE_BAD_PARAMS { give back "command `{subject}`: {reason}" }
+    if kind == CE_FAILED { give back reason }
+    give back ""
+}
+
+-- The type of a command parameter (and of a value).
+pilot PARAM_NONE = -1
+pilot PARAM_BOOL = 0
+pilot PARAM_INT = 1
+pilot PARAM_FLOAT = 2
+pilot PARAM_TEXT = 3
+pilot PARAM_COLOR = 4
+
+-- How a parameter kind reads in a message: "`amount` must be a whole number".
+task param_kind_text(kind: int) -> word {
+    if kind == PARAM_BOOL { give back "true or false" }
+    if kind == PARAM_INT { give back "a whole number" }
+    if kind == PARAM_FLOAT { give back "a number" }
+    if kind == PARAM_TEXT { give back "text" }
+    if kind == PARAM_COLOR { give back "a colour" }
+    give back ""
+}
+
+-- Numbers (f64 values) live in a pool, so a value slot can hold one as an int handle.
+pilot mut cf_nums: List<num> = [0.0]
+pilot mut cf_spare: List<int> = [0]
+pilot mut cf_ready = false
+
+task cf_new(v: num) -> int {
+    if not cf_ready {
+        cf_spare.clear()
+        cf_ready = true
+    }
+    if cf_spare.length() > 0 {
+        pilot h = cf_spare.pop()
+        cf_nums[h] = v
+        give back h
+    }
+    cf_nums.push(v)
+    give back cf_nums.length() - 1
+}
+
+task cf_get(h: int) -> num {
+    if h <= 0 { give back 0.0 }
+    give back cf_nums[h]
+}
+
+task cf_free(h: int) -> void {
+    if h <= 0 { give back }
+    cf_nums[h] = 0.0
+    cf_spare.push(h)
+}
+
+-- Byte order of two words, like Rust's str ordering: -1, 0 or 1.
+task wd_compare(a: word, b: word) -> int {
+    pilot na = a.byte_length()
+    pilot nb = b.byte_length()
+    pilot mut n = na
+    if nb < n { n = nb }
+    for each i in 0..n {
+        pilot x = a.byte_at(i)
+        pilot y = b.byte_at(i)
+        if x < y { give back -1 }
+        if x > y { give back 1 }
+    }
+    if na < nb { give back -1 }
+    if na > nb { give back 1 }
+    give back 0
+}
+
+-- Params: named arguments for one run of a command, kept in order of name. A heap vector
+-- of entries [name word, PARAM_* kind, value]; a bool value is 0/1, an int or colour is
+-- itself, text is a word handle and a number is a cf_* handle.
+pilot PARAM_STRIDE = 3
+
+task params_new() -> int {
+    give back hp_with_capacity(PARAM_STRIDE * 4)
+}
+
+task params_len(p: int) -> int {
+    give back hp_len(p) / PARAM_STRIDE
+}
+
+task params_is_empty(p: int) -> bool {
+    give back hp_len(p) == 0
+}
+
+task params_name_at(p: int, i: int) -> word {
+    give back wt_get(hp_get(p, i * PARAM_STRIDE))
+}
+
+task params_kind_at(p: int, i: int) -> int {
+    give back hp_get(p, i * PARAM_STRIDE + 1)
+}
+
+task params_raw_at(p: int, i: int) -> int {
+    give back hp_get(p, i * PARAM_STRIDE + 2)
+}
+
+-- Where `name` is (entry index), or -1.
+task params_find(p: int, name: word) -> int {
+    for each i in 0..params_len(p) {
+        if wd_compare(params_name_at(p, i), name) == 0 { give back i }
+    }
+    give back -1
+}
+
+task value_free(kind: int, raw: int) -> void {
+    if kind == PARAM_TEXT { wt_free(raw) }
+    if kind == PARAM_FLOAT { cf_free(raw) }
+}
+
+task value_clone(kind: int, raw: int) -> int {
+    if kind == PARAM_TEXT { give back wt_clone(raw) }
+    if kind == PARAM_FLOAT { give back cf_new(cf_get(raw)) }
+    give back raw
+}
+
+-- Puts a value in under `name` (taking over `raw`), replacing any value already there.
+task params_put(p: int, name: word, kind: int, raw: int) -> int {
+    pilot n = params_len(p)
+    pilot mut at = n
+    for each i in 0..n {
+        if at == n {
+            pilot order = wd_compare(params_name_at(p, i), name)
+            if order == 0 {
+                value_free(params_kind_at(p, i), params_raw_at(p, i))
+                hp_set(p, i * PARAM_STRIDE + 1, kind)
+                hp_set(p, i * PARAM_STRIDE + 2, raw)
+                give back p
+            }
+            if order > 0 { at = i }
+        }
+    }
+    hp_insert(p, at * PARAM_STRIDE, raw)
+    hp_insert(p, at * PARAM_STRIDE, kind)
+    hp_insert(p, at * PARAM_STRIDE, wt_new(name))
+    give back p
+}
+
+-- Builder style: params_with_int(params_with_int(params_new(), "amount", 2), "times", 10).
+task params_with_bool(p: int, name: word, v: bool) -> int {
+    pilot mut raw = 0
+    if v { raw = 1 }
+    give back params_put(p, name, PARAM_BOOL, raw)
+}
+
+task params_with_int(p: int, name: word, v: int) -> int {
+    give back params_put(p, name, PARAM_INT, v)
+}
+
+task params_with_float(p: int, name: word, v: num) -> int {
+    give back params_put(p, name, PARAM_FLOAT, cf_new(v))
+}
+
+task params_with_text(p: int, name: word, v: word) -> int {
+    give back params_put(p, name, PARAM_TEXT, wt_new(v))
+}
+
+task params_with_color(p: int, name: word, v: int) -> int {
+    give back params_put(p, name, PARAM_COLOR, v)
+}
+
+-- The kind of the value under `name`, or PARAM_NONE if there is none.
+task params_kind(p: int, name: word) -> int {
+    pilot i = params_find(p, name)
+    if i < 0 { give back PARAM_NONE }
+    give back params_kind_at(p, i)
+}
+
+task params_has(p: int, name: word) -> bool {
+    give back params_find(p, name) >= 0
+}
+
+-- The typed getters only return a value of their own type; otherwise `missing`.
+task params_bool(p: int, name: word, missing: bool) -> bool {
+    pilot i = params_find(p, name)
+    if i < 0 { give back missing }
+    if params_kind_at(p, i) != PARAM_BOOL { give back missing }
+    give back params_raw_at(p, i) != 0
+}
+
+task params_int(p: int, name: word, missing: int) -> int {
+    pilot i = params_find(p, name)
+    if i < 0 { give back missing }
+    if params_kind_at(p, i) != PARAM_INT { give back missing }
+    give back params_raw_at(p, i)
+}
+
+task params_float(p: int, name: word, missing: num) -> num {
+    pilot i = params_find(p, name)
+    if i < 0 { give back missing }
+    if params_kind_at(p, i) != PARAM_FLOAT { give back missing }
+    give back cf_get(params_raw_at(p, i))
+}
+
+task params_text(p: int, name: word, missing: word) -> word {
+    pilot i = params_find(p, name)
+    if i < 0 { give back missing }
+    if params_kind_at(p, i) != PARAM_TEXT { give back missing }
+    give back wt_get(params_raw_at(p, i))
+}
+
+task params_color(p: int, name: word, missing: int) -> int {
+    pilot i = params_find(p, name)
+    if i < 0 { give back missing }
+    if params_kind_at(p, i) != PARAM_COLOR { give back missing }
+    give back params_raw_at(p, i)
+}
+
+task params_clone(p: int) -> int {
+    pilot out = hp_with_capacity(hp_len(p))
+    for each i in 0..params_len(p) {
+        pilot kind = params_kind_at(p, i)
+        hp_push(out, wt_new(params_name_at(p, i)))
+        hp_push(out, kind)
+        hp_push(out, value_clone(kind, params_raw_at(p, i)))
+    }
+    give back out
+}
+
+task params_free(p: int) -> void {
+    if p <= 0 { give back }
+    for each i in 0..params_len(p) {
+        wt_free(hp_get(p, i * PARAM_STRIDE))
+        value_free(params_kind_at(p, i), params_raw_at(p, i))
+    }
+    hp_free(p)
+}
+
+-- Whether two params hold the same names with equal values.
+task params_equal(a: int, b: int) -> bool {
+    if params_len(a) != params_len(b) { give back false }
+    for each i in 0..params_len(a) {
+        if wd_compare(params_name_at(a, i), params_name_at(b, i)) != 0 { give back false }
+        pilot kind = params_kind_at(a, i)
+        if kind != params_kind_at(b, i) { give back false }
+        pilot x = params_raw_at(a, i)
+        pilot y = params_raw_at(b, i)
+        if kind == PARAM_TEXT {
+            if wd_compare(wt_get(x), wt_get(y)) != 0 { give back false }
+        } else if kind == PARAM_FLOAT {
+            if cf_get(x) != cf_get(y) { give back false }
+        } else if x != y {
+            give back false
+        }
+    }
+    give back true
+}
+
+-- A value converted to `kind`, if it is one or can be read as one: a whole number is also
+-- a number, and text like #FF8800 is also a colour. Gives back false if it can't; the new
+-- raw value (a fresh handle for text and numbers) is in cv_raw.
+pilot mut cv_raw = 0
+
+task value_into_kind(from_kind: int, raw: int, kind: int) -> bool {
+    if from_kind == kind {
+        cv_raw = value_clone(kind, raw)
+        give back true
+    }
+    if kind == PARAM_FLOAT and from_kind == PARAM_INT {
+        cv_raw = cf_new(raw.to_num())
+        give back true
+    }
+    if kind == PARAM_COLOR and from_kind == PARAM_TEXT {
+        pilot c = color_from_hex(wt_get(raw))
+        if c < 0 { give back false }
+        cv_raw = c
+        give back true
+    }
+    give back false
+}
+
+-- A command: a heap record. Its parameter specs are a heap vector of
+-- [name word, PARAM_* kind, required 0/1].
+pilot CM_ID = 0
+pilot CM_NAME = 1
+pilot CM_SPECS = 2
+pilot CM_ACTION = 3
+pilot CM_ENABLED = 4
+pilot CM_HIDDEN = 5
+pilot CM_SIZE = 6
+pilot SPEC_STRIDE = 3
+
+-- A command that is always enabled and takes no parameters. `action` is the host's code
+-- for what it does.
+task cmd_new(id: word, name: word, action: int) -> int {
+    pilot c = hp_new(CM_SIZE, 0)
+    hp_set(c, CM_ID, wt_new(id))
+    hp_set(c, CM_NAME, wt_new(name))
+    hp_set(c, CM_SPECS, hp_with_capacity(SPEC_STRIDE * 2))
+    hp_set(c, CM_ACTION, action)
+    give back c
+}
+
+task cmd_free(c: int) -> void {
+    if c <= 0 { give back }
+    wt_free(hp_get(c, CM_ID))
+    wt_free(hp_get(c, CM_NAME))
+    pilot specs = hp_get(c, CM_SPECS)
+    for each i in 0..cmd_param_count(c) {
+        wt_free(hp_get(specs, i * SPEC_STRIDE))
+    }
+    hp_free(specs)
+    hp_free(c)
+}
+
+-- Keeps the command out of lists of commands, such as the command palette: it runs only
+-- when something asks for it by id. For easter eggs.
+task cmd_hidden(c: int) -> int {
+    hp_set(c, CM_HIDDEN, 1)
+    give back c
+}
+
+task cmd_is_hidden(c: int) -> bool {
+    give back hp_get(c, CM_HIDDEN) != 0
+}
+
+task cmd_add_param(c: int, name: word, kind: int, required: int) -> int {
+    pilot specs = hp_get(c, CM_SPECS)
+    hp_push(specs, wt_new(name))
+    hp_push(specs, kind)
+    hp_push(specs, required)
+    give back c
+}
+
+-- Declares a parameter the command cannot run without.
+task cmd_param(c: int, name: word, kind: int) -> int {
+    give back cmd_add_param(c, name, kind, 1)
+}
+
+-- Declares a parameter that may be left out.
+task cmd_optional_param(c: int, name: word, kind: int) -> int {
+    give back cmd_add_param(c, name, kind, 0)
+}
+
+-- Restricts the command to contexts the host's enabled check `code` says yes to.
+task cmd_enabled_when(c: int, code: int) -> int {
+    hp_set(c, CM_ENABLED, code)
+    give back c
+}
+
+task cmd_id(c: int) -> word {
+    give back wt_get(hp_get(c, CM_ID))
+}
+
+task cmd_name(c: int) -> word {
+    give back wt_get(hp_get(c, CM_NAME))
+}
+
+task cmd_action(c: int) -> int {
+    give back hp_get(c, CM_ACTION)
+}
+
+-- 0: always enabled.
+task cmd_enabled_code(c: int) -> int {
+    give back hp_get(c, CM_ENABLED)
+}
+
+task cmd_param_count(c: int) -> int {
+    give back hp_len(hp_get(c, CM_SPECS)) / SPEC_STRIDE
+}
+
+task cmd_param_name(c: int, i: int) -> word {
+    give back wt_get(hp_get(hp_get(c, CM_SPECS), i * SPEC_STRIDE))
+}
+
+task cmd_param_kind(c: int, i: int) -> int {
+    give back hp_get(hp_get(c, CM_SPECS), i * SPEC_STRIDE + 1)
+}
+
+task cmd_param_required(c: int, i: int) -> bool {
+    give back hp_get(hp_get(c, CM_SPECS), i * SPEC_STRIDE + 2) != 0
+}
+
+task cmd_find_param(c: int, name: word) -> int {
+    for each i in 0..cmd_param_count(c) {
+        if wd_compare(cmd_param_name(c, i), name) == 0 { give back i }
+    }
+    give back -1
+}
+
+-- Whether the command can be run without being given any arguments, as from a menu or the
+-- command palette.
+task cmd_runs_without_params(c: int) -> bool {
+    for each i in 0..cmd_param_count(c) {
+        if cmd_param_required(c, i) { give back false }
+    }
+    give back true
+}
+
+-- `params` checked against the declared parameters, as new params with every value
+-- converted to its declared type; or -CE_BAD_PARAMS.
+task cmd_check_params(c: int, params: int) -> int {
+    pilot id = cmd_id(c)
+    pilot checked = params_new()
+    for each i in 0..params_len(params) {
+        pilot name = params_name_at(params, i)
+        pilot at = cmd_find_param(c, name)
+        if at < 0 {
+            params_free(checked)
+            give back ce_fail(CE_BAD_PARAMS, id, "there is no parameter `{name}`")
+        }
+        pilot kind = cmd_param_kind(c, at)
+        if not value_into_kind(params_kind_at(params, i), params_raw_at(params, i), kind) {
+            params_free(checked)
+            pilot wanted = param_kind_text(kind)
+            give back ce_fail(CE_BAD_PARAMS, id, "`{name}` must be {wanted}")
+        }
+        params_put(checked, name, kind, cv_raw)
+    }
+    for each i in 0..cmd_param_count(c) {
+        if cmd_param_required(c, i) {
+            pilot name = cmd_param_name(c, i)
+            if not params_has(checked, name) {
+                params_free(checked)
+                give back ce_fail(CE_BAD_PARAMS, id, "`{name}` is missing")
+            }
+        }
+    }
+    give back checked
+}
+
+-- The registry: a heap vector of commands, in registration order.
+task reg_new() -> int {
+    give back hp_with_capacity(16)
+}
+
+task reg_len(r: int) -> int {
+    give back hp_len(r)
+}
+
+task reg_is_empty(r: int) -> bool {
+    give back hp_len(r) == 0
+}
+
+-- The command at `i` in registration order.
+task reg_at(r: int, i: int) -> int {
+    give back hp_get(r, i)
+}
+
+-- Where the command with this id is, or -1.
+task reg_index_of(r: int, id: word) -> int {
+    for each i in 0..hp_len(r) {
+        if wd_compare(cmd_id(hp_get(r, i)), id) == 0 { give back i }
+    }
+    give back -1
+}
+
+-- The command with this id, or 0.
+task reg_get(r: int, id: word) -> int {
+    pilot i = reg_index_of(r, id)
+    if i < 0 { give back 0 }
+    give back hp_get(r, i)
+}
+
+-- Adds a command; ids must be unique. The registry takes the command over either way: a
+-- duplicate is freed and gives back -CE_DUPLICATE.
+task reg_register(r: int, c: int) -> int {
+    pilot id = cmd_id(c)
+    if reg_index_of(r, id) >= 0 {
+        cmd_free(c)
+        give back ce_fail(CE_DUPLICATE, id, "")
+    }
+    hp_push(r, c)
+    give back 0
+}
+
+-- Takes a command out again (and frees it). False if there is none with that id.
+task reg_remove(r: int, id: word) -> bool {
+    pilot i = reg_index_of(r, id)
+    if i < 0 { give back false }
+    cmd_free(hp_remove(r, i))
+    give back true
+}
+
+task reg_free(r: int) -> void {
+    if r <= 0 { give back }
+    for each i in 0..hp_len(r) {
+        cmd_free(hp_get(r, i))
+    }
+    hp_free(r)
+}
+
+-- The first half of running a command: the checked params for the command with this id,
+-- or -CE_UNKNOWN / -CE_BAD_PARAMS. The host then asks its enabled check and runs it.
+task reg_check(r: int, id: word, params: int) -> int {
+    pilot c = reg_get(r, id)
+    if c == 0 { give back ce_fail(CE_UNKNOWN, id, "") }
+    give back cmd_check_params(c, params)
+}
