@@ -21,6 +21,8 @@ use self::widgets::{rich, wt, wt_weak, label, button_new, button_small, button_e
 use self::drag_value::{dv_int, dv_suffix, dv_show}
 use self::combo_box::{combo_box}
 use self::appstate::{AppState, range_contains}
+use self::command::{reg_get}
+use self::commands::{cmd_run0, cmd_is_enabled}
 
 -- Width of the column with the layer names.
 pilot NAMES = 110.0
@@ -40,21 +42,14 @@ task timeline_ui_new() -> TimelineUi {
     give back TimelineUi { duration_frame: -1, duration_ms: 0 }
 }
 
--- Command::is_enabled for the timeline's commands (anim_commands.rs): has_frames for the
--- ones that need more than one frame, has_document for the rest.
-task command_enabled(ed: int, id: word) -> bool {
-    pilot d = ed_document(ed)
-    if d == 0 { give back false }
-    if id == "frame.new" or id == "frame.duplicate" or id == "tag.new" { give back true }
-    give back sprite_frame_count(doc_sprite(d)) > 1
-}
-
-task command_button(u: Ui, ed: int, id: word, text: word) -> void {
-    button_enabled(u, button_small(button_new(wt(text))), command_enabled(ed, id))
+-- A small button for a registered command: enabled when the command is, runs it on a click.
+task command_button(u: Ui, reg: int, st: AppState, id: word, text: word) -> void {
+    if reg_get(reg, id) == 0 { give back }
+    if button_enabled(u, button_small(button_new(wt(text))), cmd_is_enabled(reg, st, id)).clicked { cmd_run0(reg, st, id) }
 }
 
 -- The row of buttons and settings above the grid.
-task controls(u: Ui, ed: int, st: AppState, me: TimelineUi) -> void {
+task controls(u: Ui, reg: int, ed: int, st: AppState, me: TimelineUi) -> void {
     pilot d = ed_document(ed)
     pilot s = doc_sprite(d)
     pilot frame = doc_active_frame(d)
@@ -65,23 +60,23 @@ task controls(u: Ui, ed: int, st: AppState, me: TimelineUi) -> void {
     hs.item_y = 4.0
     pilot mut play = "Play"
     if st.playing { play = "Stop" }
-    command_button(h, ed, "frame.first", "|<")
-    command_button(h, ed, "frame.previous", "<")
-    command_button(h, ed, "playback.toggle", play)
-    command_button(h, ed, "frame.next", ">")
-    command_button(h, ed, "frame.last", ">|")
+    command_button(h, reg, st, "frame.first", "|<")
+    command_button(h, reg, st, "frame.previous", "<")
+    command_button(h, reg, st, "playback.toggle", play)
+    command_button(h, reg, st, "frame.next", ">")
+    command_button(h, reg, st, "frame.last", ">|")
     -- Which frames Play goes through.
     pilot mut shown = "All frames"
     pilot tags = sprite_tags(s)
     if st.play_tag >= 0 and st.play_tag < hp_len(tags) { shown = tag_name(hp_get(tags, st.play_tag)) }
     combo_box(h, id_word("play_tag"), wt(shown), 96.0)
     ui_separator(h)
-    command_button(h, ed, "frame.new", "+ Frame")
-    command_button(h, ed, "frame.duplicate", "Duplicate")
-    command_button(h, ed, "frame.delete", "Delete")
-    command_button(h, ed, "cel.link", "Link")
-    command_button(h, ed, "cel.unlink", "Unlink")
-    command_button(h, ed, "tag.new", "Tag…")
+    command_button(h, reg, st, "frame.new", "+ Frame")
+    command_button(h, reg, st, "frame.duplicate", "Duplicate")
+    command_button(h, reg, st, "frame.delete", "Delete")
+    command_button(h, reg, st, "cel.link", "Link")
+    command_button(h, reg, st, "cel.unlink", "Unlink")
+    command_button(h, reg, st, "tag.new", "Tag…")
     ui_separator(h)
     pilot mut ms = stored_ms
     if me.duration_frame == frame { ms = me.duration_ms }
@@ -195,13 +190,13 @@ task grid(u: Ui, ed: int, st: AppState) -> void {
 }
 
 -- timeline.rs show.
-task timeline(u: Ui, ed: int, st: AppState, me: TimelineUi) -> void {
+task timeline(u: Ui, reg: int, ed: int, st: AppState, me: TimelineUi) -> void {
     if ed_document(ed) == 0 {
         me.duration_frame = -1
         label(u, wt_weak(rich("No sprite open")))
         give back
     }
-    controls(u, ed, st, me)
+    controls(u, reg, ed, st, me)
     ui_add_space(u, 2.0)
     grid(u, ed, st)
 }

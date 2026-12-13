@@ -26,6 +26,7 @@ use self::combo_box::{combo_box}
 use self::drag_value::{dv_int, dv_show}
 use self::document::{doc_sprite}
 use self::appstate::{AppState}
+use self::commands::{cmd_run0}
 
 -- panels.rs no_sprite.
 task no_sprite(u: Ui) -> void {
@@ -42,11 +43,8 @@ task selectable_label(u: Ui, selected: bool, text: word) -> Response {
     give back button_ui(u, b)
 }
 
--- The clicked tool's id, or "" (the app runs tool.<id>).
-pilot mut tools_clicked = ""
-
-task tools(u: Ui, ed: int) -> void {
-    tools_clicked = ""
+-- panels.rs tools: a row per tool; a click runs tool.<id>.
+task tools(u: Ui, reg: int, st: AppState, ed: int) -> void {
     pilot active = ed_active_tool(ed)
     pilot l = ui_with_layout_begin(u, layout_top_down_justified(ALIGN_MIN))
     -- Compact rows: the whole list should fit without scrolling in the default layout.
@@ -57,7 +55,7 @@ task tools(u: Ui, ed: int) -> void {
     s.button_pad_y = 2.0
     for each i in 0..ed_tool_count(ed) {
         pilot id = ed_tool_id(ed, i)
-        if selectable_label(l, active == id, ed_tool_name(ed, i)).clicked { tools_clicked = id }
+        if selectable_label(l, active == id, ed_tool_name(ed, i)).clicked { cmd_run0(reg, st, "tool." + id) }
     }
     ui_scope_end(u, l)
 }
