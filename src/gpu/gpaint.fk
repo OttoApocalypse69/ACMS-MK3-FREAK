@@ -14,9 +14,9 @@ use std::ffi
 use self::gl::{GL_TRIANGLES, GL_COLOR_BUFFER_BIT, GL_BLEND, GL_SCISSOR_TEST, GL_DEPTH_TEST, GL_CULL_FACE, GL_LIGHTING, GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_PROJECTION, GL_MODELVIEW, GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER, GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_NEAREST, GL_LINEAR, GL_REPEAT, GL_CLAMP_TO_EDGE, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE, GL_UNPACK_ALIGNMENT, GL_PACK_ALIGNMENT, GL_RGBA, GL_RGBA8, GL_UNSIGNED_BYTE, GL_UNSIGNED_INT, GL_FLOAT, GL_VERTEX_ARRAY, GL_COLOR_ARRAY, GL_TEXTURE_COORD_ARRAY, glViewport, glClearColor, glClear, glEnable, glDisable, glBlendFunc, glScissor, glMatrixMode, glLoadIdentity, glOrtho, glGenTextures, glDeleteTextures, glBindTexture, glTexParameteri, glTexEnvi, glPixelStorei, glTexImage2D, glEnableClientState, glVertexPointer, glTexCoordPointer, glColorPointer, glDrawElements, glReadPixels, glFinish}
 use self::mesh::{TEX_FONT, ms_x, ms_y, ms_u, ms_v, ms_c, ms_i, pr_x0, pr_y0, pr_x1, pr_y1, pr_tex, pr_v0, pr_i0, pr_count, pr_index_end}
 use self::fmath::{f32r, fround}
-use self::atlas::{at_w, at_h, at_get, at_disc_count, at_disc_r, at_disc_w, at_disc_u0, at_disc_v0, at_disc_u1, at_disc_v1}
+use self::atlas::{at_w, at_h, at_get, at_dirty_x0, at_clear_dirty, at_disc_count, at_disc_r, at_disc_w, at_disc_u0, at_disc_v0, at_disc_u1, at_disc_v1}
 use self::tess::{ts_begin, ts_add_disc, tessellate_shapes}
-use self::textures::{tx_ids, tx_imgs, tx_linear, tx_repeat}
+use self::textures::{tx_ids, tx_imgs, tx_linear, tx_repeat, tx_gen}
 use self::ecolor::{color32_from_rgba_unmultiplied}
 use self::image::{img_get}
 
@@ -72,8 +72,13 @@ task gp_bytes(c: int) -> int {
     give back ((c & 255) << 24) | (((c >> 8) & 255) << 16) | (((c >> 16) & 255) << 8) | ((c >> 24) & 255)
 }
 
--- Uploads the font atlas and every user texture (premultiplied, like the rasterizer).
-task gp_upload_textures() -> void {
+-- The font atlas as uploaded (size; 0 = not yet) and each user texture's generation.
+pilot mut gp_font_w = 0
+pilot mut gp_font_h = 0
+pilot mut gp_up_id: List<int> = []
+pilot mut gp_up_gen: List<int> = []
+
+task gp_upload_font() -> void {
     pilot font = ffi::alloc(at_w * at_h * 4)
     for each y in 0..at_h {
         pilot row = font + y * at_w * 4
@@ -81,19 +86,61 @@ task gp_upload_textures() -> void {
     }
     gp_texture(TEX_FONT, at_w, at_h, true, false, font)
     ffi::free(font)
+    gp_font_w = at_w
+    gp_font_h = at_h
+    at_clear_dirty()
+}
+
+-- User texture t (index into tx_*), premultiplied like the rasterizer.
+task gp_upload_user(t: int) -> void {
+    pilot img = tx_imgs[t]
+    pilot px = ffi::alloc(img.w * img.h * 4 + 4)
+    for each y in 0..img.h {
+        pilot row = px + y * img.w * 4
+        for each x in 0..img.w {
+            pilot c = img_get(img, x, y)
+            ffi::write_u32(row + x * 4, gp_bytes(color32_from_rgba_unmultiplied((c >> 24) & 255, (c >> 16) & 255, (c >> 8) & 255, c & 255)))
+        }
+    }
+    gp_texture(tx_ids[t], img.w, img.h, tx_linear[t], tx_repeat[t], px)
+    ffi::free(px)
+}
+
+-- Uploads the font atlas and every user texture.
+task gp_upload_textures() -> void {
+    gp_upload_font()
+    gp_up_id.clear()
+    gp_up_gen.clear()
     for each t in 0..tx_ids.length() {
         if tx_ids[t] >= 0 {
-            pilot img = tx_imgs[t]
-            pilot px = ffi::alloc(img.w * img.h * 4 + 4)
-            for each y in 0..img.h {
-                pilot row = px + y * img.w * 4
-                for each x in 0..img.w {
-                    pilot c = img_get(img, x, y)
-                    ffi::write_u32(row + x * 4, gp_bytes(color32_from_rgba_unmultiplied((c >> 24) & 255, (c >> 16) & 255, (c >> 8) & 255, c & 255)))
+            gp_upload_user(t)
+            gp_up_id.push(tx_ids[t])
+            gp_up_gen.push(tx_gen[t])
+        }
+    }
+}
+
+-- Uploads only what changed since the last upload (egui's TexturesDelta): the atlas when
+-- it grew or got new glyphs, user textures that are new or were set again.
+task gp_sync_textures() -> void {
+    if gp_font_w != at_w or gp_font_h != at_h or at_dirty_x0 >= 0 { gp_upload_font() }
+    for each t in 0..tx_ids.length() {
+        pilot id = tx_ids[t]
+        if id >= 0 {
+            pilot mut k = -1
+            for each u in 0..gp_up_id.length() {
+                if gp_up_id[u] == id { k = u }
+            }
+            if k < 0 {
+                gp_upload_user(t)
+                gp_up_id.push(id)
+                gp_up_gen.push(tx_gen[t])
+            } else {
+                if gp_up_gen[k] != tx_gen[t] {
+                    gp_upload_user(t)
+                    gp_up_gen[k] = tx_gen[t]
                 }
             }
-            gp_texture(tx_ids[t], img.w, img.h, tx_linear[t], tx_repeat[t], px)
-            ffi::free(px)
         }
     }
 }

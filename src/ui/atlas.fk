@@ -73,6 +73,11 @@ task at_get(x: int, y: int) -> int {
     give back at_px[y * at_w + x]
 }
 
+-- The dirty region was uploaded (TexturesDelta taken).
+task at_clear_dirty() -> void {
+    at_dirty_x0 = -1
+}
+
 task at_mark_dirty(x0: int, y0: int, x1: int, y1: int) -> void {
     if at_dirty_x0 < 0 {
         at_dirty_x0 = x0

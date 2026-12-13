@@ -14,6 +14,8 @@ pilot mut tx_ids: List<int> = []
 pilot mut tx_imgs: List<Image> = []
 pilot mut tx_linear: List<bool> = []
 pilot mut tx_repeat: List<bool> = []
+-- Bumped whenever a texture's pixels change, so a painter knows to upload it again.
+pilot mut tx_gen: List<int> = []
 
 -- Forgets every texture (a new Context).
 task tx_reset() -> void {
@@ -23,6 +25,7 @@ task tx_reset() -> void {
     tx_imgs.clear()
     tx_linear.clear()
     tx_repeat.clear()
+    tx_gen.clear()
 }
 
 -- Context::load_texture: a new texture showing a copy of img. linear: smoothed when
@@ -34,6 +37,7 @@ task tx_load(img: Image, linear: bool, wrap: bool) -> int {
     tx_imgs.push(img_clone(img))
     tx_linear.push(linear)
     tx_repeat.push(wrap)
+    tx_gen.push(1)
     give back id
 }
 
@@ -50,6 +54,7 @@ task tx_set(id: int, img: Image) -> void {
     if k < 0 { give back }
     img_free(tx_imgs[k])
     tx_imgs[k] = img_clone(img)
+    tx_gen[k] = tx_gen[k] + 1
 }
 
 -- Context::forget_image.
