@@ -3,22 +3,26 @@
 -- Each panel draws into the Ui egui_dock gives its tab. The editor is the core's (ed_*).
 -- Until the app's command registry is ported, panels change the editor directly where
 -- panels.rs runs a command (app_* seams below).
-use self::heap::{hp_get, hp_set, hp_len, hp_free}
+use self::heap::{hp_get, hp_set, hp_len, hp_free, hp_find}
 use self::stroke::{Brush, BRUSH_ROUND, BRUSH_SQUARE, MAX_BRUSH_SIZE, brush_new, brush_is_custom}
 use self::tool::{OPT_INK, OPT_PIXEL_PERFECT, OPT_SHAPE_FILLED, OPT_FILL_CONTIGUOUS, OPT_TOLERANCE, OPT_GRADIENT_DITHER, OPT_TILE, OPT_TILE_AUTO, OPTION_BRUSH, OPTION_INK, OPTION_PIXEL_PERFECT, OPTION_SHAPE_FILL, OPTION_SIMILARITY, OPTION_GRADIENT, OPTION_TILES, OPTION_SLICES, OPTION_SELECTION_MODE, INK_KIND_COUNT, INK_KIND_SHADE, ink_kind_name}
 use self::slider::{Slider, sl_int, sl_show}
 use self::color::{color_to_hex, color_from_hex}
 use self::editor::{ed_primary, ed_secondary, ed_set_primary, ed_set_secondary, ed_swap_colors, ed_tool_count, ed_tool_id, ed_tool_name, ed_active_tool, ed_document, ed_tool_options, ed_options, ed_brush, ed_set_brush}
 use self::emath::{ERect, height, intersect, ALIGN_MIN, ALIGN_CENTER}
-use self::fmath::{fmul, fsub, fclamp}
-use self::style::{Style, TS_MONOSPACE, WRAP_TRUNCATE, tokens}
+use self::fmath::{fadd, fmul, fsub, fclamp}
+use self::style::{Style, TS_MONOSPACE, WRAP_TRUNCATE, tokens, strong_text_color}
 use self::context::{SENSE_CLICK, SENSE_DRAG}
-use self::shapes::{SK_INSIDE}
-use self::ui::{Ui, Response, ui_horizontal_begin, ui_scope_begin, ui_scope_end, ui_style_mut, ui_available_width, ui_available_rect_before_wrap, ui_allocate_exact_size, ae_rect, painter_with_clip, painter_rect_filled, painter_rect_stroke, ub_new, ub_max_rect, ui_with_layout_begin, layout_top_down, layout_top_down_justified, ui_add_space, ui_horizontal_wrapped_begin}
-use self::widgets::{WText, rich, wt_weak, label, ui_label, checkbox, ui_button, ui_heading, button_new, button_selected, button_frame, button_ui, Button}
+use self::shapes::{SK_INSIDE, SK_MIDDLE}
+use self::ui::{Ui, Response, ui_horizontal_begin, ui_scope_begin, ui_scope_end, ui_style_mut, ui_available_width, ui_available_rect_before_wrap, ui_allocate_exact_size, ae_rect, painter_with_clip, painter_rect_filled, painter_rect_stroke, ub_new, ub_max_rect, ui_with_layout_begin, layout_top_down, layout_top_down_justified, ui_add_space, ui_horizontal_wrapped_begin, painter_path}
+use self::widgets::{WText, rich, wt_weak, label, ui_label, checkbox, ui_button, ui_heading, button_new, button_selected, button_frame, button_ui, button_small, button_enabled, wt, Button}
 use self::text_edit::{te_singleline, te_font, te_desired_width, te_show}
-use self::ecolor::{Hsva, hsva_from_srgba_unmultiplied, hsva_to_srgba_unmultiplied}
-use self::color_picker::{color_picker_hsva_2d, ALPHA_ONLY_BLEND}
+use self::ecolor::{Hsva, hsva_from_srgba_unmultiplied, hsva_to_srgba_unmultiplied, color32_from_rgba_unmultiplied}
+use self::color_picker::{color_picker_hsva_2d, show_color_at, ALPHA_ONLY_BLEND}
+use self::palette::{pal_len, pal_color, pal_ramp_count, pal_ramp}
+use self::sprite::{sprite_palette}
+use self::document::{doc_sprite}
+use self::appstate::{AppFlags}
 
 -- panels.rs no_sprite.
 task no_sprite(u: Ui) -> void {
@@ -186,10 +190,15 @@ task app_set_colour(ed: int, slot: int, c: int) -> void {
 }
 
 -- panels.rs swatch (opaque colours only so far: the checkers of translucent ones TODO).
+-- An acms colour (0xRRGGBBAA, not premultiplied) as egui's Color32.
+task color32(c: int) -> int {
+    give back color32_from_rgba_unmultiplied((c >> 24) & 255, (c >> 16) & 255, (c >> 8) & 255, c & 255)
+}
+
 task swatch(u: Ui, color: int, w: num, h: num, ring: bool) -> Response {
     pilot resp = ui_allocate_exact_size(u, w, h, SENSE_CLICK | SENSE_DRAG)
     pilot r = ae_rect
-    painter_rect_filled(u.painter, r, 0, color)
+    show_color_at(u.painter, color32(color), r)
     if ring {
         painter_rect_stroke(u.painter, r, 2, 2.0, u.style.selection_stroke_c, SK_INSIDE)
     } else {
@@ -253,4 +262,71 @@ task canvas_empty(u: Ui, theme: int) -> void {
     label(v, wt_weak(rich("A file dropped on the window is opened")))
     ui_scope_end(sc, v)
     ui_scope_end(u, sc)
+}
+
+-- ---------------------------------------------------------------------------
+-- Palette.
+
+-- A corner mark on a swatch of a colour in use: a triangle from (x, y), `toward` long.
+task swatch_corner(u: Ui, x: num, y: num, toward: num) -> void {
+    pilot mut pts: List<num> = []
+    pts.push(x)
+    pts.push(y)
+    pts.push(fadd(x, toward))
+    pts.push(y)
+    pts.push(x)
+    pts.push(fadd(y, toward))
+    painter_path(u.painter, pts, true, strong_text_color(u.style), 0.0, 0, SK_MIDDLE)
+}
+
+task palette_button(u: Ui, text: word, enabled: bool) -> Response {
+    give back button_enabled(u, button_small(button_new(wt(text))), enabled)
+}
+
+-- panels.rs palette: the buttons, the swatches and the ramps. Picking, dragging and the
+-- buttons' commands come with input.
+task palette_panel(u: Ui, ed: int, st: AppFlags) -> void {
+    pilot d = ed_document(ed)
+    if d == 0 {
+        no_sprite(u)
+        give back
+    }
+    pilot pal = sprite_palette(doc_sprite(d))
+    pilot primary = ed_primary(ed)
+    pilot secondary = ed_secondary(ed)
+    pilot selected_any = hp_len(st.swatch_selection) > 0
+    pilot h = ui_horizontal_wrapped_begin(u)
+    pilot hs = ui_style_mut(h)
+    hs.item_x = 4.0
+    hs.item_y = 4.0
+    palette_button(h, "+", true)
+    palette_button(h, "−", selected_any)
+    palette_button(h, "Ramp", selected_any)
+    palette_button(h, "Generate…", true)
+    ui_scope_end(u, h)
+    pilot g = ui_horizontal_wrapped_begin(u)
+    pilot gs = ui_style_mut(g)
+    gs.item_x = 3.0
+    gs.item_y = 3.0
+    for each i in 0..pal_len(pal) {
+        pilot c = pal_color(pal, i)
+        pilot resp = swatch(g, c, 20.0, 20.0, hp_find(st.swatch_selection, i) >= 0)
+        if c == primary { swatch_corner(g, resp.rect.x0, resp.rect.y0, 7.0) }
+        if c == secondary { swatch_corner(g, resp.rect.x1, resp.rect.y1, -7.0) }
+    }
+    ui_scope_end(u, g)
+    if pal_ramp_count(pal) == 0 { give back }
+    ui_add_space(u, 4.0)
+    label(u, wt_weak(rich("Ramps")))
+    for each k in 0..pal_ramp_count(pal) {
+        pilot ramp = pal_ramp(pal, k)
+        pilot rh = ui_horizontal_begin(u)
+        pilot rs = ui_style_mut(rh)
+        rs.item_x = 1.0
+        rs.item_y = 0.0
+        for each j in 0..hp_len(ramp) { swatch(rh, hp_get(ramp, j), 14.0, 16.0, false) }
+        ui_add_space(rh, 4.0)
+        button_ui(rh, button_small(button_new(wt("×"))))
+        ui_scope_end(u, rh)
+    }
 }

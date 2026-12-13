@@ -9,6 +9,7 @@
 -- for every frame; the onion skin (acms-core OnionSkin); cel_range: the cels selected in the
 -- timeline, layer -1 for none.
 use self::fmath::{f32r, fmul}
+use self::heap::{hp_new}
 
 -- Screen pixels per sprite pixel (state.rs ZOOM_LEVELS): whole numbers when zoomed in, so
 -- every sprite pixel is the same size on screen; simple fractions when zoomed out.
@@ -28,6 +29,9 @@ shape AppFlags {
     range_layer: int
     range_anchor: int
     range_extent: int
+    -- The palette positions selected in the Palette panel, in the order they were picked
+    -- (a heap vector).
+    swatch_selection: int
     -- ViewState: the zoom level (an index into ZOOM_LEVELS), the offset of the sprite's
     -- centre from the viewport's in physical pixels, the pixel grid, the canvas size as of
     -- the last frame (physical pixels) and whether the canvas should zoom to fit.
@@ -41,7 +45,7 @@ shape AppFlags {
 }
 
 task app_state_new() -> AppFlags {
-    give back AppFlags { playing: false, play_tag: -1, onion_enabled: false, onion_before: 1, onion_after: 1, onion_opacity: 96, onion_tint: true, range_layer: -1, range_anchor: 0, range_extent: 0, zoom_index: ZOOM_100, pan_x: 0.0, pan_y: 0.0, show_grid: true, viewport_w: 0.0, viewport_h: 0.0, fit_pending: false }
+    give back AppFlags { playing: false, play_tag: -1, onion_enabled: false, onion_before: 1, onion_after: 1, onion_opacity: 96, onion_tint: true, range_layer: -1, range_anchor: 0, range_extent: 0, swatch_selection: hp_new(0, 0), zoom_index: ZOOM_100, pan_x: 0.0, pan_y: 0.0, show_grid: true, viewport_w: 0.0, viewport_h: 0.0, fit_pending: false }
 }
 
 -- CelRange::contains.

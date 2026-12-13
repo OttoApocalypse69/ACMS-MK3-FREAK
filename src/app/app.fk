@@ -24,7 +24,7 @@ use self::appstate::{AppFlags, app_state_new}
 use self::timeline::{TimelineUi, timeline_ui_new, timeline}
 use self::canvas::{CanvasView, canvas_view_new, canvas}
 use self::appstate::{view_zoom}
-use self::panels::{ColourUi, colour_ui_new, no_sprite, tools, tool_options, colour, canvas_empty}
+use self::panels::{ColourUi, colour_ui_new, palette_panel, no_sprite, tools, tool_options, colour, canvas_empty}
 
 -- The panels (acms-app Panel, in its order).
 pilot P_CANVAS = 0
@@ -176,7 +176,8 @@ task app_frame(time: num) -> void {
         if tab == P_CANVAS {
             if has_doc { canvas(dock_tab_ui(), app_ed, app_flags, app_theme, app_canvas, document_titles()) } else { canvas_empty(dock_tab_ui(), app_theme) }
         }
-        if tab == P_PALETTE or tab == P_LAYERS or tab == P_HISTORY { no_sprite(dock_tab_ui()) }
+        if tab == P_PALETTE { palette_panel(dock_tab_ui(), app_ed, app_flags) }
+        if tab == P_LAYERS or tab == P_HISTORY { no_sprite(dock_tab_ui()) }
         if tab == P_TOOLS { tools(dock_tab_ui(), app_ed) }
         if tab == P_TOOL_OPTIONS { tool_options(dock_tab_ui(), app_ed) }
         dock_leaf_end(du)
