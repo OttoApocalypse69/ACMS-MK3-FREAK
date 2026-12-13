@@ -1,0 +1,411 @@
+-- acms::editor: the editing state that is not part of a sprite itself: which documents
+-- are open, the colours and brush in use, the tools and which one is active. Port of
+-- acms-core/src/editor.rs.
+--
+-- This is the document-related half of what commands act on; the app adds its own UI
+-- state around it. An editor is a heap record (ED_* slots). Documents are known by ids
+-- (1, 2, ...) that are never reused.
+use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_free, hp_remove, hp_with_capacity, hp_release}
+use self::geom::{Rect, rect_empty}
+use self::image::{Image, img_none, img_free}
+use self::selection::{Mask}
+use self::pattern::{Pattern}
+use self::sprite::{SE_NOT_A_TILEMAP, SE_STAMP_MODE, sp_fail, sprite_check_drawable, sprite_tileset_of}
+use self::document::{doc_free, doc_sprite, doc_active_layer, doc_active_frame, doc_take_damage}
+use self::stroke::{Brush}
+use self::edit::{Clip, clip_none}
+use self::tool::{PointerEvent, OPT_TILE_AUTO, ctx_new, ctx_free, ctx_set_doc, ctx_primary, ctx_secondary, ctx_set_primary, ctx_set_secondary, ctx_brush, ctx_set_brush, ctx_options}
+use self::tools::{TOOL_PENCIL, TOOL_BUILT_IN, TOOL_TILE_STAMP, tool_new, tool_free, tool_kind, tool_id, tool_name, tool_paints, tool_cursor_hint, tool_options, tool_outline, tool_overlay, tool_pointer_down, tool_pointer_move, tool_pointer_up, tool_cancel}
+
+pilot ED_DOCS = 0
+pilot ED_IDS = 1
+-- Index into the documents of the one being edited.
+pilot ED_ACTIVE = 2
+pilot ED_NEXT_ID = 3
+-- Goes up every time a different document becomes the active one, so views can tell that
+-- everything they cached about the old one is stale.
+pilot ED_GENERATION = 4
+-- The tool context: colours, brush and options.
+pilot ED_CTX = 5
+-- What Copy and Cut took, shared by all open documents (px 0 for nothing).
+pilot ED_CLIP_PX = 6
+pilot ED_CLIP_W = 7
+pilot ED_CLIP_H = 8
+pilot ED_CLIP_X = 9
+pilot ED_CLIP_Y = 10
+-- The dither pattern the user made last, kept while a built-in one is in use (kind -1
+-- for none).
+pilot ED_PATTERN_KIND = 11
+pilot ED_PATTERN_V = 12
+pilot ED_PATTERN_W = 13
+pilot ED_PATTERN_H = 14
+-- The tool registry, the active tool's index, and whether it is in the middle of a
+-- pointer interaction.
+pilot ED_TOOLS = 15
+pilot ED_ACTIVE_TOOL = 16
+pilot ED_INTERACTING = 17
+pilot ED_SIZE = 18
+
+-- An editor with the built-in tools and no document.
+task ed_new() -> int {
+    pilot ed = hp_new(ED_SIZE, 0)
+    hp_set(ed, ED_DOCS, hp_with_capacity(4))
+    hp_set(ed, ED_IDS, hp_with_capacity(4))
+    hp_set(ed, ED_NEXT_ID, 1)
+    hp_set(ed, ED_CTX, ctx_new())
+    hp_set(ed, ED_PATTERN_KIND, -1)
+    pilot tools = hp_with_capacity(TOOL_BUILT_IN + 4)
+    for each k in 0..TOOL_BUILT_IN { hp_push(tools, tool_new(k)) }
+    hp_set(ed, ED_TOOLS, tools)
+    give back ed
+}
+
+-- The tool context the editor's tools work with (colours, brush, options).
+task ed_ctx(ed: int) -> int {
+    give back hp_get(ed, ED_CTX)
+}
+
+task ed_primary(ed: int) -> int {
+    give back ctx_primary(ed_ctx(ed))
+}
+
+task ed_secondary(ed: int) -> int {
+    give back ctx_secondary(ed_ctx(ed))
+}
+
+task ed_set_primary(ed: int, c: int) -> void {
+    ctx_set_primary(ed_ctx(ed), c)
+}
+
+task ed_set_secondary(ed: int, c: int) -> void {
+    ctx_set_secondary(ed_ctx(ed), c)
+}
+
+task ed_swap_colors(ed: int) -> void {
+    pilot p = ed_primary(ed)
+    ed_set_primary(ed, ed_secondary(ed))
+    ed_set_secondary(ed, p)
+}
+
+-- The brush in use (owned by the editor: brush_clone it to keep it).
+task ed_brush(ed: int) -> Brush {
+    give back ctx_brush(ed_ctx(ed))
+}
+
+-- Changes the brush, taking `b` over.
+task ed_set_brush(ed: int, b: Brush) -> void {
+    ctx_set_brush(ed_ctx(ed), b)
+}
+
+-- The tool options record (OPT_* slots in tool.fk), owned by the editor.
+task ed_options(ed: int) -> int {
+    give back ctx_options(ed_ctx(ed))
+}
+
+-- What Copy and Cut took (owned by the editor), or the none clip.
+task ed_clipboard(ed: int) -> Clip {
+    pilot img = Image { w: hp_get(ed, ED_CLIP_W), h: hp_get(ed, ED_CLIP_H), px: hp_get(ed, ED_CLIP_PX) }
+    give back Clip { image: img, x: hp_get(ed, ED_CLIP_X), y: hp_get(ed, ED_CLIP_Y) }
+}
+
+-- Replaces the clipboard, taking the clip over (the none clip empties it).
+task ed_set_clipboard(ed: int, c: Clip) -> void {
+    img_free(ed_clipboard(ed).image)
+    hp_set(ed, ED_CLIP_PX, c.image.px)
+    hp_set(ed, ED_CLIP_W, c.image.w)
+    hp_set(ed, ED_CLIP_H, c.image.h)
+    hp_set(ed, ED_CLIP_X, c.x)
+    hp_set(ed, ED_CLIP_Y, c.y)
+}
+
+-- The dither pattern the user made last (kind -1 when there is none). Shared with the
+-- editor.
+task ed_custom_pattern(ed: int) -> Pattern {
+    pilot tile = Mask { w: hp_get(ed, ED_PATTERN_W), h: hp_get(ed, ED_PATTERN_H), v: hp_get(ed, ED_PATTERN_V) }
+    give back Pattern { kind: hp_get(ed, ED_PATTERN_KIND), tile: tile }
+}
+
+-- Keeps a pattern the user made, taking over one share of its tile.
+task ed_set_custom_pattern(ed: int, p: Pattern) -> void {
+    hp_release(hp_get(ed, ED_PATTERN_V))
+    hp_set(ed, ED_PATTERN_KIND, p.kind)
+    hp_set(ed, ED_PATTERN_V, p.tile.v)
+    hp_set(ed, ED_PATTERN_W, p.tile.w)
+    hp_set(ed, ED_PATTERN_H, p.tile.h)
+}
+
+------------------------------------------------------------------------------------------
+-- Documents.
+
+-- The document being edited, or 0.
+task ed_document(ed: int) -> int {
+    pilot docs = hp_get(ed, ED_DOCS)
+    pilot i = hp_get(ed, ED_ACTIVE)
+    if i < 0 or i >= hp_len(docs) { give back 0 }
+    give back hp_get(docs, i)
+}
+
+-- The document being edited, for running transactions, undo and redo on it. Abandons a
+-- stroke in progress first.
+task ed_document_mut(ed: int) -> int {
+    ed_cancel_interaction(ed)
+    give back ed_document(ed)
+}
+
+-- The id of the document being edited, or 0.
+task ed_active_document(ed: int) -> int {
+    pilot ids = hp_get(ed, ED_IDS)
+    pilot i = hp_get(ed, ED_ACTIVE)
+    if i < 0 or i >= hp_len(ids) { give back 0 }
+    give back hp_get(ids, i)
+}
+
+-- How many documents are open, and the id and document of each, in tab order.
+task ed_document_count(ed: int) -> int {
+    give back hp_len(hp_get(ed, ED_DOCS))
+}
+
+task ed_document_id_at(ed: int, i: int) -> int {
+    give back hp_get(hp_get(ed, ED_IDS), i)
+}
+
+task ed_document_at(ed: int, i: int) -> int {
+    give back hp_get(hp_get(ed, ED_DOCS), i)
+}
+
+task ed_index_of(ed: int, id: int) -> int {
+    pilot ids = hp_get(ed, ED_IDS)
+    for each i in 0..hp_len(ids) {
+        if hp_get(ids, i) == id { give back i }
+    }
+    give back -1
+}
+
+-- An open document by id, or 0. Unlike ed_document_mut this leaves a stroke in progress
+-- alone: a tool that draws through transactions of its own, as script tools do, changes
+-- the document mid-stroke.
+task ed_document_by_id(ed: int, id: int) -> int {
+    pilot i = ed_index_of(ed, id)
+    if i < 0 { give back 0 }
+    give back hp_get(hp_get(ed, ED_DOCS), i)
+}
+
+-- Opens a document (taken over) in a new tab and makes it the one being edited.
+task ed_add_document(ed: int, d: int) -> int {
+    ed_cancel_interaction(ed)
+    pilot id = hp_get(ed, ED_NEXT_ID)
+    hp_set(ed, ED_NEXT_ID, id + 1)
+    hp_push(hp_get(ed, ED_DOCS), d)
+    hp_push(hp_get(ed, ED_IDS), id)
+    hp_set(ed, ED_ACTIVE, hp_len(hp_get(ed, ED_DOCS)) - 1)
+    hp_set(ed, ED_GENERATION, hp_get(ed, ED_GENERATION) + 1)
+    give back id
+}
+
+-- Switches to another open document. false if it is not open.
+task ed_set_active_document(ed: int, id: int) -> bool {
+    pilot i = ed_index_of(ed, id)
+    if i < 0 { give back false }
+    if i != hp_get(ed, ED_ACTIVE) {
+        ed_cancel_interaction(ed)
+        hp_set(ed, ED_ACTIVE, i)
+        hp_set(ed, ED_GENERATION, hp_get(ed, ED_GENERATION) + 1)
+    }
+    give back true
+}
+
+-- Closes a document and hands it back (the caller frees it), or 0 if it is not open. The
+-- tab to its left becomes active if it was the active one.
+task ed_close_document(ed: int, id: int) -> int {
+    pilot i = ed_index_of(ed, id)
+    if i < 0 { give back 0 }
+    ed_cancel_interaction(ed)
+    pilot d = hp_remove(hp_get(ed, ED_DOCS), i)
+    hp_remove(hp_get(ed, ED_IDS), i)
+    pilot active = hp_get(ed, ED_ACTIVE)
+    if active > i or active >= hp_len(hp_get(ed, ED_DOCS)) {
+        if active > 0 { hp_set(ed, ED_ACTIVE, active - 1) }
+    }
+    hp_set(ed, ED_GENERATION, hp_get(ed, ED_GENERATION) + 1)
+    give back d
+}
+
+-- Opens `d` in a new tab, or with 0 closes (and frees) the active one.
+task ed_set_document(ed: int, d: int) -> void {
+    if d > 0 {
+        ed_add_document(ed, d)
+        give back
+    }
+    pilot active = ed_active_document(ed)
+    if active > 0 {
+        doc_free(ed_close_document(ed, active))
+    }
+}
+
+task ed_generation(ed: int) -> int {
+    give back hp_get(ed, ED_GENERATION)
+}
+
+-- The canvas area that needs redrawing since the last call; empty if none does. Unlike
+-- ed_document_mut this leaves a stroke in progress alone.
+task ed_take_damage(ed: int) -> Rect {
+    pilot d = ed_document(ed)
+    if d == 0 { give back rect_empty() }
+    give back doc_take_damage(d)
+}
+
+------------------------------------------------------------------------------------------
+-- Tools.
+
+-- How many tools there are, and the id and name of each, in registration order.
+task ed_tool_count(ed: int) -> int {
+    give back hp_len(hp_get(ed, ED_TOOLS))
+}
+
+task ed_tool_at(ed: int, i: int) -> int {
+    give back hp_get(hp_get(ed, ED_TOOLS), i)
+}
+
+task ed_tool_id(ed: int, i: int) -> word {
+    give back tool_id(ed_tool_at(ed, i))
+}
+
+task ed_tool_name(ed: int, i: int) -> word {
+    give back tool_name(ed_tool_at(ed, i))
+}
+
+task ed_tool_index(ed: int, id: word) -> int {
+    pilot tools = hp_get(ed, ED_TOOLS)
+    for each i in 0..hp_len(tools) {
+        if tool_id(hp_get(tools, i)) == id { give back i }
+    }
+    give back -1
+}
+
+-- The active tool record.
+task ed_active_tool_record(ed: int) -> int {
+    give back ed_tool_at(ed, hp_get(ed, ED_ACTIVE_TOOL))
+}
+
+-- The id of the active tool.
+task ed_active_tool(ed: int) -> word {
+    give back tool_id(ed_active_tool_record(ed))
+}
+
+-- Adds a tool (taken over) after the others. false, adding nothing (and giving the tool
+-- back), if there is one with its id already.
+task ed_add_tool(ed: int, t: int) -> bool {
+    if ed_tool_index(ed, tool_id(t)) >= 0 {
+        tool_free(t)
+        give back false
+    }
+    hp_push(hp_get(ed, ED_TOOLS), t)
+    give back true
+}
+
+-- Takes a tool out again, abandoning its stroke if it was in one; the first tool takes
+-- over if it was the active one. false for an unknown id, and for the last tool there is.
+task ed_remove_tool(ed: int, id: word) -> bool {
+    pilot i = ed_tool_index(ed, id)
+    if i < 0 { give back false }
+    pilot tools = hp_get(ed, ED_TOOLS)
+    if hp_len(tools) == 1 { give back false }
+    if i == hp_get(ed, ED_ACTIVE_TOOL) {
+        ed_cancel_interaction(ed)
+        hp_set(ed, ED_ACTIVE_TOOL, 0)
+    }
+    tool_free(hp_remove(tools, i))
+    if hp_get(ed, ED_ACTIVE_TOOL) > i { hp_set(ed, ED_ACTIVE_TOOL, hp_get(ed, ED_ACTIVE_TOOL) - 1) }
+    give back true
+}
+
+-- Switches tool, abandoning any stroke in progress. false for an unknown id.
+task ed_set_active_tool(ed: int, id: word) -> bool {
+    pilot i = ed_tool_index(ed, id)
+    if i < 0 { give back false }
+    ed_cancel_interaction(ed)
+    hp_set(ed, ED_ACTIVE_TOOL, i)
+    give back true
+}
+
+-- Points the tool context at the document being edited; false without one.
+task ed_ready(ed: int) -> bool {
+    pilot d = ed_document(ed)
+    if d == 0 { give back false }
+    ctx_set_doc(ed_ctx(ed), d)
+    give back true
+}
+
+-- A button went down on the canvas.
+task ed_pointer_down(ed: int, e: PointerEvent) -> void {
+    if not ed_ready(ed) { give back }
+    hp_set(ed, ED_INTERACTING, 1)
+    tool_pointer_down(ed_active_tool_record(ed), ed_ctx(ed), e)
+}
+
+-- The pointer moved while the button is held.
+task ed_pointer_move(ed: int, e: PointerEvent) -> void {
+    if hp_get(ed, ED_INTERACTING) == 0 { give back }
+    if not ed_ready(ed) { give back }
+    tool_pointer_move(ed_active_tool_record(ed), ed_ctx(ed), e)
+}
+
+-- The button was released.
+task ed_pointer_up(ed: int, e: PointerEvent) -> void {
+    if hp_get(ed, ED_INTERACTING) == 0 { give back }
+    hp_set(ed, ED_INTERACTING, 0)
+    if not ed_ready(ed) { give back }
+    tool_pointer_up(ed_active_tool_record(ed), ed_ctx(ed), e)
+}
+
+-- Abandons the stroke (or other interaction) in progress, if any.
+task ed_cancel_interaction(ed: int) -> void {
+    if hp_get(ed, ED_INTERACTING) == 0 { give back }
+    hp_set(ed, ED_INTERACTING, 0)
+    if not ed_ready(ed) { give back }
+    tool_cancel(ed_active_tool_record(ed), ed_ctx(ed))
+}
+
+task ed_is_interacting(ed: int) -> bool {
+    give back hp_get(ed, ED_INTERACTING) != 0
+}
+
+-- Why the active tool has no effect right now, if that is the case: it paints, and the
+-- selected layer is a group, locked or hidden. The SE_* code (payload in sp_err_a), or 0
+-- when it works, and when no sprite is open.
+task ed_draw_block(ed: int) -> int {
+    pilot t = ed_active_tool_record(ed)
+    if not tool_paints(t) { give back 0 }
+    pilot d = ed_document(ed)
+    if d == 0 { give back 0 }
+    pilot s = doc_sprite(d)
+    pilot layer = doc_active_layer(d)
+    pilot code = sprite_check_drawable(s, layer, doc_active_frame(d))
+    if code != 0 { give back code }
+    -- Tilemaps take the tile stamp, and pixel tools only in auto mode; other layers take
+    -- everything but the tile stamp.
+    pilot on_tilemap = sprite_tileset_of(s, layer) != 0
+    pilot stamping = tool_kind(t) == TOOL_TILE_STAMP
+    if not on_tilemap and stamping { give back sp_fail(SE_NOT_A_TILEMAP, layer, 0) }
+    if on_tilemap and not stamping and hp_get(ed_options(ed), OPT_TILE_AUTO) == 0 { give back sp_fail(SE_STAMP_MODE, 0, 0) }
+    give back 0
+}
+
+-- The stroke being drawn right now, to be shown on top of the sprite; 0 for none.
+task ed_overlay(ed: int) -> int {
+    give back tool_overlay(ed_active_tool_record(ed))
+}
+
+task ed_cursor_hint(ed: int) -> int {
+    give back tool_cursor_hint(ed_active_tool_record(ed))
+}
+
+-- The settings the active tool uses: a vector of OPTION_* (the caller frees it).
+task ed_tool_options(ed: int) -> int {
+    give back tool_options(ed_active_tool_record(ed))
+}
+
+-- The shape the active tool is dragging out (see OUTLINE_*), or 0. The caller frees it.
+task ed_outline(ed: int) -> int {
+    give back tool_outline(ed_active_tool_record(ed))
+}
