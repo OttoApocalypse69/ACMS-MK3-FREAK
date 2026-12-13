@@ -1,0 +1,15 @@
+[package]
+name = "font-baker"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Bakes egui's default fonts (glyph rasters, metrics, advances, kerning) into data for the FREAK port."
+
+# Same versions as ACMS mk3 v0.4.2's Cargo.lock, so rasters and shaping match the Rust build.
+[dependencies]
+epaint = { version = "=0.36.2", default-features = true }
+epaint_default_fonts = "=0.36.2"
+skrifa = "=0.44.0"
+harfrust = "=0.12.0"
+
+[workspace]
