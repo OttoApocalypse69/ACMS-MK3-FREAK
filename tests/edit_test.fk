@@ -1,0 +1,345 @@
+-- Port of the tests in acms-core/src/edit.rs.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_free, hp_with_capacity}
+use self::geom::{Rect, rect, rect_text}
+use self::color::{COLOR_TRANSPARENT, COLOR_BLACK, rgb, rgba}
+use self::image::{Image, img_new, img_filled, img_free, img_get, img_set, img_equal}
+use self::selection::{mask_from_rect, mask_none, mask_bounds}
+use self::pattern::{pattern_picks_first}
+use self::layer::{slot, props_set_image, props_opacity, props_blend, props_alpha_lock}
+use self::palette::{pal_new, pal_from_colors, pal_push_ramp, pal_len, pal_color, pal_ramp_count, pal_ramp}
+use self::sprite::{SE_LAYER_LOCKED, SE_EMPTY_IMAGE, SE_EMPTY_PALETTE, sp_err_a, sprite_new, sprite_clone, sprite_equal, sprite_free, sprite_pixel, sprite_cel, sprite_cel_count, sprite_selection, sprite_has_selection, sprite_palette, cel_rect}
+use self::document::{doc_new, doc_sprite, doc_begin, doc_end, doc_undo, doc_redo, doc_history_len, doc_history_name, doc_layer_props, tx_update_layer, tx_add_layer, tx_set_pixels, tx_set_selection, tx_set_palette}
+use self::stroke::{Brush, brush_bounds_at, brush_footprint, brush_free}
+use self::line::{pts_len}
+use self::edit::{Clip, TRANSFORM_FLIP_HORIZONTAL, TRANSFORM_FLIP_VERTICAL, TRANSFORM_ROTATE_CLOCKWISE, TRANSFORM_ROTATE_ANTICLOCKWISE, TRANSFORM_SCALE, clip_is_none, clip_free, edit_copy, edit_clear, edit_paste, edit_transform, edit_replace_color, edit_reduce_to_palette, edit_brush_from_selection, edit_pattern_from_selection}
+
+pilot RED = 0xFF0000FF
+pilot BLUE = 0x0000FFFF
+pilot GREEN = 0x00FF00FF
+pilot L1 = 1
+
+task check_rect(label: word, want: Rect, actual: Rect) -> void {
+    test_assert_word(label, rect_text(want), rect_text(actual))
+}
+
+-- 8x8 with a red 4x2 bar at (1, 1) whose top-left pixel is blue.
+task document() -> int {
+    pilot d = doc_new(sprite_new(8, 8))
+    pilot bar = img_filled(4, 2, RED)
+    img_set(bar, 0, 0, BLUE)
+    doc_begin(d)
+    doc_end(d, "Paint", tx_set_pixels(d, L1, 0, rect(1, 1, 4, 2), bar))
+    img_free(bar)
+    give back d
+}
+
+task select(d: int, r: Rect) -> void {
+    doc_begin(d)
+    test_assert("select", doc_end(d, "Select", tx_set_selection(d, mask_from_rect(8, 8, r))) >= 0)
+}
+
+task px(d: int, x: int, y: int) -> int {
+    give back sprite_pixel(doc_sprite(d), L1, 0, x, y)
+}
+
+task selection_bounds(d: int) -> Rect {
+    give back mask_bounds(sprite_selection(doc_sprite(d)))
+}
+
+-- An edit is checked to be exactly one undo step that undoes and redoes cleanly: take a
+-- snapshot with step_begin, run the edit in doc_begin/doc_end, then step_end.
+task step_begin(d: int) -> int {
+    give back sprite_clone(doc_sprite(d))
+}
+
+task step_end(label: word, d: int, before: int, steps: int, outcome: int) -> void {
+    test_assert_int(label + " succeeds", 0, outcome)
+    pilot after = sprite_clone(doc_sprite(d))
+    test_assert_int(label + " one step", steps + 1, doc_history_len(d))
+    doc_undo(d)
+    test_assert(label + " undoes", sprite_equal(doc_sprite(d), before))
+    doc_redo(d)
+    test_assert(label + " redoes", sprite_equal(doc_sprite(d), after))
+    sprite_free(before)
+    sprite_free(after)
+}
+
+task flip(d: int, label: word, kind: int) -> void {
+    pilot before = step_begin(d)
+    pilot steps = doc_history_len(d)
+    doc_begin(d)
+    pilot outcome = doc_end(d, "Edit", edit_transform(d, L1, 0, kind, 0, 0))
+    step_end(label, d, before, steps, outcome)
+}
+
+task clear_step(d: int, label: word) -> void {
+    pilot before = step_begin(d)
+    pilot steps = doc_history_len(d)
+    doc_begin(d)
+    pilot outcome = doc_end(d, "Edit", edit_clear(d, L1, 0))
+    step_end(label, d, before, steps, outcome)
+}
+
+task copy_takes_the_selection_or_the_whole_layer() -> void {
+    pilot d = document()
+    pilot all = edit_copy(doc_sprite(d), L1, 0)
+    test_assert("all", all.x == 1 and all.y == 1)
+    test_assert("all size", all.image.w == 4 and all.image.h == 2)
+    clip_free(all)
+
+    -- A selection larger than the content is trimmed to what is visible in it.
+    select(d, rect(3, 0, 5, 8))
+    pilot part = edit_copy(doc_sprite(d), L1, 0)
+    test_assert("part origin", part.x == 3 and part.y == 1)
+    pilot red4 = img_filled(2, 2, RED)
+    test_assert("part pixels", img_equal(part.image, red4))
+    img_free(red4)
+    clip_free(part)
+
+    select(d, rect(6, 6, 2, 2))
+    test_assert("nothing", clip_is_none(edit_copy(doc_sprite(d), L1, 0)))
+}
+
+task clear_empties_only_the_selection() -> void {
+    pilot d = document()
+    select(d, rect(3, 0, 5, 8))
+    clear_step(d, "clear selection")
+    test_assert_int("kept", RED, px(d, 2, 1))
+    test_assert_int("cleared", COLOR_TRANSPARENT, px(d, 3, 1))
+
+    -- Without a selection the whole layer goes.
+    doc_begin(d)
+    doc_end(d, "Deselect", tx_set_selection(d, mask_none()))
+    clear_step(d, "clear all")
+    test_assert_int("no cels", 0, sprite_cel_count(doc_sprite(d)))
+}
+
+task paste_lands_where_it_came_from_and_selects_itself() -> void {
+    pilot d = document()
+    pilot clip = edit_copy(doc_sprite(d), L1, 0)
+    doc_begin(d)
+    doc_end(d, "Clear", edit_clear(d, L1, 0))
+
+    pilot before = step_begin(d)
+    pilot steps = doc_history_len(d)
+    doc_begin(d)
+    step_end("paste", d, before, steps, doc_end(d, "Edit", edit_paste(d, L1, 0, clip)))
+    test_assert("pixels back", px(d, 1, 1) == BLUE and px(d, 4, 2) == RED)
+    check_rect("selected", rect(1, 1, 4, 2), selection_bounds(d))
+
+    -- A clip from somewhere off this canvas is centred instead.
+    pilot far = Clip { image: clip.image, x: 50, y: 50 }
+    doc_begin(d)
+    doc_end(d, "Paste", edit_paste(d, L1, 0, far))
+    check_rect("centred", rect(2, 3, 4, 2), selection_bounds(d))
+    test_assert_int("centred pixel", BLUE, px(d, 2, 3))
+    clip_free(clip)
+}
+
+task pasting_keeps_what_shows_through_the_clip() -> void {
+    pilot d = document()
+    pilot img = img_new(2, 1)
+    img_set(img, 1, 0, BLUE)
+    pilot clip = Clip { image: img, x: 2, y: 2 }
+    doc_begin(d)
+    doc_end(d, "Paste", edit_paste(d, L1, 0, clip))
+    -- The clip's transparent pixel left the red one alone.
+    test_assert("shows through", px(d, 2, 2) == RED and px(d, 3, 2) == BLUE)
+    clip_free(clip)
+}
+
+task flipping_mirrors_within_the_region() -> void {
+    pilot d = document()
+    flip(d, "flip h", TRANSFORM_FLIP_HORIZONTAL)
+    test_assert("flipped h", px(d, 4, 1) == BLUE and px(d, 1, 1) == RED)
+    flip(d, "flip v", TRANSFORM_FLIP_VERTICAL)
+    test_assert("flipped v", px(d, 4, 2) == BLUE and px(d, 4, 1) == RED)
+    test_assert("no selection", not sprite_has_selection(doc_sprite(d)))
+
+    -- With a selection only that part flips, and the selection stays on it.
+    pilot d2 = document()
+    select(d2, rect(1, 1, 2, 2))
+    flip(d2, "flip part", TRANSFORM_FLIP_HORIZONTAL)
+    test_assert("part flipped", px(d2, 2, 1) == BLUE and px(d2, 1, 1) == RED and px(d2, 3, 1) == RED)
+    check_rect("selection stays", rect(1, 1, 2, 2), selection_bounds(d2))
+}
+
+task a_quarter_turn_swaps_the_sides_around_the_middle() -> void {
+    pilot d = document()
+    select(d, rect(1, 1, 4, 2))
+    flip(d, "clockwise", TRANSFORM_ROTATE_CLOCKWISE)
+    -- 4x2 at (1, 1) becomes 2x4 at (2, 0); the blue corner goes top-right.
+    pilot bounds = selection_bounds(d)
+    check_rect("turned", rect(2, 0, 2, 4), bounds)
+    check_rect("cel", bounds, cel_rect(sprite_cel(doc_sprite(d), L1, 0)))
+    test_assert("blue top right", px(d, 3, 0) == BLUE and px(d, 2, 0) == RED)
+
+    flip(d, "anticlockwise", TRANSFORM_ROTATE_ANTICLOCKWISE)
+    check_rect("back", rect(1, 1, 4, 2), cel_rect(sprite_cel(doc_sprite(d), L1, 0)))
+    test_assert_int("blue back", BLUE, px(d, 1, 1))
+}
+
+task scaling_the_selection_keeps_pixels_hard_edged() -> void {
+    pilot d = document()
+    select(d, rect(1, 1, 2, 2))
+    pilot before = step_begin(d)
+    pilot steps = doc_history_len(d)
+    doc_begin(d)
+    step_end("scale", d, before, steps, doc_end(d, "Edit", edit_transform(d, L1, 0, TRANSFORM_SCALE, 4, 4)))
+    -- The blue pixel became a 2x2 block; the selection grew with it.
+    test_assert("block", px(d, 1, 1) == BLUE and px(d, 2, 1) == BLUE and px(d, 1, 2) == BLUE and px(d, 2, 2) == BLUE)
+    test_assert_int("red", RED, px(d, 3, 1))
+    check_rect("grown", rect(1, 1, 4, 4), selection_bounds(d))
+}
+
+task lock(d: int, layer: int) -> int {
+    pilot p = doc_layer_props(d, layer)
+    props_set_image(p, props_opacity(p), props_blend(p), true, props_alpha_lock(p))
+    give back tx_update_layer(d, layer, p)
+}
+
+task edits_on_a_locked_layer_or_a_group_are_refused() -> void {
+    pilot d = document()
+    doc_begin(d)
+    doc_end(d, "Lock", lock(d, L1))
+    pilot before = sprite_clone(doc_sprite(d))
+    doc_begin(d)
+    test_assert_int("flip refused", 0 - SE_LAYER_LOCKED, doc_end(d, "Flip", edit_transform(d, L1, 0, TRANSFORM_FLIP_HORIZONTAL, 0, 0)))
+    test_assert_int("which layer", 1, sp_err_a)
+    doc_begin(d)
+    test_assert_int("clear refused", 0 - SE_LAYER_LOCKED, doc_end(d, "Clear", edit_clear(d, L1, 0)))
+    test_assert("unchanged", sprite_equal(doc_sprite(d), before))
+    sprite_free(before)
+    test_assert("unknown layer", clip_is_none(edit_copy(doc_sprite(d), 9, 0)))
+}
+
+task replacing_a_colour_reaches_every_unlocked_layer_and_the_palette() -> void {
+    pilot d = document()
+    doc_begin(d)
+    pilot upper = doc_end(d, "Add", tx_add_layer(d, slot(0, 1), "Upper", false))
+    doc_begin(d)
+    pilot locked = doc_end(d, "Add", tx_add_layer(d, slot(0, 2), "Locked", false))
+    doc_begin(d)
+    pilot red = img_filled(1, 1, RED)
+    pilot mut r = tx_set_pixels(d, upper, 0, rect(7, 7, 1, 1), red)
+    if r >= 0 { r = tx_set_pixels(d, locked, 0, rect(0, 7, 1, 1), red) }
+    if r >= 0 { r = lock(d, locked) }
+    if r >= 0 {
+        pilot colors = hp_with_capacity(2)
+        hp_push(colors, RED)
+        hp_push(colors, BLUE)
+        pilot palette = pal_from_colors(colors)
+        hp_free(colors)
+        pilot ramp = hp_with_capacity(2)
+        hp_push(ramp, BLUE)
+        hp_push(ramp, RED)
+        pal_push_ramp(palette, ramp)
+        r = tx_set_palette(d, palette)
+    }
+    test_assert("setup", doc_end(d, "Setup", r) >= 0)
+    img_free(red)
+    pilot before = sprite_clone(doc_sprite(d))
+
+    doc_begin(d)
+    pilot changed = doc_end(d, "Replace", edit_replace_color(d, RED, GREEN))
+    test_assert_int("changed", 8, changed)
+    pilot s = doc_sprite(d)
+    test_assert_int("bar", GREEN, sprite_pixel(s, L1, 0, 2, 1))
+    test_assert_int("blue kept", BLUE, sprite_pixel(s, L1, 0, 1, 1))
+    test_assert_int("upper", GREEN, sprite_pixel(s, upper, 0, 7, 7))
+    test_assert_int("locked kept", RED, sprite_pixel(s, locked, 0, 0, 7))
+    pilot p = sprite_palette(s)
+    test_assert("palette colours", pal_len(p) == 2 and pal_color(p, 0) == GREEN and pal_color(p, 1) == BLUE)
+    test_assert_int("ramps", 1, pal_ramp_count(p))
+    pilot ramp0 = pal_ramp(p, 0)
+    test_assert("ramp", hp_len(ramp0) == 2 and hp_get(ramp0, 0) == BLUE and hp_get(ramp0, 1) == GREEN)
+    test_assert_word("last step", "Replace", doc_history_name(d, doc_history_len(d) - 1))
+
+    pilot after = sprite_clone(doc_sprite(d))
+    doc_undo(d)
+    test_assert("undone", sprite_equal(doc_sprite(d), before))
+    doc_redo(d)
+    test_assert("redone", sprite_equal(doc_sprite(d), after))
+    sprite_free(before)
+    sprite_free(after)
+}
+
+task reducing_to_the_palette_keeps_transparency() -> void {
+    pilot d = doc_new(sprite_new(4, 1))
+    pilot colors = hp_with_capacity(3)
+    hp_push(colors, RED)
+    hp_push(colors, BLUE)
+    hp_push(colors, COLOR_BLACK)
+    doc_begin(d)
+    pilot mut r = tx_set_palette(d, pal_from_colors(colors))
+    hp_free(colors)
+    pilot row = img_new(4, 1)
+    img_set(row, 0, 0, rgb(250, 10, 10))
+    img_set(row, 1, 0, rgba(10, 10, 200, 100))
+    img_set(row, 2, 0, rgb(30, 30, 30))
+    if r >= 0 { r = tx_set_pixels(d, L1, 0, rect(0, 0, 4, 1), row) }
+    doc_end(d, "Paint", r)
+    img_free(row)
+    pilot before = sprite_clone(doc_sprite(d))
+
+    doc_begin(d)
+    test_assert_int("changed", 3, doc_end(d, "Reduce", edit_reduce_to_palette(d)))
+    test_assert_int("0", RED, px(d, 0, 0))
+    test_assert_int("1", rgba(0, 0, 255, 100), px(d, 1, 0))
+    test_assert_int("2", COLOR_BLACK, px(d, 2, 0))
+    test_assert_int("3", COLOR_TRANSPARENT, px(d, 3, 0))
+    -- Already reduced: nothing to do, and no undo step.
+    pilot steps = doc_history_len(d)
+    doc_begin(d)
+    test_assert_int("nothing left", 0, doc_end(d, "Reduce", edit_reduce_to_palette(d)))
+    test_assert_int("no step", steps, doc_history_len(d))
+    doc_undo(d)
+    test_assert("undone", sprite_equal(doc_sprite(d), before))
+    sprite_free(before)
+
+    doc_begin(d)
+    doc_end(d, "Empty", tx_set_palette(d, pal_new()))
+    doc_begin(d)
+    test_assert_int("empty palette", 0 - SE_EMPTY_PALETTE, doc_end(d, "Reduce", edit_reduce_to_palette(d)))
+}
+
+task a_brush_and_a_pattern_can_be_made_from_the_selection() -> void {
+    pilot d = document()
+    -- No selection: the whole bar.
+    pilot b = edit_brush_from_selection(doc_sprite(d), L1, 0)
+    check_rect("bar brush", rect(-2, -1, 4, 2), brush_bounds_at(b, 0, 0))
+    test_assert_int("blue corner", BLUE, img_get(b.image, 0, 0))
+    brush_free(b)
+
+    -- A selection reaching past the bar: the brush is cropped to the pixels, the pattern
+    -- keeps the empty part as its second colour.
+    select(d, rect(4, 1, 2, 2))
+    pilot b2 = edit_brush_from_selection(doc_sprite(d), L1, 0)
+    pilot foot = brush_footprint(b2)
+    test_assert_int("two pixels", 2, pts_len(foot))
+    hp_free(foot)
+    brush_free(b2)
+    pilot p = edit_pattern_from_selection(doc_sprite(d), L1, 0)
+    test_assert("first", pattern_picks_first(p, 0, 0, 0))
+    test_assert("second", not pattern_picks_first(p, 1, 0, 0))
+    test_assert("wraps", pattern_picks_first(p, 2, 1, 0))
+
+    select(d, rect(6, 6, 2, 2))
+    pilot none = edit_brush_from_selection(doc_sprite(d), L1, 0)
+    test_assert("empty", none.size == 0 and none.kind == 0 - SE_EMPTY_IMAGE)
+}
+
+task main() {
+    copy_takes_the_selection_or_the_whole_layer()
+    clear_empties_only_the_selection()
+    paste_lands_where_it_came_from_and_selects_itself()
+    pasting_keeps_what_shows_through_the_clip()
+    flipping_mirrors_within_the_region()
+    a_quarter_turn_swaps_the_sides_around_the_middle()
+    scaling_the_selection_keeps_pixels_hard_edged()
+    edits_on_a_locked_layer_or_a_group_are_refused()
+    replacing_a_colour_reaches_every_unlocked_layer_and_the_palette()
+    reducing_to_the_palette_keeps_transparency()
+    a_brush_and_a_pattern_can_be_made_from_the_selection()
+}
