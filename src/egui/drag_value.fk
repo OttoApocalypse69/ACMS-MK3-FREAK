@@ -11,7 +11,7 @@ use self::fmath::{f32r, fadd, fsub, fmul, fdiv, ffloor, fceil, fabs}
 use self::context::{id_with, mem_get_or_insert, mem_find, mem_remove, md_d, in_ppp, in_dx, in_dy, in_pressed, in_released, SENSE_CLICK, SENSE_DRAG}
 use self::style::{WRAP_EXTEND}
 use self::ui::{Ui, Response, ui_next_auto_id}
-use self::widgets::{WText, wt, rich, wt_text_style, Button, button_new, button_prefix, button_gap, button_wrap, button_sense, button_min_size, button_ui}
+use self::widgets::{WText, wt, rich, wt_text_style, Button, button_new, button_prefix, button_suffix, button_gap, button_wrap, button_sense, button_min_size, button_ui}
 
 shape DragValue {
     value: num
@@ -23,12 +23,15 @@ shape DragValue {
     -- -1 = not set (auto + 2).
     max_decimals: int
     prefix: word
+    has_prefix: bool
+    suffix: word
+    has_suffix: bool
 }
 
 -- DragValue::new for a float (range -inf..=inf, speed 1).
 task dv_new(value: num) -> DragValue {
     pilot big = 1.0 / 0.0
-    give back DragValue { value: value, speed: 1.0, lo: 0.0 - big, hi: big, clamp_existing: false, min_decimals: 0, max_decimals: -1, prefix: "" }
+    give back DragValue { value: value, speed: 1.0, lo: 0.0 - big, hi: big, clamp_existing: false, min_decimals: 0, max_decimals: -1, prefix: "", has_prefix: false, suffix: "", has_suffix: false }
 }
 
 -- DragValue::new for an integer type: max_decimals 0, speed 0.25, range lo..=hi.
@@ -46,8 +49,33 @@ task dv_speed(d: DragValue, speed: num) -> DragValue {
     give back d
 }
 
+-- DragValue::prefix: a text atom before the number (shown even when empty).
 task dv_prefix(d: DragValue, prefix: word) -> DragValue {
     d.prefix = prefix
+    d.has_prefix = true
+    give back d
+}
+
+-- DragValue::suffix.
+task dv_suffix(d: DragValue, suffix: word) -> DragValue {
+    d.suffix = suffix
+    d.has_suffix = true
+    give back d
+}
+
+task dv_min_decimals(d: DragValue, n: int) -> DragValue {
+    d.min_decimals = n
+    give back d
+}
+
+-- DragValue::max_decimals_opt (-1 = none).
+task dv_max_decimals(d: DragValue, n: int) -> DragValue {
+    d.max_decimals = n
+    give back d
+}
+
+task dv_clamp_existing(d: DragValue, v: bool) -> DragValue {
+    d.clamp_existing = v
     give back d
 }
 
@@ -283,7 +311,8 @@ task dv_show(u: Ui, d: DragValue) -> Response {
     if d.clamp_existing { value = clamp_to_range(value, d.lo, d.hi) }
     dv_text = format_with_decimals_in_range(value, auto_d, max_d)
     pilot mut b = button_new(wt_text_style(rich(dv_text), u.style.drag_value_text_style))
-    if d.prefix.length() > 0 { b = button_prefix(b, wt(d.prefix)) }
+    if d.has_prefix { b = button_prefix(b, wt(d.prefix)) }
+    if d.has_suffix { b = button_suffix(b, wt(d.suffix)) }
     b = button_wrap(button_gap(b, 0.0), WRAP_EXTEND)
     b = button_sense(b, SENSE_CLICK | SENSE_DRAG)
     b = button_min_size(b, u.style.interact_x, u.style.interact_y)
