@@ -1,0 +1,611 @@
+-- acms::json: reading JSON into a tree, and writing it the way serde_json's pretty printer
+-- does. The Rust version uses serde and serde_json for the .acms manifest and Tiled files.
+--
+-- A node is a heap record [kind, a, b]:
+--   JS_NULL; JS_BOOL (a = 0/1); JS_INT (a = the value); JS_NUMBER (any other number, a = its
+--   text as a word handle); JS_STRING (a = word handle); JS_ARRAY (a = vector of nodes);
+--   JS_OBJECT (a = vector of key word handles, b = vector of nodes, in the file's order).
+-- Node handles are > 0. js_free frees a node and everything under it.
+--
+-- Writing goes straight into a ByteBuffer: jw_begin_object(out), jw_key(out, "name"),
+-- jw_text(out, "x"), jw_end_object(out) and so on.
+use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_free, hp_with_capacity}
+use self::table::{wt_new, wt_get, wt_free}
+
+pilot JS_NULL = 0
+pilot JS_BOOL = 1
+pilot JS_INT = 2
+pilot JS_NUMBER = 3
+pilot JS_STRING = 4
+pilot JS_ARRAY = 5
+pilot JS_OBJECT = 6
+
+pilot JS_KIND = 0
+pilot JS_A = 1
+pilot JS_B = 2
+
+-- Nesting deeper than this is refused (serde_json's limit too).
+pilot JS_MAX_DEPTH = 128
+
+pilot mut js_error: word = ""
+
+task js_node(kind: int, a: int, b: int) -> int {
+    pilot n = hp_new(3, 0)
+    hp_set(n, JS_KIND, kind)
+    hp_set(n, JS_A, a)
+    hp_set(n, JS_B, b)
+    give back n
+}
+
+task js_new_null() -> int {
+    give back js_node(JS_NULL, 0, 0)
+}
+
+task js_new_bool(v: bool) -> int {
+    if v { give back js_node(JS_BOOL, 1, 0) }
+    give back js_node(JS_BOOL, 0, 0)
+}
+
+task js_new_int(v: int) -> int {
+    give back js_node(JS_INT, v, 0)
+}
+
+task js_new_text(v: word) -> int {
+    give back js_node(JS_STRING, wt_new(v), 0)
+}
+
+task js_new_array() -> int {
+    give back js_node(JS_ARRAY, hp_with_capacity(4), 0)
+}
+
+task js_new_object() -> int {
+    give back js_node(JS_OBJECT, hp_with_capacity(4), hp_with_capacity(4))
+}
+
+task js_free(n: int) -> void {
+    if n <= 0 { give back }
+    pilot kind = hp_get(n, JS_KIND)
+    if kind == JS_STRING or kind == JS_NUMBER { wt_free(hp_get(n, JS_A)) }
+    if kind == JS_ARRAY {
+        pilot items = hp_get(n, JS_A)
+        for each i in 0..hp_len(items) { js_free(hp_get(items, i)) }
+        hp_free(items)
+    }
+    if kind == JS_OBJECT {
+        pilot keys = hp_get(n, JS_A)
+        pilot values = hp_get(n, JS_B)
+        for each i in 0..hp_len(keys) {
+            wt_free(hp_get(keys, i))
+            js_free(hp_get(values, i))
+        }
+        hp_free(keys)
+        hp_free(values)
+    }
+    hp_free(n)
+}
+
+-- The kind of a node; JS_NULL for 0 (a missing node).
+task js_kind(n: int) -> int {
+    if n <= 0 { give back JS_NULL }
+    give back hp_get(n, JS_KIND)
+}
+
+task js_is(n: int, kind: int) -> bool {
+    give back n > 0 and hp_get(n, JS_KIND) == kind
+}
+
+task js_int(n: int) -> int {
+    if not js_is(n, JS_INT) { give back 0 }
+    give back hp_get(n, JS_A)
+}
+
+task js_bool(n: int) -> bool {
+    if not js_is(n, JS_BOOL) { give back false }
+    give back hp_get(n, JS_A) != 0
+}
+
+task js_text(n: int) -> word {
+    if not js_is(n, JS_STRING) { give back "" }
+    give back wt_get(hp_get(n, JS_A))
+}
+
+-- How many items an array, or entries an object, has.
+task js_len(n: int) -> int {
+    pilot kind = js_kind(n)
+    if kind == JS_ARRAY or kind == JS_OBJECT { give back hp_len(hp_get(n, JS_A)) }
+    give back 0
+}
+
+-- Item i of an array, or the value of entry i of an object.
+task js_at(n: int, i: int) -> int {
+    pilot kind = js_kind(n)
+    if kind == JS_ARRAY { give back hp_get(hp_get(n, JS_A), i) }
+    if kind == JS_OBJECT { give back hp_get(hp_get(n, JS_B), i) }
+    give back 0
+}
+
+task js_key_at(n: int, i: int) -> word {
+    if not js_is(n, JS_OBJECT) { give back "" }
+    give back wt_get(hp_get(hp_get(n, JS_A), i))
+}
+
+-- The value under `key` in an object, or 0. With a key given twice the last one counts.
+task js_get(n: int, key: word) -> int {
+    if not js_is(n, JS_OBJECT) { give back 0 }
+    pilot keys = hp_get(n, JS_A)
+    pilot mut i = hp_len(keys) - 1
+    while i >= 0 {
+        if wt_get(hp_get(keys, i)) == key { give back hp_get(hp_get(n, JS_B), i) }
+        i = i - 1
+    }
+    give back 0
+}
+
+task js_has(n: int, key: word) -> bool {
+    give back js_get(n, key) > 0
+}
+
+-- Puts `child` (taken over) under `key`, replacing (and freeing) what was there.
+task js_set(n: int, key: word, child: int) -> void {
+    pilot keys = hp_get(n, JS_A)
+    pilot values = hp_get(n, JS_B)
+    for each i in 0..hp_len(keys) {
+        if wt_get(hp_get(keys, i)) == key {
+            js_free(hp_get(values, i))
+            hp_set(values, i, child)
+            give back
+        }
+    }
+    hp_push(keys, wt_new(key))
+    hp_push(values, child)
+}
+
+task js_push(n: int, child: int) -> void {
+    hp_push(hp_get(n, JS_A), child)
+}
+
+-- Parsing.
+pilot mut jp_pos = 0
+pilot mut jp_end = 0
+
+task jp_fail(why: word) -> int {
+    if js_error == "" {
+        pilot at = jp_pos
+        js_error = "{why} at byte {at}"
+    }
+    give back 0
+}
+
+task jp_space(src: ByteBuffer) -> void {
+    while jp_pos < jp_end {
+        pilot c = src.byte_at(jp_pos)
+        if c == 32 or c == 9 or c == 10 or c == 13 { jp_pos = jp_pos + 1 } else { give back }
+    }
+}
+
+task jp_word(src: ByteBuffer, text: word) -> bool {
+    pilot n = text.byte_length()
+    if jp_pos + n > jp_end { give back false }
+    for each i in 0..n {
+        if src.byte_at(jp_pos + i) != text.byte_at(i) { give back false }
+    }
+    jp_pos = jp_pos + n
+    give back true
+}
+
+task jp_hex(src: ByteBuffer) -> int {
+    if jp_pos + 4 > jp_end { give back -1 }
+    pilot mut v = 0
+    for each i in 0..4 {
+        pilot c = src.byte_at(jp_pos + i)
+        pilot mut d = -1
+        if c >= 48 and c <= 57 { d = c - 48 }
+        if c >= 65 and c <= 70 { d = c - 55 }
+        if c >= 97 and c <= 102 { d = c - 87 }
+        if d < 0 { give back -1 }
+        v = v * 16 + d
+    }
+    jp_pos = jp_pos + 4
+    give back v
+}
+
+task jp_utf8(out: ByteBuffer, cp: int) -> void {
+    if cp < 128 {
+        out.write_byte(cp)
+    } else if cp < 2048 {
+        out.write_byte(192 | (cp >> 6))
+        out.write_byte(128 | (cp & 63))
+    } else if cp < 65536 {
+        out.write_byte(224 | (cp >> 12))
+        out.write_byte(128 | ((cp >> 6) & 63))
+        out.write_byte(128 | (cp & 63))
+    } else {
+        out.write_byte(240 | (cp >> 18))
+        out.write_byte(128 | ((cp >> 12) & 63))
+        out.write_byte(128 | ((cp >> 6) & 63))
+        out.write_byte(128 | (cp & 63))
+    }
+}
+
+-- A string after its opening quote, as a word handle (0 on failure).
+task jp_string(src: ByteBuffer) -> int {
+    pilot out = ByteBuffer::new()
+    while jp_pos < jp_end {
+        pilot c = src.byte_at(jp_pos)
+        jp_pos = jp_pos + 1
+        if c == 34 {
+            pilot mut text = ""
+            if out.length() > 0 {
+                text = out.to_word()
+                if out.status() != 0 {
+                    out.release()
+                    give back jp_fail("a string is not valid UTF-8")
+                }
+            }
+            out.release()
+            give back wt_new(text)
+        }
+        if c < 32 {
+            out.release()
+            give back jp_fail("a string has a control character in it")
+        }
+        if c == 92 {
+            if jp_pos >= jp_end { give back jp_fail("a string is not closed") }
+            pilot e = src.byte_at(jp_pos)
+            jp_pos = jp_pos + 1
+            if e == 34 or e == 92 or e == 47 {
+                out.write_byte(e)
+            } else if e == 98 {
+                out.write_byte(8)
+            } else if e == 102 {
+                out.write_byte(12)
+            } else if e == 110 {
+                out.write_byte(10)
+            } else if e == 114 {
+                out.write_byte(13)
+            } else if e == 116 {
+                out.write_byte(9)
+            } else if e == 117 {
+                pilot mut cp = jp_hex(src)
+                if cp < 0 {
+                    out.release()
+                    give back jp_fail("a string has a bad \\u escape")
+                }
+                if cp >= 0xD800 and cp < 0xDC00 {
+                    -- A high surrogate needs its low half.
+                    if jp_word(src, "\\u") {
+                        pilot low = jp_hex(src)
+                        if low >= 0xDC00 and low < 0xE000 {
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00)
+                        } else {
+                            out.release()
+                            give back jp_fail("a string has a lone surrogate")
+                        }
+                    } else {
+                        out.release()
+                        give back jp_fail("a string has a lone surrogate")
+                    }
+                } else if cp >= 0xDC00 and cp < 0xE000 {
+                    out.release()
+                    give back jp_fail("a string has a lone surrogate")
+                }
+                if cp == 0 {
+                    out.release()
+                    give back jp_fail("a string holds a NUL character")
+                }
+                jp_utf8(out, cp)
+            } else {
+                out.release()
+                give back jp_fail("a string has an unknown escape")
+            }
+        } else {
+            out.write_byte(c)
+        }
+    }
+    out.release()
+    give back jp_fail("a string is not closed")
+}
+
+task jp_number(src: ByteBuffer) -> int {
+    pilot start = jp_pos
+    pilot mut negative = false
+    if src.byte_at(jp_pos) == 45 {
+        negative = true
+        jp_pos = jp_pos + 1
+    }
+    pilot digits_from = jp_pos
+    pilot mut value = 0
+    pilot mut too_big = false
+    while jp_pos < jp_end and src.byte_at(jp_pos) >= 48 and src.byte_at(jp_pos) <= 57 {
+        pilot d = src.byte_at(jp_pos) - 48
+        if value > (0x7FFFFFFFFFFFFFFF - d) / 10 { too_big = true } else { value = value * 10 + d }
+        jp_pos = jp_pos + 1
+    }
+    pilot ndigits = jp_pos - digits_from
+    if ndigits == 0 { give back jp_fail("a number has no digits") }
+    if ndigits > 1 and src.byte_at(digits_from) == 48 { give back jp_fail("a number starts with 0") }
+    pilot mut plain = not too_big
+    if jp_pos < jp_end and src.byte_at(jp_pos) == 46 {
+        plain = false
+        jp_pos = jp_pos + 1
+        pilot f = jp_pos
+        while jp_pos < jp_end and src.byte_at(jp_pos) >= 48 and src.byte_at(jp_pos) <= 57 { jp_pos = jp_pos + 1 }
+        if jp_pos == f { give back jp_fail("a number has no digits after its point") }
+    }
+    if jp_pos < jp_end and (src.byte_at(jp_pos) == 101 or src.byte_at(jp_pos) == 69) {
+        plain = false
+        jp_pos = jp_pos + 1
+        if jp_pos < jp_end and (src.byte_at(jp_pos) == 43 or src.byte_at(jp_pos) == 45) { jp_pos = jp_pos + 1 }
+        pilot f = jp_pos
+        while jp_pos < jp_end and src.byte_at(jp_pos) >= 48 and src.byte_at(jp_pos) <= 57 { jp_pos = jp_pos + 1 }
+        if jp_pos == f { give back jp_fail("a number has no digits in its exponent") }
+    }
+    if plain {
+        if negative { value = 0 - value }
+        give back js_node(JS_INT, value, 0)
+    }
+    pilot text = src.slice(start, jp_pos - start)
+    pilot t = text.to_word()
+    text.release()
+    give back js_node(JS_NUMBER, wt_new(t), 0)
+}
+
+task jp_value(src: ByteBuffer, depth: int) -> int {
+    jp_space(src)
+    if jp_pos >= jp_end { give back jp_fail("the text ends where a value should be") }
+    pilot c = src.byte_at(jp_pos)
+    if c == 123 or c == 91 {
+        if depth >= JS_MAX_DEPTH { give back jp_fail("the values are nested too deep") }
+    }
+    if c == 123 {
+        jp_pos = jp_pos + 1
+        pilot obj = js_new_object()
+        jp_space(src)
+        if jp_pos < jp_end and src.byte_at(jp_pos) == 125 {
+            jp_pos = jp_pos + 1
+            give back obj
+        }
+        while true {
+            jp_space(src)
+            if jp_pos >= jp_end or src.byte_at(jp_pos) != 34 {
+                js_free(obj)
+                give back jp_fail("expected a key")
+            }
+            jp_pos = jp_pos + 1
+            pilot key = jp_string(src)
+            if key == 0 {
+                js_free(obj)
+                give back 0
+            }
+            jp_space(src)
+            if jp_pos >= jp_end or src.byte_at(jp_pos) != 58 {
+                wt_free(key)
+                js_free(obj)
+                give back jp_fail("expected `:`")
+            }
+            jp_pos = jp_pos + 1
+            pilot v = jp_value(src, depth + 1)
+            if v == 0 {
+                wt_free(key)
+                js_free(obj)
+                give back 0
+            }
+            js_set(obj, wt_get(key), v)
+            wt_free(key)
+            jp_space(src)
+            if jp_pos >= jp_end {
+                js_free(obj)
+                give back jp_fail("an object is not closed")
+            }
+            pilot d = src.byte_at(jp_pos)
+            jp_pos = jp_pos + 1
+            if d == 125 { give back obj }
+            if d != 44 {
+                js_free(obj)
+                give back jp_fail("expected `,` or `}`")
+            }
+        }
+    }
+    if c == 91 {
+        jp_pos = jp_pos + 1
+        pilot arr = js_new_array()
+        jp_space(src)
+        if jp_pos < jp_end and src.byte_at(jp_pos) == 93 {
+            jp_pos = jp_pos + 1
+            give back arr
+        }
+        while true {
+            pilot v = jp_value(src, depth + 1)
+            if v == 0 {
+                js_free(arr)
+                give back 0
+            }
+            js_push(arr, v)
+            jp_space(src)
+            if jp_pos >= jp_end {
+                js_free(arr)
+                give back jp_fail("an array is not closed")
+            }
+            pilot d = src.byte_at(jp_pos)
+            jp_pos = jp_pos + 1
+            if d == 93 { give back arr }
+            if d != 44 {
+                js_free(arr)
+                give back jp_fail("expected `,` or `]`")
+            }
+        }
+    }
+    if c == 34 {
+        jp_pos = jp_pos + 1
+        pilot s = jp_string(src)
+        if s == 0 { give back 0 }
+        give back js_node(JS_STRING, s, 0)
+    }
+    if c == 45 or (c >= 48 and c <= 57) { give back jp_number(src) }
+    if jp_word(src, "true") { give back js_node(JS_BOOL, 1, 0) }
+    if jp_word(src, "false") { give back js_node(JS_BOOL, 0, 0) }
+    if jp_word(src, "null") { give back js_node(JS_NULL, 0, 0) }
+    give back jp_fail("expected a value")
+}
+
+-- The tree of the JSON text in src[from..from+count), or 0 with js_error saying why.
+task js_parse(src: ByteBuffer, from: int, count: int) -> int {
+    js_error = ""
+    jp_pos = from
+    jp_end = from + count
+    if jp_end > src.length() { jp_end = src.length() }
+    pilot v = jp_value(src, 0)
+    if v == 0 { give back 0 }
+    jp_space(src)
+    if jp_pos < jp_end {
+        js_free(v)
+        give back jp_fail("there is more after the value")
+    }
+    give back v
+}
+
+-- Writing, pretty printed with two spaces like serde_json::to_writer_pretty.
+-- jw_stack holds how many items each open container has so far.
+pilot mut jw_stack: List<int> = []
+pilot mut jw_after_key = false
+
+task jw_reset() -> void {
+    jw_stack.clear()
+    jw_after_key = false
+}
+
+task jw_indent(out: ByteBuffer, depth: int) -> void {
+    repeat depth times {
+        out.write_byte(32)
+        out.write_byte(32)
+    }
+}
+
+-- What comes before a value or key in the open container.
+task jw_item(out: ByteBuffer) -> void {
+    if jw_after_key {
+        jw_after_key = false
+        give back
+    }
+    pilot depth = jw_stack.length()
+    if depth == 0 { give back }
+    if jw_stack[depth - 1] > 0 { out.write_byte(44) }
+    out.write_byte(10)
+    jw_indent(out, depth)
+    jw_stack[depth - 1] = jw_stack[depth - 1] + 1
+}
+
+task jw_quoted(out: ByteBuffer, text: word) -> void {
+    out.write_byte(34)
+    for each i in 0..text.byte_length() {
+        pilot c = text.byte_at(i)
+        if c == 34 {
+            out.write_byte(92)
+            out.write_byte(34)
+        } else if c == 92 {
+            out.write_byte(92)
+            out.write_byte(92)
+        } else if c == 10 {
+            out.write_word("\\n")
+        } else if c == 13 {
+            out.write_word("\\r")
+        } else if c == 9 {
+            out.write_word("\\t")
+        } else if c == 8 {
+            out.write_word("\\b")
+        } else if c == 12 {
+            out.write_word("\\f")
+        } else if c < 32 {
+            pilot digits = "0123456789abcdef"
+            out.write_word("\\u00")
+            out.write_byte(digits.byte_at(c >> 4))
+            out.write_byte(digits.byte_at(c & 15))
+        } else {
+            out.write_byte(c)
+        }
+    }
+    out.write_byte(34)
+}
+
+task jw_key(out: ByteBuffer, key: word) -> void {
+    jw_item(out)
+    jw_quoted(out, key)
+    out.write_byte(58)
+    out.write_byte(32)
+    jw_after_key = true
+}
+
+task jw_int(out: ByteBuffer, v: int) -> void {
+    jw_item(out)
+    out.write_word(word_from_int(v))
+}
+
+task jw_bool(out: ByteBuffer, v: bool) -> void {
+    jw_item(out)
+    if v { out.write_word("true") } else { out.write_word("false") }
+}
+
+task jw_null(out: ByteBuffer) -> void {
+    jw_item(out)
+    out.write_word("null")
+}
+
+task jw_text(out: ByteBuffer, v: word) -> void {
+    jw_item(out)
+    jw_quoted(out, v)
+}
+
+task jw_begin_object(out: ByteBuffer) -> void {
+    jw_item(out)
+    out.write_byte(123)
+    jw_stack.push(0)
+}
+
+task jw_begin_array(out: ByteBuffer) -> void {
+    jw_item(out)
+    out.write_byte(91)
+    jw_stack.push(0)
+}
+
+task jw_close(out: ByteBuffer, closer: int) -> void {
+    pilot count = jw_stack.pop()
+    if count > 0 {
+        out.write_byte(10)
+        jw_indent(out, jw_stack.length())
+    }
+    out.write_byte(closer)
+}
+
+task jw_end_object(out: ByteBuffer) -> void {
+    jw_close(out, 125)
+}
+
+task jw_end_array(out: ByteBuffer) -> void {
+    jw_close(out, 93)
+}
+
+-- Writes a whole tree.
+task jw_node(out: ByteBuffer, n: int) -> void {
+    pilot kind = js_kind(n)
+    if kind == JS_NULL { jw_null(out) }
+    if kind == JS_BOOL { jw_bool(out, js_bool(n)) }
+    if kind == JS_INT { jw_int(out, js_int(n)) }
+    if kind == JS_NUMBER {
+        jw_item(out)
+        out.write_word(wt_get(hp_get(n, JS_A)))
+    }
+    if kind == JS_STRING { jw_text(out, js_text(n)) }
+    if kind == JS_ARRAY {
+        jw_begin_array(out)
+        for each i in 0..js_len(n) { jw_node(out, js_at(n, i)) }
+        jw_end_array(out)
+    }
+    if kind == JS_OBJECT {
+        jw_begin_object(out)
+        for each i in 0..js_len(n) {
+            jw_key(out, js_key_at(n, i))
+            jw_node(out, js_at(n, i))
+        }
+        jw_end_object(out)
+    }
+}
