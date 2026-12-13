@@ -1,0 +1,314 @@
+-- Port of the tests in acms-io/src/netpbm.rs: PBM, PGM, PPM and PAM images.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::heap::{hp_get}
+use self::color::{rgb, rgba}
+use self::geom::{rect}
+use self::image::{Image, img_new, img_free, img_set, img_get, img_equal, img_from_rgba_bytes}
+use self::sprite::{sprite_new, sprite_clone, sprite_free, sprite_pixel, sprite_frame_count}
+use self::compositor::{compose}
+use self::document::{doc_new, doc_sprite, doc_free, doc_begin, doc_end, tx_set_pixels}
+use self::iofile::{IOE_INVALID, IOE_UNSUPPORTED, io_status, io_reason, io_read_file, io_note_count, io_note_at}
+use self::png::{png_decode}
+use self::netpbm::{NETPBM_PBM, NETPBM_PGM, NETPBM_PPM, NETPBM_PAM, NB_MAX_IMAGES, nb_on_white, nb_changed, import_netpbm, export_netpbm, export_netpbm_to_path, netpbm_kind_from_path, is_netpbm_path}
+
+pilot BLACK = 0x000000FF
+pilot WHITE = 0xFFFFFFFF
+
+task grey(v: int) -> int {
+    give back rgb(v, v, v)
+}
+
+task sample(name: word) -> ByteBuffer {
+    give back io_read_file("tests/samples/netpbm/{name}")
+}
+
+task bytes_of(text: word) -> ByteBuffer {
+    pilot b = ByteBuffer::new()
+    b.write_word(text)
+    give back b
+}
+
+task with_bytes(text: word, more: List<int>) -> ByteBuffer {
+    pilot b = bytes_of(text)
+    for each v in more { b.write_byte(v) }
+    give back b
+}
+
+task read(b: ByteBuffer) -> int {
+    pilot s = import_netpbm(b)
+    test_assert("imported", s > 0)
+    give back s
+}
+
+task px(s: int, x: int, y: int) -> int {
+    give back sprite_pixel(s, 1, 0, x, y)
+}
+
+-- Which pixels of a row are black, as 1s and 0s.
+task row(s: int, y: int, w: int) -> word {
+    pilot mut out = ""
+    for each x in 0..w {
+        if px(s, x, y) == BLACK { out = out + "1" } else { out = out + "0" }
+    }
+    give back out
+}
+
+task same_bytes(a: ByteBuffer, b: ByteBuffer) -> bool {
+    if a.length() != b.length() { give back false }
+    for each i in 0..a.length() {
+        if a.byte_at(i) != b.byte_at(i) { give back false }
+    }
+    give back true
+}
+
+task starts_with(b: ByteBuffer, text: word) -> bool {
+    if b.length() < text.byte_length() { give back false }
+    for each i in 0..text.byte_length() {
+        if b.byte_at(i) != text.byte_at(i) { give back false }
+    }
+    give back true
+}
+
+task files_written_by_another_program_read_as_it_drew_them() -> void {
+    -- Pillow wrote each file and a PNG of the same picture: see make_samples.py.
+    pilot files = ["colour.ppm", "grey.pgm", "grey16.pgm", "bits.pbm"]
+    pilot pngs = ["colour.png", "grey.png", "grey.png", "bits.png"]
+    for each i in 0..4 {
+        pilot s = read(sample(files[i]))
+        test_assert_int("no notes {files[i]}", 0, io_note_count())
+        pilot want = png_decode(sample(pngs[i]))
+        pilot actual = compose(s, 0)
+        test_assert("picture {files[i]}", img_equal(want, actual))
+    }
+}
+
+task plain_files_with_comments_anywhere() -> void {
+    pilot ppm = read(bytes_of("P3 # colour\n# a comment line\n2 1\n# the largest value\n255\n255 0 0  0 0 255\n"))
+    test_assert_int("red", rgb(255, 0, 0), px(ppm, 0, 0))
+    test_assert_int("blue", rgb(0, 0, 255), px(ppm, 1, 0))
+
+    pilot pgm = read(bytes_of("P2\n3 1\n4\n0 2 4\n"))
+    test_assert_int("0", grey(0), px(pgm, 0, 0))
+    test_assert_int("128", grey(128), px(pgm, 1, 0))
+    test_assert_int("255", grey(255), px(pgm, 2, 0))
+
+    -- Plain PBM digits may be written with or without space between them.
+    pilot pbm = read(bytes_of("P1\n# pixels\n5 2\n10101\n0 1 0 1 0\n"))
+    test_assert_word("row 0", "10101", row(pbm, 0, 5))
+    test_assert_word("row 1", "01010", row(pbm, 1, 5))
+}
+
+task raw_files_and_their_corners() -> void {
+    -- One byte a sample, the maximum below 255: scaled to the full range.
+    pilot pgm = read(with_bytes("P5 2 1 15\n", [0, 15]))
+    test_assert_int("low", grey(0), px(pgm, 0, 0))
+    test_assert_int("high", grey(255), px(pgm, 1, 0))
+
+    -- Two bytes a sample, most significant first.
+    pilot ppm = read(with_bytes("P6\n1 1\n65535\n", [255, 255, 128, 0, 0, 0]))
+    test_assert_int("wide", rgb(255, 128, 0), px(ppm, 0, 0))
+
+    -- A raw PBM row of 9 pixels takes two bytes; the rest of the second is padding.
+    pilot pbm = read(with_bytes("P4\n9 2\n", [128, 128, 1, 127]))
+    test_assert_word("row 0", "100000001", row(pbm, 0, 9))
+    test_assert_word("row 1", "000000010", row(pbm, 1, 9))
+
+    -- A comment between the header and a raw raster is not allowed to eat into it.
+    pilot tight = read(with_bytes("P5 1 1 255\n", [35]))
+    test_assert_int("hash", grey(35), px(tight, 0, 0))
+}
+
+task pam(depth: int, tupltype: word, maxval: int, raster: List<int>) -> int {
+    give back read(with_bytes("P7\n# made by hand\nWIDTH 2\nHEIGHT 1\nDEPTH {depth}\nMAXVAL {maxval}\nTUPLTYPE {tupltype}\nENDHDR\n", raster))
+}
+
+task pam_with_and_without_transparency() -> void {
+    pilot rgba_pam = pam(4, "RGB_ALPHA", 255, [255, 0, 0, 128, 0, 0, 0, 0])
+    test_assert_int("translucent", rgba(255, 0, 0, 128), px(rgba_pam, 0, 0))
+    test_assert_int("transparent", 0, px(rgba_pam, 1, 0))
+    test_assert_int("no notes", 0, io_note_count())
+
+    pilot rgb_pam = pam(3, "RGB", 255, [1, 2, 3, 4, 5, 6])
+    test_assert_int("rgb", rgb(4, 5, 6), px(rgb_pam, 1, 0))
+    pilot grey_alpha = pam(2, "GRAYSCALE_ALPHA", 255, [200, 255, 10, 0])
+    test_assert_int("grey", grey(200), px(grey_alpha, 0, 0))
+    test_assert_int("grey transparent", 0, px(grey_alpha, 1, 0))
+    -- In PAM, unlike PBM, 1 is white.
+    pilot bw = pam(1, "BLACKANDWHITE", 1, [0, 1])
+    test_assert_int("black", BLACK, px(bw, 0, 0))
+    test_assert_int("white", WHITE, px(bw, 1, 0))
+    pilot bwa = pam(2, "BLACKANDWHITE_ALPHA", 1, [1, 1, 1, 0])
+    test_assert_int("white alpha", WHITE, px(bwa, 0, 0))
+    test_assert_int("transparent alpha", 0, px(bwa, 1, 0))
+
+    -- A kind ACMS does not know is read by its depth, and said.
+    pilot odd = pam(3, "HSV", 255, [1, 2, 3, 4, 5, 6])
+    test_assert_int("hsv as rgb", rgb(1, 2, 3), px(odd, 0, 0))
+    test_assert_int("one note", 1, io_note_count())
+    test_assert("names the kind", io_note_at(0).contains("\"HSV\""))
+}
+
+task several_pictures_in_one_file_are_frames() -> void {
+    pilot b = ByteBuffer::new()
+    for each value in [10, 20, 30] {
+        b.write_word("P5 2 2 255\n")
+        repeat 4 times { b.write_byte(value) }
+    }
+    pilot s = read(b)
+    test_assert_int("three frames", 3, sprite_frame_count(s))
+    test_assert_int("last frame", grey(30), sprite_pixel(s, 1, 2, 1, 1))
+
+    -- Kinds may be mixed; a picture of another size is left out, and said.
+    b.write_word("P1 2 2 1 1 0 0\n")
+    b.write_word("P5 3 1 255\n")
+    repeat 3 times { b.write_byte(0) }
+    pilot mixed = read(b)
+    test_assert_int("four frames", 4, sprite_frame_count(mixed))
+    test_assert_int("pbm frame", BLACK, sprite_pixel(mixed, 1, 3, 0, 0))
+    test_assert_int("one note", 1, io_note_count())
+    test_assert("says how many", io_note_at(0).starts_with("1 pictures"))
+
+    -- Something else after good pictures: they stand, and the rest is said to be left out.
+    pilot trailing = with_bytes("P5 1 1 255\n", [5])
+    trailing.write_word("\nrubbish")
+    pilot t = read(trailing)
+    test_assert_int("one frame", 1, sprite_frame_count(t))
+    test_assert_int("trailing note", 1, io_note_count())
+}
+
+task what_is_not_a_picture_is_an_error_not_a_crash() -> void {
+    pilot texts = ["", "P", "P9 1 1 255\n", "GIF89a", "P5 0 4 255\n", "P5 1 1 0\n", "P5 1 1 70000\n", "P5 2 2 255\n", "P2 2 1 10\n5 11\n", "P2 2 1 10\n5", "P3 1 1 255\n1 2 x\n", "P1 2 1\n1 2\n", "P7\nWIDTH 1\nHEIGHT 1\nDEPTH 3\nENDHDR\n", "P7\nWIDTH 1\nHEIGHT 1\nDEPTH 5\nMAXVAL 255\nENDHDR\n", "P7\nWIDTH 1\nHEIGHT 1\n", "P5 99999 1 255\n", "P5 1 1 255\n"]
+    pilot tails = [0, 0, 1, 0, 0, 1, 2, 1, 0, 0, 0, 0, 3, 5, 0, 0, 2]
+    for each i in 0..texts.length() {
+        pilot b = bytes_of(texts[i])
+        repeat tails[i] times { b.write_byte(0) }
+        pilot s = import_netpbm(b)
+        if s > 0 { sprite_free(s) }
+    }
+    test_assert("short raster", import_netpbm(with_bytes("P5 2 2 255\n", [0])) < 0)
+    test_assert("value too large", import_netpbm(bytes_of("P2 2 1 10\n5 11\n")) < 0)
+    test_assert_int("too wide", 0 - IOE_UNSUPPORTED, import_netpbm(bytes_of("P5 5000 1 255\n")))
+    -- Every sample cut short anywhere, and with bytes changed everywhere.
+    for each name in ["colour.ppm", "grey.pgm", "grey16.pgm", "bits.pbm"] {
+        pilot bytes = sample(name)
+        for each cut in 0..bytes.length() {
+            pilot part = bytes.slice(0, cut)
+            pilot s = import_netpbm(part)
+            if s > 0 { sprite_free(s) }
+            part.release()
+        }
+        for each at in 0..bytes.length() {
+            pilot broken = bytes.slice(0, bytes.length())
+            broken.set_byte(at, broken.byte_at(at) ^ 255)
+            pilot s = import_netpbm(broken)
+            if s > 0 { sprite_free(s) }
+            broken.release()
+        }
+    }
+}
+
+-- A sprite with the given pixels in one row.
+task row_sprite(pixels: List<int>) -> int {
+    pilot n = pixels.length()
+    pilot d = doc_new(sprite_new(n, 1))
+    pilot img = img_new(n, 1)
+    for each x in 0..n { img_set(img, x, 0, pixels[x]) }
+    doc_begin(d)
+    doc_end(d, "Paint", tx_set_pixels(d, 1, 0, rect(0, 0, n, 1), img))
+    img_free(img)
+    pilot s = sprite_clone(doc_sprite(d))
+    doc_free(d)
+    give back s
+}
+
+task each_kind_is_written_and_reads_back() -> void {
+    pilot s = row_sprite([BLACK, WHITE, rgb(200, 10, 40), rgba(0, 0, 255, 128), 0])
+
+    -- PAM keeps everything.
+    pilot pam_bytes = export_netpbm(s, 0, NETPBM_PAM)
+    test_assert("pam report", nb_on_white == 0 and nb_changed == 0)
+    test_assert("pam header", starts_with(pam_bytes, "P7\nWIDTH 5\nHEIGHT 1\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n"))
+    test_assert("pam picture", img_equal(compose(read(pam_bytes), 0), compose(s, 0)))
+
+    -- PPM: what was transparent is on white.
+    pilot ppm = export_netpbm(s, 0, NETPBM_PPM)
+    test_assert("ppm header", starts_with(ppm, "P6\n5 1\n255\n"))
+    test_assert("ppm report", nb_on_white == 2 and nb_changed == 0)
+    pilot back = read(ppm)
+    test_assert_int("colour", rgb(200, 10, 40), px(back, 2, 0))
+    test_assert_int("on white", rgb(127, 127, 255), px(back, 3, 0))
+    test_assert_int("white", WHITE, px(back, 4, 0))
+
+    -- PGM: grey, by how light each colour looks.
+    pilot pgm = export_netpbm(s, 0, NETPBM_PGM)
+    test_assert("pgm header", starts_with(pgm, "P5\n5 1\n255\n"))
+    test_assert("pgm report", nb_on_white == 2 and nb_changed == 2)
+    pilot grey_back = read(pgm)
+    test_assert_int("black", BLACK, px(grey_back, 0, 0))
+    test_assert_int("grey", grey(70), px(grey_back, 2, 0))
+
+    -- PBM: black where it is dark, white where it is light.
+    pilot pbm = export_netpbm(s, 0, NETPBM_PBM)
+    test_assert("pbm bytes", same_bytes(with_bytes("P4\n5 1\n", [160]), pbm))
+    test_assert("pbm report", nb_on_white == 2 and nb_changed == 2)
+}
+
+task pbm_rows_are_packed_and_padded() -> void {
+    pilot bits = read(sample("bits.pbm"))
+    pilot written = export_netpbm(bits, 0, NETPBM_PBM)
+    test_assert("bits report", nb_on_white == 0 and nb_changed == 0)
+    -- What Pillow wrote, byte for byte.
+    test_assert("bits", same_bytes(sample("bits.pbm"), written))
+    test_assert("colour", same_bytes(sample("colour.ppm"), export_netpbm(read(sample("colour.ppm")), 0, NETPBM_PPM)))
+    test_assert("grey", same_bytes(sample("grey.pgm"), export_netpbm(read(sample("grey.pgm")), 0, NETPBM_PGM)))
+}
+
+task the_kind_comes_from_the_file_name() -> void {
+    test_assert_int("pbm", NETPBM_PBM, netpbm_kind_from_path("a.pbm"))
+    test_assert_int("pgm", NETPBM_PGM, netpbm_kind_from_path("a.PGM"))
+    test_assert_int("ppm", NETPBM_PPM, netpbm_kind_from_path("a.ppm"))
+    test_assert_int("pnm", NETPBM_PPM, netpbm_kind_from_path("a.pnm"))
+    test_assert_int("pam", NETPBM_PAM, netpbm_kind_from_path("a.pam"))
+    test_assert_int("png", -1, netpbm_kind_from_path("a.png"))
+    test_assert("netpbm path", is_netpbm_path("x/y.pam"))
+    pilot s = sprite_new(2, 2)
+    test_assert_int("no kind", 0 - IOE_UNSUPPORTED, export_netpbm_to_path(s, 0, "/tmp/acms-netpbm-no-kind.img"))
+    export_netpbm(s, 1, NETPBM_PPM)
+    test_assert("no frame 2", io_status < 0)
+}
+
+task a_header_claiming_a_large_picture_makes_no_room_for_it() -> void {
+    for each header in ["P3 4096 4096 255\n", "P2 4096 4096 255\n", "P1 4096 4096\n"] {
+        test_assert_int("invalid {header}", 0 - IOE_INVALID, import_netpbm(bytes_of(header)))
+        test_assert("ends before", io_reason.contains("ends before"))
+    }
+}
+
+task a_file_of_endless_pictures_is_read_only_so_far() -> void {
+    pilot b = ByteBuffer::new()
+    repeat 5000 times {
+        b.write_word("P4 1 1\n")
+        b.write_byte(128)
+    }
+    pilot s = read(b)
+    test_assert_int("frames", NB_MAX_IMAGES, sprite_frame_count(s))
+    pilot mut said = false
+    for each i in 0..io_note_count() {
+        if io_note_at(i).contains("more pictures") { said = true }
+    }
+    test_assert("said", said)
+}
+
+task main() {
+    files_written_by_another_program_read_as_it_drew_them()
+    plain_files_with_comments_anywhere()
+    raw_files_and_their_corners()
+    pam_with_and_without_transparency()
+    several_pictures_in_one_file_are_frames()
+    what_is_not_a_picture_is_an_error_not_a_crash()
+    each_kind_is_written_and_reads_back()
+    pbm_rows_are_packed_and_padded()
+    the_kind_comes_from_the_file_name()
+    a_header_claiming_a_large_picture_makes_no_room_for_it()
+    a_file_of_endless_pictures_is_read_only_so_far()
+}
