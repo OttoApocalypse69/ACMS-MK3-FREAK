@@ -1,0 +1,246 @@
+-- The tilemap, tile, slice and tile export commands (acms-app tile_commands.rs tests),
+-- run through the registry.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use std::string::{string_starts_with}
+use self::heap::{hp_len, hp_get}
+use self::command::{CE_DISABLED, params_new, params_with_int, params_with_bool, params_with_text}
+use self::geom::{Rect}
+use self::image::{img_get}
+use self::tiles::{tileset_tile_width, tileset_tile_height, tileset_len, grid_get, slice_name, slice_rect, slice_has_center, slice_center, slice_has_pivot, slice_pivot_x, slice_pivot_y, slice_equal, slice_clone, slice_free}
+use self::layer::{layer_id}
+use self::sprite::{sprite_layers, sprite_tilesets, sprite_tileset_of, sprite_grid, sprite_slices, sprite_pixel, sprite_clone, sprite_equal, sprite_free}
+use self::document::{doc_active_layer, doc_active_slice}
+use self::tool::{BUTTON_PRIMARY, OPT_TILE_AUTO, opt_flag, pointer_event}
+use self::editor::{ed_options, ed_set_primary, ed_draw_block, ed_pointer_down, ed_pointer_move, ed_pointer_up}
+use self::iofile::{io_read_file}
+use self::png::{png_decode}
+use self::json::{js_parse, js_get, js_at, js_int, js_text}
+use self::testkit::{testkit_temp_path, testkit_cleanup}
+use self::appstate::{AppState, DLG_NONE, DLG_SIZE, DLG_SLICE, SIZE_NEW_TILEMAP, FR_NONE, FR_EXPORT, log_len, log_at}
+use self::cmdfixture::{FX_RED, fixture_new, fixture_with_sprite, run, run_with, try_run, is_enabled, int_param, text_param, size_params, path_params, sprite_of, doc_of, message, message_says, says, history_len, history_tail}
+
+pilot WHITE = 0xFFFFFFFF
+
+-- Presses at the first (x, y) pair, moves through the rest and lets go at the last.
+task drag(st: AppState, path: List<int>) -> void {
+    pilot n = path.length()
+    ed_pointer_down(st.ed, pointer_event(path[0], path[1], BUTTON_PRIMARY))
+    pilot mut k = 2
+    while k + 1 < n {
+        ed_pointer_move(st.ed, pointer_event(path[k], path[k + 1], BUTTON_PRIMARY))
+        k = k + 2
+    }
+    ed_pointer_up(st.ed, pointer_event(path[n - 2], path[n - 1], BUTTON_PRIMARY))
+}
+
+task tile_size(w: int, h: int) -> int {
+    give back params_with_int(int_param("width", w), "height", h)
+}
+
+-- A 16 x 16 sprite with a tilemap layer of 4 x 4 tiles selected (tm_layer).
+pilot mut tm_layer = 0
+
+task with_tilemap() -> AppState {
+    pilot st = fixture_with_sprite()
+    run_with(st, "layer.new_tilemap", tile_size(4, 4))
+    tm_layer = doc_active_layer(doc_of(st))
+    give back st
+}
+
+-- Cell i (row by row) of the tilemap on frame 0, 0 if it has no grid yet.
+task cell(st: AppState, layer: int, i: int) -> int {
+    pilot g = sprite_grid(sprite_of(st), layer, 0)
+    if g == 0 { give back 0 }
+    give back grid_get(g, i % 4, i / 4)
+}
+
+task a_tilemap_layer_is_made_with_its_tileset() -> void {
+    pilot plain = fixture_with_sprite()
+    test_assert("no tiles to select", not is_enabled(plain, "tile.select"))
+    test_assert("no tilemap to export", not is_enabled(plain, "file.export_tilemap"))
+    run(plain, "layer.new_tilemap")
+    test_assert_int("size dialog", DLG_SIZE, plain.dlg_kind)
+    test_assert_int("for a tilemap", SIZE_NEW_TILEMAP, plain.dlg_c)
+    test_assert_int("dialog width", 16, plain.dlg_a)
+    test_assert_int("dialog height", 16, plain.dlg_b)
+
+    pilot st = with_tilemap()
+    pilot s = sprite_of(st)
+    pilot top = sprite_layers(s)
+    test_assert_int("on top", tm_layer, layer_id(hp_get(top, hp_len(top) - 1)))
+    pilot set = sprite_tileset_of(s, tm_layer)
+    test_assert("has a tileset", set != 0)
+    test_assert_int("tile width", 4, tileset_tile_width(set))
+    test_assert_int("tile height", 4, tileset_tile_height(set))
+    test_assert_word("one step", "New Tilemap Layer", history_tail(st, 1))
+    test_assert_int("only one step", 1, history_len(st))
+    -- A second layer can share the first one's tileset.
+    run_with(st, "layer.new_tilemap", params_with_int(tile_size(4, 4), "tileset", 1))
+    test_assert_int("shared tileset", 1, hp_len(sprite_tilesets(sprite_of(st))))
+    run(st, "edit.undo")
+    run(st, "edit.undo")
+    test_assert_int("no tilesets", 0, hp_len(sprite_tilesets(sprite_of(st))))
+
+    run_with(st, "layer.new_tilemap", tile_size(4, 999))
+    test_assert("huge tiles", message_says(st, "between 1 and 256"))
+}
+
+-- The "done when" through the app: draw a tile, place it elsewhere, edit one, see both.
+task tiles_are_drawn_stamped_and_edited_through_the_tools() -> void {
+    pilot st = with_tilemap()
+    pilot layer = tm_layer
+    ed_set_primary(st.ed, FX_RED)
+    drag(st, [1, 1, 2, 2])
+    test_assert_int("a tile is made", 1, cell(st, layer, 0))
+
+    run(st, "tool.tile_stamp")
+    run_with(st, "tile.select", int_param("tile", 1))
+    drag(st, [13, 13])
+    test_assert_int("stamped", 1, cell(st, layer, 15))
+    run_with(st, "tile.select", int_param("tile", 5))
+    test_assert("missing tile", message_says(st, "no tile 5"))
+
+    -- Editing the stamped copy changes the original.
+    run(st, "tool.pencil")
+    ed_set_primary(st.ed, WHITE)
+    drag(st, [15, 12])
+    test_assert_int("the original changed", WHITE, sprite_pixel(sprite_of(st), layer, 0, 3, 0))
+    test_assert_int("still one tile", 1, tileset_len(hp_get(sprite_tilesets(sprite_of(st)), 0)))
+    run(st, "edit.undo")
+    test_assert_int("undone", 0, sprite_pixel(sprite_of(st), layer, 0, 3, 0))
+
+    -- In stamp mode the pencil leaves the tilemap alone.
+    run(st, "tile.toggle_mode")
+    test_assert("stamp mode", not opt_flag(ed_options(st.ed), OPT_TILE_AUTO))
+    test_assert("drawing is blocked", ed_draw_block(st.ed) != 0)
+    pilot steps = history_len(st)
+    drag(st, [6, 6])
+    test_assert_int("nothing drawn", steps, history_len(st))
+    run_with(st, "tile.toggle_mode", params_with_bool(params_new(), "auto", true))
+    test_assert("auto mode", opt_flag(ed_options(st.ed), OPT_TILE_AUTO))
+
+    -- The canvas size is fixed while there are tilemaps.
+    run_with(st, "sprite.canvas_size", size_params(32, 32))
+    test_assert("fixed canvas", message_says(st, "tilemap"))
+}
+
+task rect_is(r: Rect, x: int, y: int, w: int, h: int) -> bool {
+    give back r.x == x and r.y == y and r.w == w and r.h == h
+}
+
+task slice0(st: AppState) -> int {
+    give back hp_get(sprite_slices(sprite_of(st)), 0)
+}
+
+task slices_are_made_with_the_tool_and_changed_with_the_command() -> void {
+    pilot st = fixture_with_sprite()
+    test_assert("no slice to edit", not is_enabled(st, "slice.edit"))
+    run(st, "tool.slice")
+    drag(st, [2, 2, 9, 7])
+    test_assert_int("the new slice is selected", 0, doc_active_slice(doc_of(st)))
+    run(st, "slice.edit")
+    test_assert_int("slice dialog", DLG_SLICE, st.dlg_kind)
+    test_assert_word("dialog name", "Slice 1", st.dlg_text)
+    test_assert("dialog rect", st.dlg_a == 2 and st.dlg_b == 2 and st.dlg_c == 8 and st.dlg_d == 6)
+    test_assert("no centre", not st.dlg_p)
+    test_assert("no pivot", not st.dlg_q)
+    st.dlg_kind = DLG_NONE
+
+    pilot mut edit = params_with_int(params_with_int(text_param("name", " Button "), "x", 1), "width", 10)
+    edit = params_with_int(params_with_int(params_with_bool(edit, "nine", true), "center_x", 2), "center_y", 2)
+    edit = params_with_int(params_with_int(edit, "center_width", 6), "center_height", 2)
+    edit = params_with_int(params_with_int(params_with_bool(edit, "pivot", true), "pivot_x", 5), "pivot_y", 5)
+    run_with(st, "slice.edit", edit)
+    pilot sl = slice0(st)
+    test_assert_word("trimmed name", "Button", slice_name(sl))
+    test_assert("new rect", rect_is(slice_rect(sl), 1, 2, 10, 6))
+    test_assert("centre", slice_has_center(sl) and rect_is(slice_center(sl), 2, 2, 6, 2))
+    test_assert("pivot", slice_has_pivot(sl) and slice_pivot_x(sl) == 5 and slice_pivot_y(sl) == 5)
+    pilot kept = slice_clone(sl)
+    -- Leaving the switches out keeps both; switching one off removes it.
+    run_with(st, "slice.edit", text_param("name", "Button"))
+    test_assert("unchanged", slice_equal(slice0(st), kept))
+    run_with(st, "slice.edit", params_with_bool(text_param("name", "Button"), "nine", false))
+    test_assert("centre off", not slice_has_center(slice0(st)))
+    test_assert("pivot kept", slice_has_pivot(slice0(st)) and slice_pivot_x(slice0(st)) == 5)
+    slice_free(kept)
+
+    run_with(st, "slice.edit", text_param("name", " "))
+    test_assert("blank name", message_says(st, "needs a name"))
+    test_assert_word("history", "New Slice | Edit Slice | Edit Slice", history_tail(st, 3))
+    test_assert_int("three steps", 3, history_len(st))
+    run(st, "slice.delete")
+    test_assert_int("deleted", 0, hp_len(sprite_slices(sprite_of(st))))
+    test_assert("nothing to delete", not is_enabled(st, "slice.delete"))
+    run(st, "edit.undo")
+    test_assert_int("back", 1, hp_len(sprite_slices(sprite_of(st))))
+}
+
+task tilesets_and_tilemaps_are_exported_and_survive_saving() -> void {
+    pilot st = with_tilemap()
+    pilot layer = tm_layer
+    ed_set_primary(st.ed, FX_RED)
+    drag(st, [1, 1, 6, 1])
+    pilot commands: List<word> = ["file.export_tileset", "file.export_tilemap", "file.export_tilemap_csv"]
+    for each i in 0..3 {
+        run(st, commands[i])
+        test_assert_int("file request: " + commands[i], FR_EXPORT, st.fr_kind)
+        test_assert_word("asked for", commands[i], st.fr_command)
+        st.fr_kind = FR_NONE
+    }
+
+    pilot png = testkit_temp_path("tiles.png")
+    run_with(st, "file.export_tileset", path_params(png))
+    pilot img = png_decode(io_read_file(png))
+    test_assert_int("atlas width", 8, img.w)
+    test_assert_int("atlas height", 4, img.h)
+    pilot last = log_at(log_len() - 1)
+    test_assert_word("logged", "(2 tiles)", last.substring(last.length() - 9, 9))
+
+    pilot map = testkit_temp_path("level.tmj")
+    run_with(st, "file.export_tilemap", path_params(map))
+    pilot bytes = io_read_file(map)
+    pilot json = js_parse(bytes, 0, bytes.length())
+    test_assert_int("second cell", 2, js_int(js_at(js_get(js_at(js_get(json, "layers"), 0), "data"), 1)))
+    test_assert_int("map width", 4, js_int(js_get(json, "width")))
+    test_assert_int("tile width", 4, js_int(js_get(json, "tilewidth")))
+    pilot picture_name = js_text(js_get(js_at(js_get(json, "tilesets"), 0), "image"))
+    -- The name is relative to the map's folder.
+    pilot mut cut = 0
+    for each i in 0..map.length() {
+        if map.substring(i, 1) == "/" { cut = i + 1 }
+    }
+    pilot picture = map.substring(0, cut) + picture_name
+    test_assert("tileset picture written", fs::exists(picture))
+    testkit_cleanup(picture)
+
+    pilot csv = testkit_temp_path("level.csv")
+    run_with(st, "file.export_tilemap_csv", path_params(csv))
+    test_assert("csv rows", string_starts_with(io_read_file(csv).to_word(), "0,1,-1,-1\n"))
+
+    -- Saved and opened again, the tiles are still tiles.
+    pilot saved = testkit_temp_path("tiles.acms")
+    run_with(st, "file.save_as", path_params(saved))
+    pilot before = sprite_clone(sprite_of(st))
+    run(st, "file.close")
+    run_with(st, "file.open", path_params(saved))
+    test_assert("same sprite", sprite_equal(sprite_of(st), before))
+    test_assert_int("cell 0", 1, cell(st, layer, 0))
+    test_assert_int("cell 1", 2, cell(st, layer, 1))
+    sprite_free(before)
+
+    -- A sprite without tilemaps has nothing to export.
+    pilot plain = fixture_with_sprite()
+    test_assert("nothing to export", try_run(plain, "file.export_tilemap", params_new()) == 0 - CE_DISABLED)
+    testkit_cleanup(png)
+    testkit_cleanup(map)
+    testkit_cleanup(csv)
+    testkit_cleanup(saved)
+}
+
+task main() {
+    a_tilemap_layer_is_made_with_its_tileset()
+    tiles_are_drawn_stamped_and_edited_through_the_tools()
+    slices_are_made_with_the_tool_and_changed_with_the_command()
+    tilesets_and_tilemaps_are_exported_and_survive_saving()
+}
