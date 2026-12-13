@@ -1,0 +1,465 @@
+-- The frame, cel, tag, playback, onion skin and export commands (acms-app
+-- anim_commands.rs tests), run through the registry.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::heap::{hp_len, hp_get, hp_free}
+use self::command::{params_new, params_free, params_clone, params_equal, params_with_int, params_with_bool, params_with_text}
+use self::sprite::{DIR_FORWARD, DIR_REVERSE, DIR_PINGPONG, sprite_frame_duration, sprite_pixel, sprite_tags, sprite_linked_frames, sprite_link_groups, sprite_clone, sprite_equal, sprite_free, tag_name, tag_from, tag_to, tag_direction, tag_color}
+use self::document::{doc_active_layer}
+use self::tool::{BUTTON_PRIMARY, pointer_event}
+use self::editor::{ed_pointer_down, ed_is_interacting}
+use self::compositor::{MAX_ONION_FRAMES}
+use self::iofile::{io_read_file}
+use self::png::{png_decode}
+use self::json::{js_parse, js_get, js_len, js_at, js_text}
+use self::gif::{gif_read, gr_width, gr_height, gr_count, gr_free}
+use self::testkit::{testkit_temp_path, testkit_cleanup}
+use self::appstate::{AppState, MAX_PREVIEW_SCALE, DLG_NONE, DLG_TAG, DLG_FRAME_DURATION, DLG_EXPORT, FR_NONE, FR_EXPORT, EXPORT_GIF, EXPORT_SHEET, EXPORT_SEQUENCE, log_len, log_at, range_first, range_last, st_tick_playback}
+use self::cmdfixture::{FX_RED, FX_L1, fixture_new, fixture_with_sprite, run, run_with, is_enabled, int_param, text_param, path_params, sprite_of, doc_of, draw_line, message, message_says, says, history_len, history_at, history_tail, history_has, frame, frames, mark, marks, select, four_frames, ints_text}
+
+task frames_are_added_after_the_one_shown_and_shown_in_turn() -> void {
+    pilot st = fixture_with_sprite()
+    test_assert("one frame: no delete", not is_enabled(st, "frame.delete"))
+    test_assert("one frame: no next", not is_enabled(st, "frame.next"))
+    mark(st, 5)
+    run(st, "frame.new")
+    test_assert_int("two frames", 2, frames(st))
+    test_assert_int("the new frame is shown", 1, frame(st))
+    test_assert_word("marks after new", "5 -", marks(st))
+    run(st, "frame.first")
+    run(st, "frame.duplicate")
+    test_assert_int("the copy is shown", 1, frame(st))
+    test_assert_word("marks after duplicate", "5 5 -", marks(st))
+    test_assert_word("history", "Mark | New Frame | Duplicate Frame", history_tail(st, 3))
+    test_assert_int("three steps", 3, history_len(st))
+
+    -- Stepping wraps around at both ends.
+    run(st, "frame.next")
+    run(st, "frame.next")
+    test_assert_int("next wraps", 0, frame(st))
+    run(st, "frame.previous")
+    test_assert_int("previous wraps", 2, frame(st))
+    run(st, "frame.first")
+    test_assert_int("first", 0, frame(st))
+    run(st, "frame.last")
+    test_assert_int("last", 2, frame(st))
+    run_with(st, "frame.goto", int_param("frame", 1))
+    test_assert_int("goto", 1, frame(st))
+    run_with(st, "frame.goto", int_param("frame", 9))
+    test_assert("goto past the end", message_says(st, "no frame"))
+    -- Going from frame to frame is not something to undo.
+    test_assert_int("moving around adds no steps", 3, history_len(st))
+
+    run(st, "edit.undo")
+    test_assert_int("undo the duplicate: frames", 2, frames(st))
+    test_assert_int("undo the duplicate: shown", 1, frame(st))
+}
+
+task frames_are_deleted_one_or_several_but_never_all() -> void {
+    pilot st = four_frames()
+    run(st, "frame.next")
+    run(st, "frame.delete")
+    test_assert_word("one deleted", "0 2 3", marks(st))
+    test_assert_int("shown after delete", 1, frame(st))
+
+    -- The frames selected in the timeline go together, as one step.
+    select(st, 1, false)
+    select(st, 2, true)
+    run(st, "frame.delete")
+    test_assert_word("two deleted", "0", marks(st))
+    test_assert_int("shown after deleting two", 0, frame(st))
+    test_assert_int("selection gone", -1, st.range_layer)
+    run(st, "edit.undo")
+    test_assert_word("undo brings both back", "0 2 3", marks(st))
+
+    select(st, 0, false)
+    select(st, 2, true)
+    run(st, "frame.delete")
+    test_assert("never all", message_says(st, "at least one frame"))
+    test_assert_int("nothing deleted", 3, frames(st))
+}
+
+task durations(st: AppState) -> word {
+    pilot s = sprite_of(st)
+    pilot mut out = ""
+    for each f in 0..frames(st) {
+        if f > 0 { out = out + " " }
+        pilot ms = sprite_frame_duration(s, f)
+        out = out + "{ms}"
+    }
+    give back out
+}
+
+task places(from: int, to: int) -> int {
+    give back params_with_int(params_with_int(params_new(), "from", from), "to", to)
+}
+
+task frames_move_and_durations_are_set() -> void {
+    pilot st = four_frames()
+    run_with(st, "frame.move", places(0, 2))
+    test_assert_word("moved", "1 2 0 3", marks(st))
+    test_assert_int("the moved frame is shown", 2, frame(st))
+    run_with(st, "frame.move", places(0, 9))
+    test_assert("move past the end", message_says(st, "no frame"))
+
+    run(st, "frame.set_duration")
+    test_assert_int("duration dialog", DLG_FRAME_DURATION, st.dlg_kind)
+    test_assert_int("duration dialog ms", 100, st.dlg_a)
+    st.dlg_kind = DLG_NONE
+    run_with(st, "frame.set_duration", int_param("ms", 40))
+    test_assert_word("shown frame's duration", "100 100 40 100", durations(st))
+    run_with(st, "frame.set_duration", params_with_int(int_param("ms", 250), "frame", 0))
+    test_assert_word("frame 0's duration", "250 100 40 100", durations(st))
+    -- With several frames selected, all of them, as one step.
+    select(st, 1, false)
+    select(st, 3, true)
+    pilot steps = history_len(st)
+    run_with(st, "frame.set_duration", int_param("ms", 60))
+    test_assert_word("selected frames' durations", "250 60 60 60", durations(st))
+    test_assert_int("one step", steps + 1, history_len(st))
+    run_with(st, "frame.set_duration", int_param("ms", -5))
+    test_assert_int("at least 1 ms", 1, sprite_frame_duration(sprite_of(st), 1))
+}
+
+task select_params(layer: int, f: int, extend: bool) -> int {
+    give back params_with_bool(params_with_int(params_with_int(params_new(), "layer", layer), "frame", f), "extend", extend)
+}
+
+task selecting_in_the_timeline_picks_the_layer_and_frame() -> void {
+    pilot st = four_frames()
+    run(st, "layer.new")
+    pilot upper = doc_active_layer(doc_of(st))
+    select(st, 2, false)
+    test_assert_int("layer picked", FX_L1, doc_active_layer(doc_of(st)))
+    test_assert_int("frame picked", 2, frame(st))
+    test_assert_int("range layer", FX_L1, st.range_layer)
+    test_assert_int("range first", 2, range_first(st))
+    test_assert_int("range last", 2, range_last(st))
+
+    -- Extending keeps where it began, in either direction.
+    select(st, 0, true)
+    test_assert_int("anchor kept", 2, st.range_anchor)
+    test_assert_int("extended first", 0, range_first(st))
+    test_assert_int("extended last", 2, range_last(st))
+    test_assert_int("shown while extending", 0, frame(st))
+    select(st, 3, true)
+    test_assert_int("other way first", 2, range_first(st))
+    test_assert_int("other way last", 3, range_last(st))
+
+    -- On another layer it starts afresh.
+    run_with(st, "timeline.select", select_params(upper, 1, true))
+    test_assert_int("other layer", upper, st.range_layer)
+    test_assert_int("afresh first", 1, range_first(st))
+    test_assert_int("afresh last", 1, range_last(st))
+
+    run_with(st, "timeline.select", int_param("frame", 12))
+    test_assert("select past the end", message_says(st, "no frame"))
+    run_with(st, "timeline.select", int_param("layer", 99))
+    test_assert("select a missing layer", message_says(st, "no layer"))
+    test_assert("selecting is not a step", not history_has(st, "Select Cel"))
+}
+
+task cel_params(f: int, to: int, dup: bool) -> int {
+    pilot p = params_with_int(params_with_int(params_new(), "layer", FX_L1), "frame", f)
+    give back params_with_bool(params_with_int(params_with_int(p, "to_layer", FX_L1), "to_frame", to), "copy", dup)
+}
+
+task linked(st: AppState, layer: int, f: int) -> word {
+    pilot v = sprite_linked_frames(sprite_of(st), layer, f)
+    pilot out = ints_text(v)
+    hp_free(v)
+    give back out
+}
+
+task link_groups(st: AppState) -> word {
+    pilot v = sprite_link_groups(sprite_of(st))
+    pilot out = ints_text(v)
+    hp_free(v)
+    give back out
+}
+
+task cels_are_moved_copied_linked_and_unlinked() -> void {
+    pilot st = four_frames()
+    run_with(st, "cel.move", cel_params(0, 3, false))
+    test_assert_word("moved", "- 1 2 0", marks(st))
+    test_assert_int("shown after move", 3, frame(st))
+    run_with(st, "cel.move", cel_params(1, 0, true))
+    test_assert_word("copied", "1 1 2 0", marks(st))
+    test_assert_word("move then copy", "Move Cel | Copy Cel", history_tail(st, 2))
+    run_with(st, "cel.move", cel_params(1, 8, false))
+    test_assert("move past the end", message_says(st, "no frame"))
+
+    -- Linking needs several cels selected.
+    select(st, 2, false)
+    run(st, "cel.link")
+    test_assert("link one cel", message_says(st, "Shift+click"))
+    select(st, 3, true)
+    run(st, "cel.link")
+    test_assert_word("linked marks", "1 1 2 2", marks(st))
+    test_assert_word("linked frames", "2 3", linked(st, FX_L1, 3))
+    -- Drawing on one shows on the other.
+    run_with(st, "frame.goto", int_param("frame", 3))
+    draw_line(st, 6)
+    test_assert_int("drawn through the link", FX_RED, sprite_pixel(sprite_of(st), FX_L1, 2, 5, 6))
+    test_assert_int("not on the unlinked frame", 0, sprite_pixel(sprite_of(st), FX_L1, 1, 5, 6))
+
+    run(st, "cel.unlink")
+    test_assert_word("no links", "", link_groups(st))
+    draw_line(st, 9)
+    test_assert_int("unlinked", 0, sprite_pixel(sprite_of(st), FX_L1, 2, 5, 9))
+    test_assert_word("link history", "Link Cels | Pencil | Unlink Cels | Pencil", history_tail(st, 4))
+}
+
+-- The tags as "name from-to direction; ...".
+task tags(st: AppState) -> word {
+    pilot v = sprite_tags(sprite_of(st))
+    pilot mut out = ""
+    for each i in 0..hp_len(v) {
+        pilot t = hp_get(v, i)
+        if i > 0 { out = out + "; " }
+        pilot from = tag_from(t)
+        pilot to = tag_to(t)
+        pilot dir = tag_direction(t)
+        out = out + tag_name(t) + " {from}-{to} {dir}"
+    }
+    give back out
+}
+
+task tag_params(name: word, from: int, to: int, dir: word) -> int {
+    pilot mut p = text_param("name", name)
+    if from >= 0 { p = params_with_int(p, "from", from) }
+    if to >= 0 { p = params_with_int(p, "to", to) }
+    if dir != "" { p = params_with_text(p, "direction", dir) }
+    give back p
+}
+
+task tags_are_made_changed_and_deleted() -> void {
+    pilot st = four_frames()
+    select(st, 1, false)
+    select(st, 2, true)
+    -- Without a name the dialog opens, filled in from the selected frames.
+    run(st, "tag.new")
+    test_assert_int("tag dialog", DLG_TAG, st.dlg_kind)
+    test_assert_int("a new tag", -1, st.dlg_a)
+    test_assert_int("dialog from", 1, st.dlg_b)
+    test_assert_int("dialog to", 2, st.dlg_c)
+    test_assert_word("dialog name", "Tag 1", st.dlg_text)
+    st.dlg_kind = DLG_NONE
+
+    run_with(st, "tag.new", tag_params("Walk", 1, 3, "pingpong"))
+    run_with(st, "tag.new", text_param("name", "Here"))
+    test_assert_word("two tags", "Walk 1-3 {DIR_PINGPONG}; Here 1-2 {DIR_FORWARD}", tags(st))
+    -- Each new tag gets the next colour.
+    pilot v = sprite_tags(sprite_of(st))
+    test_assert("different colours", tag_color(hp_get(v, 0)) != tag_color(hp_get(v, 1)))
+
+    run_with(st, "tag.edit", int_param("tag", 1))
+    test_assert_int("edit dialog", DLG_TAG, st.dlg_kind)
+    test_assert_int("edit dialog tag", 1, st.dlg_a)
+    st.dlg_kind = DLG_NONE
+    run_with(st, "tag.edit", params_with_text(params_with_int(params_with_text(int_param("tag", 1), "name", "  Idle "), "to", 1), "direction", "reverse"))
+    test_assert_word("renamed", "Walk 1-3 {DIR_PINGPONG}; Idle 1-1 {DIR_REVERSE}", tags(st))
+
+    run_with(st, "tag.new", text_param("name", " "))
+    test_assert("blank name", message_says(st, "needs a name"))
+    run_with(st, "tag.new", tag_params("x", -1, 9, ""))
+    test_assert("tag past the end", message_says(st, "frame"))
+    run_with(st, "tag.new", tag_params("x", -1, -1, "up"))
+    test_assert("bad direction", message_says(st, "not a direction"))
+    run_with(st, "tag.edit", int_param("tag", 5))
+    test_assert("edit a missing tag", message_says(st, "no tag"))
+
+    -- Deleting a tag keeps the playing tag pointing at the same tag.
+    run_with(st, "playback.set_tag", int_param("tag", 1))
+    run_with(st, "tag.delete", int_param("tag", 0))
+    test_assert_int("playing tag follows", 0, st.play_tag)
+    run_with(st, "tag.delete", int_param("tag", 0))
+    test_assert_int("playing tag gone", -1, st.play_tag)
+    test_assert_word("no tags", "", tags(st))
+    run(st, "edit.undo")
+    run(st, "edit.undo")
+    test_assert_int("undo brings both back", 2, hp_len(sprite_tags(sprite_of(st))))
+}
+
+task playing_moves_through_the_frames_and_stopping_goes_back() -> void {
+    pilot st = four_frames()
+    run_with(st, "frame.goto", int_param("frame", 1))
+    run(st, "playback.toggle")
+    test_assert("playing", st.playing)
+    -- The first tick only starts the clock.
+    test_assert_int("first tick", 100, st_tick_playback(st, 10.0))
+    test_assert_int("first tick frame", 1, frame(st))
+    test_assert_int("second tick", 38, st_tick_playback(st, 10.0625))
+    test_assert_int("second tick frame", 1, frame(st))
+    st_tick_playback(st, 10.125)
+    test_assert_int("next frame", 2, frame(st))
+    st_tick_playback(st, 10.375)
+    test_assert_int("wrapped", 0, frame(st))
+    -- Playing is not editing.
+    test_assert("not a step", not history_has(st, "Play / Stop"))
+    pilot steps = history_len(st)
+
+    run(st, "playback.toggle")
+    test_assert("stopped", not st.playing)
+    test_assert_int("back where it began", 1, frame(st))
+    test_assert_int("no tick when stopped", -1, st_tick_playback(st, 11.0))
+    test_assert_int("no steps", steps, history_len(st))
+
+    -- Picking a frame by hand stops it where the user put it.
+    run(st, "playback.toggle")
+    st_tick_playback(st, 20.0)
+    run(st, "frame.last")
+    test_assert("picking stops", not st.playing)
+    test_assert_int("where the user put it", 3, frame(st))
+}
+
+task a_tag_can_be_looped_and_a_stroke_holds_the_frame() -> void {
+    pilot st = four_frames()
+    run_with(st, "tag.new", tag_params("Pair", 2, 3, ""))
+    run_with(st, "playback.set_tag", int_param("tag", 0))
+    test_assert_int("playing tag", 0, st.play_tag)
+    run_with(st, "frame.goto", int_param("frame", 2))
+    run(st, "playback.toggle")
+    st_tick_playback(st, 0.0)
+    pilot mut seen = ""
+    for each step in 1..6 {
+        -- Just past each tenth of a second, when the next frame is due.
+        st_tick_playback(st, step.to_num() * 0.1 + 0.001)
+        pilot f = frame(st)
+        seen = seen + "{f}"
+    }
+    test_assert_word("loops the tag", "32323", seen)
+
+    -- While a stroke is being drawn, time stands still.
+    ed_pointer_down(st.ed, pointer_event(4, 4, BUTTON_PRIMARY))
+    st_tick_playback(st, 0.95)
+    test_assert_int("held", 3, frame(st))
+    test_assert("still drawing", ed_is_interacting(st.ed))
+
+    run_with(st, "playback.set_tag", int_param("tag", -1))
+    test_assert_int("no tag", -1, st.play_tag)
+    run_with(st, "playback.set_tag", int_param("tag", 7))
+    test_assert("missing tag", message_says(st, "no tag"))
+}
+
+task onion_skin_and_preview_settings() -> void {
+    pilot st = fixture_new()
+    run(st, "onion.toggle")
+    test_assert("onion on", st.onion_enabled)
+    run_with(st, "onion.toggle", params_with_bool(params_new(), "on", false))
+    test_assert("onion off", not st.onion_enabled)
+    run_with(st, "onion.set", params_with_bool(params_with_int(params_with_int(int_param("before", 3), "after", 99), "opacity", 300), "tint", false))
+    test_assert_int("before", 3, st.onion_before)
+    test_assert_int("after capped", MAX_ONION_FRAMES, st.onion_after)
+    test_assert_int("opacity capped", 255, st.onion_opacity)
+    test_assert("no tint", not st.onion_tint)
+    run_with(st, "onion.set", int_param("before", 0))
+    test_assert_int("before 0", 0, st.onion_before)
+    test_assert_int("after kept", MAX_ONION_FRAMES, st.onion_after)
+
+    run_with(st, "preview.set", int_param("scale", 4))
+    run_with(st, "preview.set", params_with_bool(params_new(), "tiled", true))
+    test_assert_int("preview scale", 4, st.preview_scale)
+    test_assert("preview tiled", st.preview_tiled)
+    run_with(st, "preview.set", int_param("scale", 400))
+    test_assert_int("preview scale capped", MAX_PREVIEW_SCALE, st.preview_scale)
+}
+
+task export_asks(st: AppState, command: word, kind: int) -> void {
+    run(st, command)
+    test_assert_int("export dialog: " + command, DLG_EXPORT, st.dlg_kind)
+    test_assert_int("export kind: " + command, kind, st.dlg_a)
+    st.dlg_kind = DLG_NONE
+    -- With settings but no path, the file dialog is next.
+    pilot settings = int_param("tag", 0)
+    run_with(st, command, params_clone(settings))
+    test_assert_int("file request: " + command, FR_EXPORT, st.fr_kind)
+    test_assert_word("file request command", command, st.fr_command)
+    test_assert("file request params", params_equal(st.fr_params, settings))
+    st.fr_kind = FR_NONE
+    params_free(settings)
+}
+
+task exports_ask_for_settings_then_a_file_then_write_it() -> void {
+    pilot st = four_frames()
+    run_with(st, "tag.new", tag_params("Walk", 1, 3, "pingpong"))
+    export_asks(st, "file.export_gif", EXPORT_GIF)
+    export_asks(st, "file.export_sheet", EXPORT_SHEET)
+    export_asks(st, "file.export_sequence", EXPORT_SEQUENCE)
+
+    -- A GIF of the tag: there and back.
+    pilot gif = testkit_temp_path("anim.gif")
+    run_with(st, "file.export_gif", params_with_int(params_with_int(path_params(gif), "tag", 0), "scale", 2))
+    pilot g = gif_read(io_read_file(gif))
+    test_assert_int("gif width", 32, gr_width)
+    test_assert_int("gif height", 32, gr_height)
+    test_assert_int("gif frames", 4, gr_count(g))
+    gr_free(g)
+
+    -- A sheet with its metadata.
+    pilot png = testkit_temp_path("sheet.png")
+    pilot json = testkit_temp_path("sheet.json")
+    run_with(st, "file.export_sheet", params_with_int(params_with_int(params_with_text(path_params(png), "layout", "columns"), "per_line", 2), "padding", 1))
+    pilot sheet = png_decode(io_read_file(png))
+    test_assert_int("sheet width", 1 + 17 * 2, sheet.w)
+    test_assert_int("sheet height", 1 + 17 * 2, sheet.h)
+    pilot meta_bytes = io_read_file(json)
+    pilot meta = js_parse(meta_bytes, 0, meta_bytes.length())
+    test_assert_int("sheet frames", 4, js_len(js_get(meta, "frames")))
+    test_assert_word("sheet tag", "Walk", js_text(js_get(js_at(js_get(js_get(meta, "meta"), "frameTags"), 0), "name")))
+    test_assert("export logged", says(log_at(log_len() - 1), "4 frames, with .json"))
+
+    -- A PNG sequence of every frame.
+    pilot target = testkit_temp_path("frames.png")
+    pilot first = testkit_temp_path("frames_1.png")
+    run_with(st, "file.export_sequence", path_params(target))
+    test_assert("first frame file", fs::exists(first))
+    test_assert("no file under the plain name", not fs::exists(target))
+    for each n in 1..5 { testkit_cleanup(testkit_temp_path("frames_{n}.png")) }
+
+    -- Failures are said out loud, and nothing here is an undo step.
+    run_with(st, "file.export_sheet", params_with_text(path_params(png), "layout", "spiral"))
+    test_assert("bad layout", message_says(st, "not a sheet layout"))
+    run_with(st, "file.export_gif", params_with_int(path_params(gif), "scale", 0))
+    test_assert("bad scale", message_says(st, "Could not export"))
+    run_with(st, "file.export_gif", params_with_int(path_params(gif), "tag", 9))
+    test_assert("missing tag", message_says(st, "no tag"))
+    for each i in 0..history_len(st) {
+        test_assert("exporting is not a step", not says(history_at(st, i), "Export"))
+    }
+    testkit_cleanup(gif)
+    testkit_cleanup(png)
+    testkit_cleanup(json)
+}
+
+task an_animation_survives_saving_and_opening() -> void {
+    pilot st = four_frames()
+    select(st, 0, false)
+    select(st, 1, true)
+    run(st, "cel.link")
+    run_with(st, "frame.set_duration", int_param("ms", 70))
+    run_with(st, "tag.new", text_param("name", "Start"))
+    pilot saved = testkit_temp_path("animation.acms")
+    run_with(st, "file.save_as", path_params(saved))
+    pilot before = sprite_clone(sprite_of(st))
+    run(st, "file.close")
+    run_with(st, "file.open", path_params(saved))
+    test_assert("same sprite", sprite_equal(sprite_of(st), before))
+    test_assert_word("tag", "Start", tag_name(hp_get(sprite_tags(sprite_of(st)), 0)))
+    test_assert_word("links", "{FX_L1} 2 0 1", link_groups(st))
+    sprite_free(before)
+    testkit_cleanup(saved)
+}
+
+task main() {
+    frames_are_added_after_the_one_shown_and_shown_in_turn()
+    frames_are_deleted_one_or_several_but_never_all()
+    frames_move_and_durations_are_set()
+    selecting_in_the_timeline_picks_the_layer_and_frame()
+    cels_are_moved_copied_linked_and_unlinked()
+    tags_are_made_changed_and_deleted()
+    playing_moves_through_the_frames_and_stopping_goes_back()
+    a_tag_can_be_looped_and_a_stroke_holds_the_frame()
+    onion_skin_and_preview_settings()
+    exports_ask_for_settings_then_a_file_then_write_it()
+    an_animation_survives_saving_and_opening()
+}
