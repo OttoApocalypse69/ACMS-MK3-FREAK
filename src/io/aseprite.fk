@@ -1,0 +1,1148 @@
+-- acms::aseprite: reading Aseprite files (.aseprite, .ase). Port of acms-io/src/aseprite.rs.
+--
+-- The Rust ACMS hands the file to the aseprite-loader crate (0.4.2) and turns what it finds
+-- into a sprite. There is no such crate here, so the first half of this module is a port of
+-- that parser: it accepts and refuses the same files, by the same rules (see "The parser"
+-- below). Its reasons for refusing a file are worded here, not copied from the crate's
+-- debug output. The second half is the import itself. Whatever ACMS has no place for is left
+-- out and named in the notes (io_notes), so that nothing goes missing quietly.
+use self::heap::{hp_with_capacity, hp_get, hp_set, hp_len, hp_push, hp_free}
+use self::table::{im_new, im_get, im_put, im_has, im_free, im_sorted_keys}
+use self::color::{rgb, rgba, color_r, color_g, color_b, color_a, color_normalized}
+use self::geom::{rect}
+use self::image::{Image, img_new, img_get, img_set, img_free}
+use self::palette::{MAX_PALETTE_COLORS, pal_new, pal_push, pal_free, pal_default}
+use self::layer::{BLEND_NORMAL, BLEND_MULTIPLY, BLEND_SCREEN, BLEND_OVERLAY, BLEND_ADD, layer_image, layer_group, layer_set_visible, layer_set_image_props, tree_free}
+use self::tiles::{slice_new, slice_set_center, slice_set_pivot}
+use self::sprite::{MAX_SPRITE_SIZE, MAX_FRAMES, MAX_LAYERS, MAX_TAGS, MAX_SLICES, MAX_GROUP_DEPTH, MAX_FRAME_MS, DIR_FORWARD, DIR_REVERSE, DIR_PINGPONG, cel_sources_new, cel_sources_push, sprite_from_parts, sprite_with_links, sprite_with_tags, sprite_set_slices, tag_new, tags_free, vec_free_with}
+use self::zlib::{zl_error, zl_inflate}
+use self::iofile::{io_status, io_invalid, io_unsupported, io_sprite, io_read_file, io_notes_clear, io_note}
+use self::palfile::{pf_extension}
+
+-- The colour slices are given; Aseprite's own default.
+pilot ASE_SLICE_COLOR = 0x0000FFFF
+
+-- Most frames × layers a file may have: the parser keeps a place for every cel of every
+-- frame, whether it is there or not.
+pilot ASE_MAX_CEL_SLOTS = 1048576
+-- Most bytes the pixels of all cels may unpack to together.
+pilot ASE_MAX_DECODED_BYTES = 1073741824
+
+-- Chunk types (Aseprite's docs/ase-file-specs.md).
+pilot ASE_OLD_PALETTE_4 = 4
+pilot ASE_OLD_PALETTE_11 = 17
+pilot ASE_LAYER = 8196
+pilot ASE_CEL = 8197
+pilot ASE_CEL_EXTRA = 8198
+pilot ASE_COLOR_PROFILE = 8199
+pilot ASE_EXTERNAL_FILES = 8200
+pilot ASE_MASK = 8214
+pilot ASE_TAGS = 8216
+pilot ASE_PALETTE = 8217
+pilot ASE_USER_DATA = 8224
+pilot ASE_SLICE = 8226
+pilot ASE_TILESET = 8227
+
+-- Layer types and flags.
+pilot ASE_NORMAL_LAYER = 0
+pilot ASE_GROUP_LAYER = 1
+pilot ASE_FLAG_VISIBLE = 1
+pilot ASE_FLAG_EDITABLE = 2
+pilot ASE_FLAG_BACKGROUND = 8
+
+-- Cel types.
+pilot ASE_CEL_RAW = 0
+pilot ASE_CEL_LINKED = 1
+pilot ASE_CEL_COMPRESSED = 2
+
+-- Little-endian numbers; the caller has checked there are enough bytes.
+task ase_u16(b: ByteBuffer, at: int) -> int {
+    give back b.byte_at(at) | (b.byte_at(at + 1) << 8)
+}
+
+task ase_u32(b: ByteBuffer, at: int) -> int {
+    give back ase_u16(b, at) | (ase_u16(b, at + 2) << 16)
+}
+
+task ase_i16(b: ByteBuffer, at: int) -> int {
+    pilot v = ase_u16(b, at)
+    if v >= 32768 { give back v - 65536 }
+    give back v
+}
+
+task ase_i32(b: ByteBuffer, at: int) -> int {
+    pilot v = ase_u32(b, at)
+    if v >= 2147483648 { give back v - 4294967296 }
+    give back v
+}
+
+-- Whether a file name looks like an Aseprite file.
+task is_aseprite_path(path: word) -> bool {
+    pilot ext = pf_extension(path)
+    give back ext == "aseprite" or ext == "ase"
+}
+
+-- The look-over --------------------------------------------------------------------------
+
+-- Looks a file over before it is parsed, which would make room for every cel of every frame
+-- at once. The parser reads every frame in the file, whatever the header says, so the frames
+-- are counted to the end; so are layers, tags and slices. 0 or -IOE_UNSUPPORTED.
+--
+-- (The Rust version also hides user data chunks from its parser, which reads the properties
+-- in them by calling itself with no end. This parser skips user data chunks altogether.)
+task ase_prescan(b: ByteBuffer) -> int {
+    pilot n = b.length()
+    if n < 8 { give back 0 }
+    pilot claimed = ase_u16(b, 6)
+    pilot mut layers = 0
+    pilot mut tags = 0
+    pilot mut slices = 0
+    pilot mut found = 0
+    pilot mut at = 128
+    pilot mut walking = true
+    while walking and at < n {
+        if at + 4 > n {
+            walking = false
+        } else {
+            pilot size = ase_u32(b, at)
+            if size < 16 {
+                walking = false
+            } else {
+                found = found + 1
+                pilot mut end = at + size
+                if end > n { end = n }
+                pilot mut chunk = at + 16
+                pilot mut chunks = true
+                while chunks and chunk + 6 <= end {
+                    pilot chunk_size = ase_u32(b, chunk)
+                    pilot kind = ase_u16(b, chunk + 4)
+                    if kind == ASE_LAYER { layers = layers + 1 }
+                    if kind == ASE_TAGS and chunk + 8 <= n { tags = tags + ase_u16(b, chunk + 6) }
+                    if kind == ASE_SLICE { slices = slices + 1 }
+                    if chunk_size < 6 {
+                        chunks = false
+                    } else {
+                        chunk = chunk + chunk_size
+                    }
+                }
+                at = at + size
+            }
+        }
+    }
+    pilot mut frames = found
+    if claimed > frames { frames = claimed }
+    if frames > MAX_FRAMES { give back ase_too_many(frames, MAX_FRAMES, "frames") }
+    if layers > MAX_LAYERS { give back ase_too_many(layers, MAX_LAYERS, "layers") }
+    if tags > MAX_TAGS { give back ase_too_many(tags, MAX_TAGS, "tags") }
+    if slices > MAX_SLICES { give back ase_too_many(slices, MAX_SLICES, "slices") }
+    pilot mut counted = layers
+    if counted < 1 { counted = 1 }
+    if frames * counted > ASE_MAX_CEL_SLOTS {
+        give back io_unsupported("the file has {frames} frames of {layers} layers, more than ACMS can open")
+    }
+    give back 0
+}
+
+task ase_too_many(count: int, limit: int, what: word) -> int {
+    give back io_unsupported("the file has {count} {what}; ACMS opens at most {limit}")
+}
+
+-- The parser ----------------------------------------------------------------------------
+--
+-- What aseprite-loader 0.4.2 reads, and when it gives up (all of it ends the file):
+-- - a 128-byte header with the magic number A5E0 and eight zero bytes after the speed;
+-- - after it, one or more frames that take up the rest of the file exactly; a frame's size
+--   is at least 4 and it must fit, it starts with F1FA, and it holds the number of chunks
+--   its header says (the newer 32-bit count, or the old 16-bit one when that is 0);
+-- - each chunk's size is at least 4 and must fit in its frame; the known chunk types must
+--   hold the fields the specification gives them (strings in valid UTF-8); a tag whose first
+--   frame is after its last, a new palette chunk whose first index is after its last or
+--   past 255, and a cel for a layer that does not exist are errors;
+-- - an indexed file must have a palette: from its new palette chunks, else its old ones.
+
+-- What the parser found. Layers, frames and tags in parallel lists; cels and slices too.
+pilot mut ase_why: word = ""
+pilot mut ase_width = 0
+pilot mut ase_height = 0
+pilot mut ase_depth = 0
+pilot mut ase_flags = 0
+pilot mut ase_transparent = 0
+pilot mut ase_color_count = 0
+
+pilot mut ase_l_flags: List<int> = []
+pilot mut ase_l_type: List<int> = []
+pilot mut ase_l_level: List<int> = []
+pilot mut ase_l_blend: List<int> = []
+pilot mut ase_l_opacity: List<int> = []
+pilot mut ase_l_names: List<word> = []
+
+pilot mut ase_durations: List<int> = []
+
+-- Cels: the frame and layer they are in, where, their opacity and type, and their content
+-- (image: width, height, where the pixel data starts and how long it is; link: the frame).
+pilot mut ase_c_frame: List<int> = []
+pilot mut ase_c_layer: List<int> = []
+pilot mut ase_c_x: List<int> = []
+pilot mut ase_c_y: List<int> = []
+pilot mut ase_c_opacity: List<int> = []
+pilot mut ase_c_type: List<int> = []
+pilot mut ase_c_w: List<int> = []
+pilot mut ase_c_h: List<int> = []
+pilot mut ase_c_at: List<int> = []
+pilot mut ase_c_len: List<int> = []
+pilot mut ase_c_link: List<int> = []
+
+pilot mut ase_t_from: List<int> = []
+pilot mut ase_t_to: List<int> = []
+pilot mut ase_t_dir: List<int> = []
+pilot mut ase_t_color: List<int> = []
+pilot mut ase_t_names: List<word> = []
+
+-- Slices: the first key of each (x, y, width, height), how many keys there are, and the
+-- nine-patch centre and pivot of that key where the flags say they are there.
+pilot mut ase_s_names: List<word> = []
+pilot mut ase_s_keys: List<int> = []
+pilot mut ase_s_x: List<int> = []
+pilot mut ase_s_y: List<int> = []
+pilot mut ase_s_w: List<int> = []
+pilot mut ase_s_h: List<int> = []
+pilot mut ase_s_has_center: List<int> = []
+pilot mut ase_s_cx: List<int> = []
+pilot mut ase_s_cy: List<int> = []
+pilot mut ase_s_cw: List<int> = []
+pilot mut ase_s_ch: List<int> = []
+pilot mut ase_s_has_pivot: List<int> = []
+pilot mut ase_s_px: List<int> = []
+pilot mut ase_s_py: List<int> = []
+
+-- The palette of an indexed file: 256 colours, 0xRRGGBBAA, from the new palette chunks;
+-- the old chunks of type 4 and 0x11 fill their own until the end decides which is used.
+pilot mut ase_palette: List<int> = []
+pilot mut ase_new_palette_set = false
+pilot mut ase_old4_set = false
+pilot mut ase_old11_set = false
+pilot mut ase_old4: List<int> = []
+pilot mut ase_old11: List<int> = []
+pilot mut ase_old4_used = false
+pilot mut ase_old11_used = false
+pilot mut ase_new_used = false
+
+task ase_reset() -> void {
+    ase_why = ""
+    ase_l_flags.clear()
+    ase_l_type.clear()
+    ase_l_level.clear()
+    ase_l_blend.clear()
+    ase_l_opacity.clear()
+    ase_l_names.clear()
+    ase_durations.clear()
+    ase_c_frame.clear()
+    ase_c_layer.clear()
+    ase_c_x.clear()
+    ase_c_y.clear()
+    ase_c_opacity.clear()
+    ase_c_type.clear()
+    ase_c_w.clear()
+    ase_c_h.clear()
+    ase_c_at.clear()
+    ase_c_len.clear()
+    ase_c_link.clear()
+    ase_t_from.clear()
+    ase_t_to.clear()
+    ase_t_dir.clear()
+    ase_t_color.clear()
+    ase_t_names.clear()
+    ase_s_names.clear()
+    ase_s_keys.clear()
+    ase_s_x.clear()
+    ase_s_y.clear()
+    ase_s_w.clear()
+    ase_s_h.clear()
+    ase_s_has_center.clear()
+    ase_s_cx.clear()
+    ase_s_cy.clear()
+    ase_s_cw.clear()
+    ase_s_ch.clear()
+    ase_s_has_pivot.clear()
+    ase_s_px.clear()
+    ase_s_py.clear()
+    ase_palette.clear()
+    ase_old4.clear()
+    ase_old11.clear()
+    for each i in 0..256 {
+        ase_palette.push(0)
+        ase_old4.push(0)
+        ase_old11.push(0)
+    }
+    ase_new_used = false
+    ase_old4_used = false
+    ase_old11_used = false
+    ase_new_palette_set = false
+    ase_old4_set = false
+    ase_old11_set = false
+    ase_old4_failed = false
+    ase_old11_failed = false
+}
+
+-- Records why the file cannot be read (the first reason only); gives back false to chain.
+task ase_bad(why: word) -> bool {
+    if ase_why == "" { ase_why = why }
+    give back false
+}
+
+-- Whether bytes [at, at + count) are inside [0, end).
+task ase_fits(at: int, count: int, end: int) -> bool {
+    give back count >= 0 and at + count <= end
+}
+
+-- Whether b[at..at + count) is valid UTF-8 (no overlong forms, surrogates or code points
+-- past U+10FFFF), as Rust's str::from_utf8 wants it.
+task ase_utf8_ok(b: ByteBuffer, at: int, count: int) -> bool {
+    pilot mut i = at
+    pilot stop = at + count
+    while i < stop {
+        pilot c = b.byte_at(i)
+        if c < 128 {
+            i = i + 1
+        } else {
+            pilot mut need = 0
+            pilot mut low = 128
+            pilot mut high = 191
+            if c >= 194 and c <= 223 { need = 1 }
+            if c >= 224 and c <= 239 { need = 2 }
+            if c >= 240 and c <= 244 { need = 3 }
+            if need == 0 { give back false }
+            if c == 224 { low = 160 }
+            if c == 237 { high = 159 }
+            if c == 240 { low = 144 }
+            if c == 244 { high = 143 }
+            if i + need >= stop { give back false }
+            for each k in 1..(need + 1) {
+                pilot d = b.byte_at(i + k)
+                if k == 1 {
+                    if d < low or d > high { give back false }
+                } else if d < 128 or d > 191 {
+                    give back false
+                }
+            }
+            i = i + need + 1
+        }
+    }
+    give back true
+}
+
+-- Reading a string (a 16-bit length, then the bytes) at ase_at; "" with a reason recorded
+-- when it does not fit or is not UTF-8. ase_ok says whether it worked.
+pilot mut ase_at = 0
+pilot mut ase_ok = true
+
+task ase_string(b: ByteBuffer, end: int) -> word {
+    if not ase_fits(ase_at, 2, end) {
+        ase_ok = ase_bad("a name is cut short")
+        give back ""
+    }
+    pilot len = ase_u16(b, ase_at)
+    if not ase_fits(ase_at + 2, len, end) {
+        ase_ok = ase_bad("a name is cut short")
+        give back ""
+    }
+    if not ase_utf8_ok(b, ase_at + 2, len) {
+        ase_ok = ase_bad("a name is not valid UTF-8")
+        give back ""
+    }
+    pilot mut text = ""
+    if len > 0 {
+        pilot part = b.slice(ase_at + 2, len)
+        text = part.to_word()
+        part.release()
+    }
+    ase_at = ase_at + 2 + len
+    give back text
+}
+
+-- Takes `count` bytes at ase_at, or records why not.
+task ase_take(count: int, end: int, what: word) -> bool {
+    if not ase_fits(ase_at, count, end) {
+        ase_ok = ase_bad(what)
+        give back false
+    }
+    ase_at = ase_at + count
+    give back true
+}
+
+-- Parses the whole file into the ase_* lists. False (with ase_why) if it cannot be read.
+task ase_parse(b: ByteBuffer) -> bool {
+    ase_reset()
+    pilot n = b.length()
+    if n < 128 { give back ase_bad("the header is cut short") }
+    if ase_u16(b, 4) != 42464 { give back ase_bad("it does not start like one") }
+    for each i in 20..28 {
+        if b.byte_at(i) != 0 { give back ase_bad("the header has bytes where there should be none") }
+    }
+    ase_width = ase_u16(b, 8)
+    ase_height = ase_u16(b, 10)
+    ase_depth = ase_u16(b, 12)
+    ase_flags = ase_u32(b, 14)
+    ase_transparent = b.byte_at(28)
+    ase_color_count = ase_u16(b, 32)
+
+    -- One or more frames, up to the end exactly.
+    pilot mut at = 128
+    if at >= n { give back ase_bad("the file has no frames") }
+    pilot mut frame = 0
+    while at < n {
+        if not ase_fits(at, 4, n) { give back ase_bad("a frame is cut short") }
+        pilot size = ase_u32(b, at)
+        if size < 4 { give back ase_bad("a frame has a size of {size}") }
+        pilot end = at + size
+        if end > n { give back ase_bad("a frame is cut short") }
+        if size < 16 { give back ase_bad("a frame is cut short") }
+        if ase_u16(b, at + 4) != 61946 { give back ase_bad("a frame does not start like one") }
+        pilot mut count = ase_u32(b, at + 12)
+        if count == 0 { count = ase_u16(b, at + 6) }
+        ase_durations.push(ase_u16(b, at + 8))
+        pilot mut chunk = at + 16
+        for each k in 0..count {
+            if not ase_chunk(b, chunk, end, frame) { give back false }
+            chunk = chunk + ase_u32(b, chunk)
+        }
+        at = end
+        frame = frame + 1
+    }
+
+    -- The cels must be of layers that exist.
+    for each i in 0..ase_c_layer.length() {
+        if ase_c_layer[i] >= ase_l_type.length() { give back ase_bad("a cel is on a layer that does not exist") }
+    }
+    -- An indexed file needs a palette.
+    if ase_depth == 8 { give back ase_make_palette() }
+    give back true
+}
+
+-- One chunk at `at`, inside a frame that ends at `end`.
+task ase_chunk(b: ByteBuffer, at: int, end: int, frame: int) -> bool {
+    if not ase_fits(at, 4, end) { give back ase_bad("a chunk is cut short") }
+    pilot size = ase_u32(b, at)
+    if size < 4 { give back ase_bad("a chunk has a size of {size}") }
+    pilot stop = at + size
+    if stop > end { give back ase_bad("a chunk is cut short") }
+    if size < 6 { give back ase_bad("a chunk is cut short") }
+    pilot kind = ase_u16(b, at + 4)
+    ase_at = at + 6
+    ase_ok = true
+    if kind == ASE_OLD_PALETTE_4 or kind == ASE_OLD_PALETTE_11 { ase_old_palette(b, stop, kind) }
+    if kind == ASE_LAYER { ase_layer(b, stop) }
+    if kind == ASE_CEL { ase_cel(b, stop, frame) }
+    if kind == ASE_CEL_EXTRA { ase_take(20, stop, "a cel's extra data is cut short") }
+    if kind == ASE_COLOR_PROFILE { ase_color_profile(b, stop) }
+    if kind == ASE_EXTERNAL_FILES { ase_external_files(b, stop) }
+    if kind == ASE_MASK {
+        if ase_take(16, stop, "a mask is cut short") { ase_string(b, stop) }
+    }
+    if kind == ASE_TAGS { ase_tags(b, stop) }
+    if kind == ASE_PALETTE { ase_new_palette(b, stop) }
+    if kind == ASE_SLICE { ase_slice(b, stop) }
+    if kind == ASE_TILESET { ase_tileset(b, stop) }
+    give back ase_ok
+}
+
+task ase_old_palette(b: ByteBuffer, stop: int, kind: int) -> void {
+    if not ase_take(2, stop, "a palette is cut short") { give back }
+    pilot packets = ase_u16(b, ase_at - 2)
+    -- Colours are placed as they would be, packet by packet; past 255 is an error, found
+    -- only when the palette is made (and only if this kind of chunk is the one used).
+    pilot mut index = 0
+    for each p in 0..packets {
+        if not ase_take(2, stop, "a palette is cut short") { give back }
+        pilot skip = b.byte_at(ase_at - 2)
+        pilot mut colors = b.byte_at(ase_at - 1)
+        if colors == 0 { colors = 256 }
+        if not ase_fits(ase_at, colors * 3, stop) {
+            ase_ok = ase_bad("a palette is cut short")
+            give back
+        }
+        index = index + skip
+        if index + colors > 256 {
+            if kind == ASE_OLD_PALETTE_4 { ase_old4_bad() } else { ase_old11_bad() }
+        } else {
+            for each c in 0..colors {
+                pilot color = rgb(b.byte_at(ase_at + c * 3), b.byte_at(ase_at + c * 3 + 1), b.byte_at(ase_at + c * 3 + 2))
+                if kind == ASE_OLD_PALETTE_4 {
+                    ase_old4[index + c] = color
+                    ase_old4_used = true
+                } else {
+                    ase_old11[index + c] = color
+                    ase_old11_used = true
+                }
+            }
+        }
+        index = index + colors
+        ase_at = ase_at + colors * 3
+    }
+    if kind == ASE_OLD_PALETTE_4 { ase_old4_set = true } else { ase_old11_set = true }
+}
+
+-- An old palette chunk with colours past index 255: the palette made from that kind of
+-- chunk fails.
+pilot mut ase_old4_failed = false
+pilot mut ase_old11_failed = false
+
+task ase_old4_bad() -> void {
+    ase_old4_failed = true
+}
+
+task ase_old11_bad() -> void {
+    ase_old11_failed = true
+}
+
+task ase_layer(b: ByteBuffer, stop: int) -> void {
+    if not ase_take(16, stop, "a layer is cut short") { give back }
+    pilot at = ase_at - 16
+    pilot name = ase_string(b, stop)
+    if not ase_ok { give back }
+    pilot kind = ase_u16(b, at + 2)
+    if kind == 2 {
+        if not ase_take(4, stop, "a layer is cut short") { give back }
+    }
+    -- Flags Aseprite does not define are dropped (from_bits_truncate keeps 0x7F).
+    ase_l_flags.push(ase_u16(b, at) & 127)
+    ase_l_type.push(kind)
+    ase_l_level.push(ase_u16(b, at + 4))
+    ase_l_blend.push(ase_u16(b, at + 10))
+    ase_l_opacity.push(b.byte_at(at + 12))
+    ase_l_names.push(name)
+}
+
+task ase_cel(b: ByteBuffer, stop: int, frame: int) -> void {
+    if not ase_take(16, stop, "a cel is cut short") { give back }
+    pilot at = ase_at - 16
+    pilot kind = ase_u16(b, at + 7)
+    pilot mut w = 0
+    pilot mut h = 0
+    pilot mut data = 0
+    pilot mut len = 0
+    pilot mut link = 0
+    if kind == ASE_CEL_RAW or kind == ASE_CEL_COMPRESSED {
+        if not ase_take(4, stop, "a cel is cut short") { give back }
+        w = ase_u16(b, ase_at - 4)
+        h = ase_u16(b, ase_at - 2)
+        data = ase_at
+        len = stop - ase_at
+    } else if kind == ASE_CEL_LINKED {
+        if not ase_take(2, stop, "a cel is cut short") { give back }
+        link = ase_u16(b, ase_at - 2)
+    } else if kind == 3 {
+        if not ase_take(32, stop, "a tilemap cel is cut short") { give back }
+    }
+    ase_c_frame.push(frame)
+    ase_c_layer.push(ase_u16(b, at))
+    ase_c_x.push(ase_i16(b, at + 2))
+    ase_c_y.push(ase_i16(b, at + 4))
+    ase_c_opacity.push(b.byte_at(at + 6))
+    ase_c_type.push(kind)
+    ase_c_w.push(w)
+    ase_c_h.push(h)
+    ase_c_at.push(data)
+    ase_c_len.push(len)
+    ase_c_link.push(link)
+}
+
+task ase_color_profile(b: ByteBuffer, stop: int) -> void {
+    if not ase_take(16, stop, "a colour profile is cut short") { give back }
+    pilot kind = ase_u16(b, ase_at - 16)
+    if kind == 2 {
+        if not ase_take(4, stop, "a colour profile is cut short") { give back }
+        ase_take(ase_u32(b, ase_at - 4), stop, "a colour profile is cut short")
+    }
+}
+
+task ase_external_files(b: ByteBuffer, stop: int) -> void {
+    if not ase_take(12, stop, "a list of external files is cut short") { give back }
+    pilot count = ase_u32(b, ase_at - 12)
+    for each i in 0..count {
+        if not ase_take(12, stop, "a list of external files is cut short") { give back }
+        ase_string(b, stop)
+        if not ase_ok { give back }
+    }
+}
+
+task ase_tags(b: ByteBuffer, stop: int) -> void {
+    if not ase_take(10, stop, "a list of tags is cut short") { give back }
+    pilot count = ase_u16(b, ase_at - 10)
+    for each i in 0..count {
+        if not ase_fits(ase_at, 4, stop) {
+            ase_ok = ase_bad("a tag is cut short")
+            give back
+        }
+        pilot from = ase_u16(b, ase_at)
+        pilot to = ase_u16(b, ase_at + 2)
+        if from > to {
+            ase_ok = ase_bad("a tag runs from frame {from} back to frame {to}")
+            give back
+        }
+        if not ase_take(17, stop, "a tag is cut short") { give back }
+        pilot at = ase_at - 17
+        pilot name = ase_string(b, stop)
+        if not ase_ok { give back }
+        ase_t_from.push(from)
+        ase_t_to.push(to)
+        ase_t_dir.push(b.byte_at(at + 4))
+        ase_t_color.push(rgb(b.byte_at(at + 13), b.byte_at(at + 14), b.byte_at(at + 15)))
+        ase_t_names.push(name)
+    }
+}
+
+task ase_new_palette(b: ByteBuffer, stop: int) -> void {
+    if not ase_take(12, stop, "a palette is cut short") { give back }
+    pilot size = ase_u32(b, ase_at - 12)
+    pilot first = ase_u32(b, ase_at - 8)
+    pilot last = ase_u32(b, ase_at - 4)
+    if first > 255 {
+        ase_ok = ase_bad("a palette's first colour index is past 255")
+        give back
+    }
+    if last > 255 {
+        ase_ok = ase_bad("a palette's last colour index is past 255")
+        give back
+    }
+    if first > last {
+        ase_ok = ase_bad("a palette's first colour index is after its last")
+        give back
+    }
+    if not ase_take(8, stop, "a palette is cut short") { give back }
+    for each i in 0..size {
+        if not ase_take(6, stop, "a palette is cut short") { give back }
+        pilot at = ase_at - 6
+        pilot named = (ase_u16(b, at) & 1) != 0
+        if named {
+            ase_string(b, stop)
+            if not ase_ok { give back }
+        }
+        -- Entries go to the indices first..=last, as far as both reach.
+        pilot index = first + i
+        if index <= last {
+            ase_palette[index] = rgba(b.byte_at(at + 2), b.byte_at(at + 3), b.byte_at(at + 4), b.byte_at(at + 5))
+            ase_new_used = true
+        }
+    }
+    ase_new_palette_set = true
+}
+
+task ase_slice(b: ByteBuffer, stop: int) -> void {
+    if not ase_take(12, stop, "a slice is cut short") { give back }
+    pilot keys = ase_u32(b, ase_at - 12)
+    pilot flags = ase_u32(b, ase_at - 8)
+    pilot name = ase_string(b, stop)
+    if not ase_ok { give back }
+    pilot center = (flags & 1) != 0
+    pilot pivot = (flags & 2) != 0
+    pilot mut key_size = 20
+    if center { key_size = key_size + 16 }
+    if pivot { key_size = key_size + 8 }
+    pilot mut x = 0
+    pilot mut y = 0
+    pilot mut w = 0
+    pilot mut h = 0
+    pilot mut cx = 0
+    pilot mut cy = 0
+    pilot mut cw = 0
+    pilot mut ch = 0
+    pilot mut px = 0
+    pilot mut py = 0
+    for each k in 0..keys {
+        if not ase_take(key_size, stop, "a slice is cut short") { give back }
+        pilot at = ase_at - key_size
+        if k == 0 {
+            x = ase_i32(b, at + 4)
+            y = ase_i32(b, at + 8)
+            w = ase_u32(b, at + 12)
+            h = ase_u32(b, at + 16)
+            pilot mut next = at + 20
+            if center {
+                cx = ase_i32(b, next)
+                cy = ase_i32(b, next + 4)
+                cw = ase_u32(b, next + 8)
+                ch = ase_u32(b, next + 12)
+                next = next + 16
+            }
+            if pivot {
+                px = ase_i32(b, next)
+                py = ase_i32(b, next + 4)
+            }
+        }
+    }
+    ase_s_names.push(name)
+    ase_s_keys.push(keys)
+    ase_s_x.push(x)
+    ase_s_y.push(y)
+    ase_s_w.push(w)
+    ase_s_h.push(h)
+    if center { ase_s_has_center.push(1) } else { ase_s_has_center.push(0) }
+    ase_s_cx.push(cx)
+    ase_s_cy.push(cy)
+    ase_s_cw.push(cw)
+    ase_s_ch.push(ch)
+    if pivot { ase_s_has_pivot.push(1) } else { ase_s_has_pivot.push(0) }
+    ase_s_px.push(px)
+    ase_s_py.push(py)
+}
+
+task ase_tileset(b: ByteBuffer, stop: int) -> void {
+    if not ase_take(32, stop, "a tileset is cut short") { give back }
+    pilot flags = ase_u32(b, ase_at - 28)
+    ase_string(b, stop)
+    if not ase_ok { give back }
+    if (flags & 1) != 0 {
+        if not ase_take(8, stop, "a tileset is cut short") { give back }
+    }
+    if (flags & 2) != 0 {
+        if not ase_take(4, stop, "a tileset is cut short") { give back }
+        ase_take(ase_u32(b, ase_at - 4), stop, "a tileset is cut short")
+    }
+}
+
+-- The palette of an indexed file, after all chunks are read: from the new palette chunks if
+-- there are any, else the old ones of type 4, else those of type 0x11. The colour at the
+-- transparent index is made invisible.
+task ase_make_palette() -> bool {
+    if ase_new_palette_set {
+        if not ase_new_used { give back ase_bad("the palette is empty") }
+    } else if ase_old4_set {
+        if ase_old4_failed { give back ase_bad("the palette has colours past index 255") }
+        if not ase_old4_used { give back ase_bad("the palette is empty") }
+        for each i in 0..256 { ase_palette[i] = ase_old4[i] }
+    } else if ase_old11_set {
+        if ase_old11_failed { give back ase_bad("the palette has colours past index 255") }
+        if not ase_old11_used { give back ase_bad("the palette is empty") }
+        for each i in 0..256 { ase_palette[i] = ase_old11[i] }
+    } else {
+        give back ase_bad("the palette is missing")
+    }
+    ase_palette[ase_transparent] = ase_palette[ase_transparent] & (0 - 256)
+    give back true
+}
+
+-- The import -----------------------------------------------------------------------------
+
+-- What became of each layer of the file, by its position in the file: ASE_LEFT_OUT,
+-- ASE_GROUP, or for an image layer its id times 2, plus 1 if it is the background.
+pilot ASE_LEFT_OUT = -1
+pilot ASE_GROUP = -2
+pilot mut ase_fates: List<int> = []
+pilot mut ase_next = 0
+pilot mut ase_opacity_stored = false
+
+-- How Aseprite names a blend mode (the Rust parser's names for them).
+pilot ASE_BLEND_NAMES = "Normal Multiply Screen Overlay Darken Lighten ColorDodge ColorBurn HardLight SoftLight Difference Exclusion Hue Saturation Color Luminosity Addition Subtract Divide"
+
+task ase_blend_name(mode: int) -> word {
+    pilot mut index = 0
+    pilot mut start = 0
+    pilot names = ASE_BLEND_NAMES
+    for each i in 0..(names.byte_length() + 1) {
+        if i == names.byte_length() or names.byte_at(i) == 32 {
+            if index == mode { give back names.substring(start, i - start) }
+            index = index + 1
+            start = i + 1
+        }
+    }
+    give back "Unknown({mode})"
+}
+
+-- ACMS' blend mode for Aseprite's, or -1 where ACMS has none.
+task ase_blend(mode: int) -> int {
+    if mode == 0 { give back BLEND_NORMAL }
+    if mode == 1 { give back BLEND_MULTIPLY }
+    if mode == 2 { give back BLEND_SCREEN }
+    if mode == 3 { give back BLEND_OVERLAY }
+    if mode == 16 { give back BLEND_ADD }
+    give back -1
+}
+
+-- The layers at nesting depth `level` from ase_next on, as a vector (bottom to top), or
+-- -IOE_UNSUPPORTED: the file lists the tree bottom to top, each group followed by what is
+-- in it one level deeper.
+task ase_level(level: int) -> int {
+    if level > MAX_GROUP_DEPTH {
+        give back io_unsupported("the groups of layers are more than {MAX_GROUP_DEPTH} deep")
+    }
+    pilot layers = hp_with_capacity(4)
+    while ase_next < ase_l_type.length() and ase_l_level[ase_next] >= level {
+        pilot index = ase_next
+        ase_next = ase_next + 1
+        pilot id = index + 1
+        pilot mut name = ase_l_names[index]
+        if name == "" {
+            pilot shown = index + 1
+            name = "Layer {shown}"
+        }
+        pilot flags = ase_l_flags[index]
+        pilot visible = (flags & ASE_FLAG_VISIBLE) != 0
+        pilot kind = ase_l_type[index]
+        if kind == ASE_GROUP_LAYER {
+            if ase_l_level[index] >= 65535 {
+                tree_free(layers)
+                give back io_unsupported("the groups of layers are too deep")
+            }
+            pilot children = ase_level(ase_l_level[index] + 1)
+            if children < 0 {
+                tree_free(layers)
+                give back children
+            }
+            pilot group = layer_group(id, name, children)
+            layer_set_visible(group, visible)
+            ase_fates[index] = ASE_GROUP
+            hp_push(layers, group)
+        } else if kind == ASE_NORMAL_LAYER {
+            pilot mut blend = ase_blend(ase_l_blend[index])
+            if blend < 0 {
+                pilot mode = ase_blend_name(ase_l_blend[index])
+                io_note("Layer \"{name}\" used the blend mode {mode}, which ACMS does not have; it is Normal now.")
+                blend = BLEND_NORMAL
+            }
+            pilot l = layer_image(id, name)
+            layer_set_visible(l, visible)
+            pilot mut opacity = 255
+            if ase_opacity_stored { opacity = ase_l_opacity[index] }
+            layer_set_image_props(l, opacity, blend, (flags & ASE_FLAG_EDITABLE) == 0, false)
+            pilot mut fate = id * 2
+            if (flags & ASE_FLAG_BACKGROUND) != 0 { fate = fate + 1 }
+            ase_fates[index] = fate
+            hp_push(layers, l)
+        } else {
+            io_note("Layer \"{name}\" is a tilemap layer and was left out: Aseprite's tilemaps cannot be read yet.")
+        }
+    }
+    give back layers
+}
+
+-- The pixels of cel `c` as RGBA, whatever the colour mode of the file; on failure the image
+-- is img_none-like (px 0) and io_status is set.
+task ase_decode(b: ByteBuffer, c: int, background: bool) -> Image {
+    io_status = 0
+    pilot w = ase_c_w[c]
+    pilot h = ase_c_h[c]
+    -- A cel may reach past the canvas, but not by much in any real file.
+    if w > 2 * MAX_SPRITE_SIZE or h > 2 * MAX_SPRITE_SIZE {
+        io_invalid("a cel of {w}×{h} pixels")
+        give back Image { w: 0, h: 0, px: 0 }
+    }
+    pilot count = w * h
+    pilot mut bpp = 0
+    if ase_depth == 32 { bpp = 4 }
+    if ase_depth == 16 { bpp = 2 }
+    if ase_depth == 8 { bpp = 1 }
+    if bpp == 0 {
+        io_unsupported("Aseprite files with {ase_depth} bits per pixel cannot be read")
+        give back Image { w: 0, h: 0, px: 0 }
+    }
+    pilot need = count * bpp
+    pilot mut raw = b
+    pilot mut from = ase_c_at[c]
+    pilot mut owned = false
+    if ase_c_type[c] == ASE_CEL_COMPRESSED {
+        pilot unpacked = zl_inflate(b, ase_c_at[c], ase_c_len[c], need)
+        if zl_error != "" {
+            unpacked.release()
+            io_invalid("the pixels of a cel could not be unpacked")
+            give back Image { w: 0, h: 0, px: 0 }
+        }
+        -- A stream that ends early leaves the rest of the cel zero.
+        while unpacked.length() < need { unpacked.write_byte(0) }
+        raw = unpacked
+        from = 0
+        owned = true
+    } else if ase_c_len[c] < need {
+        io_invalid("a cel has fewer pixels than its size says")
+        give back Image { w: 0, h: 0, px: 0 }
+    }
+    pilot img = img_new(w, h)
+    for each i in 0..count {
+        pilot at = from + i * bpp
+        pilot mut color = 0
+        if bpp == 4 {
+            color = rgba(raw.byte_at(at), raw.byte_at(at + 1), raw.byte_at(at + 2), raw.byte_at(at + 3))
+        } else if bpp == 2 {
+            pilot v = raw.byte_at(at)
+            color = rgba(v, v, v, raw.byte_at(at + 1))
+        } else {
+            pilot index = raw.byte_at(at)
+            -- One index means "nothing here", except on the background layer.
+            if index == ase_transparent and not background {
+                color = 0
+            } else {
+                color = ase_palette[index]
+            }
+        }
+        img_set(img, i % w, i / w, color_normalized(color))
+    }
+    if owned { raw.release() }
+    give back img
+}
+
+-- A cel's own opacity, put into its pixels.
+task ase_fade(img: Image, opacity: int) -> void {
+    for each y in 0..img.h {
+        for each x in 0..img.w {
+            pilot p = img_get(img, x, y)
+            pilot a = (color_a(p) * opacity + 127) / 255
+            img_set(img, x, y, color_normalized(rgba(color_r(p), color_g(p), color_b(p), a)))
+        }
+    }
+}
+
+-- The colours a sprite uses, in the order they first appear, for a file that brings no
+-- palette of its own; the default palette if there are none.
+task ase_palette_of(images: List<int>, widths: List<int>, heights: List<int>) -> int {
+    pilot seen = im_new()
+    pilot p = pal_new()
+    pilot mut count = 0
+    pilot mut full = false
+    for each i in 0..images.length() {
+        if not full {
+            pilot img = Image { w: widths[i], h: heights[i], px: images[i] }
+            for each k in 0..(img.w * img.h) {
+                if not full {
+                    pilot pixel = img_get(img, k % img.w, k / img.w)
+                    if color_a(pixel) != 0 {
+                        pilot color = rgb(color_r(pixel), color_g(pixel), color_b(pixel))
+                        if not im_has(seen, color) {
+                            if count == MAX_PALETTE_COLORS {
+                                full = true
+                            } else {
+                                im_put(seen, color, 1)
+                                pal_push(p, color, 0)
+                                count = count + 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    im_free(seen)
+    if count == 0 {
+        pal_free(p)
+        give back pal_default()
+    }
+    give back p
+}
+
+-- Reads an Aseprite file. Gives back the sprite or -IOE_*; what was left out or changed on
+-- the way in is in io_notes.
+--
+-- Image layers, groups, frames with their durations, cels (linked ones stay linked), tags
+-- and slices come across. Indexed and greyscale files become RGBA.
+task import_aseprite(b: ByteBuffer) -> int {
+    io_notes_clear()
+    pilot scanned = ase_prescan(b)
+    if scanned < 0 { give back scanned }
+    if not ase_parse(b) { give back io_invalid("not a readable Aseprite file ({ase_why})") }
+
+    ase_opacity_stored = (ase_flags & 1) != 0
+    ase_fates.clear()
+    for each i in 0..ase_l_type.length() { ase_fates.push(ASE_LEFT_OUT) }
+    ase_next = 0
+    pilot layers = ase_level(0)
+    if layers < 0 { give back layers }
+    if hp_len(layers) == 0 { hp_push(layers, layer_image(ase_l_type.length() + 1, "Layer 1")) }
+    if ase_depth == 8 { io_note("The file used indexed colours; the pixels are RGBA now.") }
+    if ase_depth == 16 { io_note("The file was greyscale; the pixels are RGBA now.") }
+
+    pilot frame_count = ase_durations.length()
+    if frame_count == 0 {
+        tree_free(layers)
+        give back io_invalid("the file has no frames")
+    }
+    pilot frames = hp_with_capacity(frame_count)
+    for each i in 0..frame_count {
+        pilot mut d = ase_durations[i]
+        if d < 1 { d = 1 }
+        if d > MAX_FRAME_MS { d = MAX_FRAME_MS }
+        hp_push(frames, d)
+    }
+
+    -- The cel of each layer in each frame: the last one the frame lists for it.
+    pilot layer_count = ase_l_type.length()
+    pilot slots = im_new()
+    for each c in 0..ase_c_layer.length() {
+        im_put(slots, ase_c_frame[c] * 65536 + ase_c_layer[c], c)
+    }
+    pilot sources = cel_sources_new()
+    pilot mut images: List<int> = []
+    pilot mut widths: List<int> = []
+    pilot mut heights: List<int> = []
+    -- For every cel that is a link: the frame whose picture it shows, keyed by layer and frame.
+    pilot links = im_new()
+    pilot mut decoded = 0
+    pilot mut failed = 0
+    for each f in 0..frame_count {
+        for each li in 0..layer_count {
+            pilot c = im_get(slots, f * 65536 + li, -1)
+            if failed == 0 and c >= 0 and ase_fates[li] >= 0 {
+                pilot id = ase_fates[li] / 2
+                pilot background = ase_fates[li] % 2 == 1
+                pilot kind = ase_c_type[c]
+                if kind == ASE_CEL_RAW or kind == ASE_CEL_COMPRESSED {
+                    decoded = decoded + ase_c_w[c] * ase_c_h[c] * 4
+                    if decoded > ASE_MAX_DECODED_BYTES {
+                        failed = io_unsupported("the cels hold more pixels than ACMS can open")
+                    } else {
+                        pilot picture = ase_decode(b, c, background)
+                        if io_status < 0 {
+                            failed = io_status
+                        } else {
+                            if ase_c_opacity[c] != 255 { ase_fade(picture, ase_c_opacity[c]) }
+                            cel_sources_push(sources, id, f, ase_c_x[c], ase_c_y[c], picture)
+                            images.push(picture.px)
+                            widths.push(picture.w)
+                            heights.push(picture.h)
+                        }
+                    }
+                } else if kind == ASE_CEL_LINKED {
+                    pilot linked_to = ase_c_link[c]
+                    -- A link to a link shows what that one shows; only links back count.
+                    if linked_to < f {
+                        pilot source = im_get(links, id * 16384 + linked_to, linked_to)
+                        if source < f { im_put(links, id * 16384 + f, source) }
+                    }
+                }
+            }
+        }
+    }
+    im_free(slots)
+    if failed < 0 {
+        for each i in 0..images.length() { hp_free(images[i]) }
+        hp_free(sources)
+        im_free(links)
+        tree_free(layers)
+        hp_free(frames)
+        give back failed
+    }
+
+    -- Link groups as [layer, n, frames...] runs, by layer and then by the frame shown.
+    pilot order = im_new()
+    pilot link_keys = im_sorted_keys(links)
+    for each i in 0..hp_len(link_keys) {
+        pilot k = hp_get(link_keys, i)
+        pilot layer = k / 16384
+        pilot frame = k % 16384
+        pilot source = im_get(links, k, 0)
+        im_put(order, (layer * 16384 + source) * 16384 + frame, 1)
+    }
+    hp_free(link_keys)
+    im_free(links)
+    pilot ordered = im_sorted_keys(order)
+    im_free(order)
+    pilot groups = hp_with_capacity(hp_len(ordered) * 3 + 1)
+    pilot mut run_key = -1
+    pilot mut count_at = -1
+    for each i in 0..hp_len(ordered) {
+        pilot k = hp_get(ordered, i)
+        pilot pair = k / 16384
+        if pair != run_key {
+            run_key = pair
+            hp_push(groups, pair / 16384)
+            count_at = hp_len(groups)
+            hp_push(groups, 1)
+            hp_push(groups, pair % 16384)
+        }
+        hp_push(groups, k % 16384)
+        ase_increment(groups, count_at)
+    }
+    hp_free(ordered)
+
+    pilot mut palette = 0
+    if ase_depth == 8 {
+        pilot mut count = ase_color_count
+        if count < 1 { count = 1 }
+        if count > MAX_PALETTE_COLORS { count = MAX_PALETTE_COLORS }
+        palette = pal_new()
+        -- The palette holds colours to draw with: the "nothing here" entry is listed as the
+        -- colour it would be.
+        for each i in 0..count {
+            pilot c = ase_palette[i]
+            pal_push(palette, rgb(color_r(c), color_g(c), color_b(c)), 0)
+        }
+    } else {
+        palette = ase_palette_of(images, widths, heights)
+    }
+
+    pilot tags = hp_with_capacity(ase_t_from.length() + 1)
+    for each t in 0..ase_t_from.length() {
+        pilot last = frame_count - 1
+        pilot mut from = ase_t_from[t]
+        pilot mut to = ase_t_to[t]
+        if from > last { from = last }
+        if to > last { to = last }
+        if from <= to {
+            pilot mut name = ase_t_names[t]
+            if name == "" {
+                pilot shown = hp_len(tags) + 1
+                name = "Tag {shown}"
+            }
+            pilot dir = ase_t_dir[t]
+            pilot mut direction = DIR_FORWARD
+            if dir == 1 { direction = DIR_REVERSE }
+            if dir == 2 { direction = DIR_PINGPONG }
+            if dir == 3 {
+                io_note("Tag \"{name}\" played ping-pong starting backwards; it starts forwards now.")
+                direction = DIR_PINGPONG
+            }
+            hp_push(tags, tag_new(name, from, to, direction, ase_t_color[t]))
+        }
+    }
+
+    pilot slices = hp_with_capacity(ase_s_names.length() + 1)
+    for each i in 0..ase_s_names.length() {
+        if ase_s_keys[i] > 0 {
+            pilot mut name = ase_s_names[i]
+            if name == "" {
+                pilot shown = hp_len(slices) + 1
+                name = "Slice {shown}"
+            }
+            if ase_s_w[i] != 0 and ase_s_h[i] != 0 {
+                if ase_s_keys[i] > 1 {
+                    io_note("Slice \"{name}\" changed from frame to frame; it is as in its first frame now.")
+                }
+                pilot sl = slice_new(name, rect(ase_s_x[i], ase_s_y[i], ase_s_w[i], ase_s_h[i]), ASE_SLICE_COLOR)
+                if ase_s_has_center[i] == 1 and ase_s_cw[i] > 0 and ase_s_ch[i] > 0 {
+                    slice_set_center(sl, true, rect(ase_s_cx[i], ase_s_cy[i], ase_s_cw[i], ase_s_ch[i]))
+                }
+                if ase_s_has_pivot[i] == 1 { slice_set_pivot(sl, true, ase_s_px[i], ase_s_py[i]) }
+                hp_push(slices, sl)
+            }
+        }
+    }
+
+    pilot s = sprite_from_parts(ase_width, ase_height, palette, layers, frames, sources)
+    for each i in 0..images.length() { hp_free(images[i]) }
+    hp_free(sources)
+    if s < 0 {
+        hp_free(groups)
+        tags_free(tags)
+        vec_free_with(slices, 1)
+        give back io_sprite(s)
+    }
+    sprite_with_links(s, groups)
+    hp_free(groups)
+    sprite_with_tags(s, tags)
+    sprite_set_slices(s, slices)
+    give back s
+}
+
+task ase_increment(v: int, at: int) -> void {
+    hp_set(v, at, hp_get(v, at) + 1)
+}
+
+-- import_aseprite from a file.
+task import_aseprite_from_path(path: word) -> int {
+    pilot bytes = io_read_file(path)
+    if io_status < 0 {
+        bytes.release()
+        give back io_status
+    }
+    pilot s = import_aseprite(bytes)
+    bytes.release()
+    give back s
+}
