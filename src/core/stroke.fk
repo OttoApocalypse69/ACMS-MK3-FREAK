@@ -1,0 +1,792 @@
+-- acms::stroke: the stroke pipeline. Port of acms-core/src/stroke.rs.
+--
+--   pointer positions
+--     -> interpolate     line_into: no gaps between two samples
+--     -> pixel-perfect   is_corner: takes back the corner pixel of an L-shaped step
+--     -> symmetry        sym_image: every sample is repeated in its mirror images
+--     -> brush stamp     brush_stamp: the pixels one sample covers
+--     -> ink             ink_apply: what happens to each covered pixel
+--     -> mask            the selection, lock_alpha, wrap-around and the canvas edge
+--     -> preview buffer  strokebuf: shown live, nothing in the sprite changes
+--     -> commit          stroke_commit: one transaction, one undo step
+--
+-- A stroke is a heap record (ST_* slots). It takes over the brush, the ink and the preview
+-- buffer it is begun with; stroke_commit, stroke_apply and stroke_cancel end it and hand
+-- the buffer back for the next stroke.
+use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_free, hp_clone, hp_with_capacity, hp_retain, hp_release, hp_refs}
+use self::geom::{Rect, Point, point, rect, rect_empty, rect_union, rect_intersect, rect_is_empty, rect_right, rect_bottom}
+use self::color::{COLOR_TRANSPARENT, rgba, color_r, color_g, color_b, color_a, color_normalized}
+use self::image::{Image, img_new, img_none, img_get, img_set, img_free, img_crop, img_content_bounds}
+use self::line::{pts_new, pts_push, pts_len, pts_x, pts_y, line_points, line_abs, is_corner, touching}
+use self::selection::{Mask, mask_contains}
+use self::pattern::{Pattern, pattern_of, pattern_picks_first, PATTERN_CHECKER}
+use self::layer::{SYM_OFF, SYM_HORIZONTAL, SYM_VERTICAL, SYM_BOTH, SYM_RADIAL, layer_alpha_lock}
+use self::sprite::{sprite_bounds, sprite_symmetry, sprite_symmetry_count, sprite_selection, sprite_check_drawable, sprite_pixel, sprite_read_region, sprite_layer}
+use self::strokebuf::{sb_new, sb_free, sb_reset, sb_get, sb_bounds, sb_take_dirty, sb_is_free, sb_put, sb_journal_begin, sb_journal_take, sb_take_back}
+use self::document::{doc_sprite, doc_begin, doc_end, tx_set_pixels}
+
+pilot MAX_BRUSH_SIZE = 64
+
+-- A full turn, in radians (std::f64::consts::TAU).
+pilot STROKE_TAU = 6.283185307179586
+
+-- Floor division by two, like i32::div_euclid(2).
+task st_half_floor(v: int) -> int {
+    if v >= 0 { give back v / 2 }
+    give back 0 - ((1 - v) / 2)
+}
+
+-- v modulo m, never negative, like i32::rem_euclid.
+task st_rem(v: int, m: int) -> int {
+    pilot r = v % m
+    if r < 0 { give back r + m }
+    give back r
+}
+
+-- Rounds half away from zero, like f64::round.
+task st_round(v: num) -> int {
+    if v >= 0.0 { give back math::floor(v + 0.5).to_int() }
+    give back 0 - math::floor(0.0 - v + 0.5).to_int()
+}
+
+------------------------------------------------------------------------------------------
+-- Symmetry: a SYM_* kind and, for SYM_RADIAL, a count.
+
+-- How many times a stroke is drawn, the original included.
+task sym_copies(kind: int, count: int) -> int {
+    if kind == SYM_HORIZONTAL or kind == SYM_VERTICAL { give back 2 }
+    if kind == SYM_BOTH { give back 4 }
+    if kind == SYM_RADIAL {
+        if count < 1 { give back 1 }
+        give back count
+    }
+    give back 1
+}
+
+-- Whether every copy is an exact image of the original, pixel for pixel. Turning by
+-- anything but a quarter turn has to round, which can leave gaps to fill in.
+task sym_is_exact(kind: int, count: int) -> bool {
+    if kind != SYM_RADIAL { give back true }
+    give back count == 1 or count == 2 or count == 4
+}
+
+-- Where copy number `nth` (0 is the original) of pixel (x, y) lands on a w x h canvas.
+-- The mirror lines and the centre of rotation are in the middle of the canvas.
+task sym_image(kind: int, count: int, nth: int, x: int, y: int, w: int, h: int) -> Point {
+    if kind == SYM_OFF or nth == 0 { give back point(x, y) }
+    pilot fx = w - 1 - x
+    pilot fy = h - 1 - y
+    if kind == SYM_HORIZONTAL { give back point(fx, y) }
+    if kind == SYM_VERTICAL { give back point(x, fy) }
+    if kind == SYM_BOTH {
+        if nth == 1 { give back point(fx, y) }
+        if nth == 2 { give back point(x, fy) }
+        give back point(fx, fy)
+    }
+    pilot mut n = count
+    if n < 1 { n = 1 }
+    -- Twice the offset of the pixel's centre from the centre of the canvas, which is a
+    -- whole number whatever the canvas size.
+    pilot dx = 2 * x + 1 - w
+    pilot dy = 2 * y + 1 - h
+    pilot mut rx = dx
+    pilot mut ry = dy
+    if (4 * nth) % n == 0 {
+        pilot quarter = (4 * nth / n) % 4
+        if quarter == 1 {
+            rx = 0 - dy
+            ry = dx
+        } else if quarter == 2 {
+            rx = 0 - dx
+            ry = 0 - dy
+        } else if quarter == 3 {
+            rx = dy
+            ry = 0 - dx
+        }
+    } else {
+        pilot angle = STROKE_TAU * nth.to_num() / n.to_num()
+        pilot sn = math::sin(angle)
+        pilot cs = math::cos(angle)
+        pilot fdx = dx.to_num()
+        pilot fdy = dy.to_num()
+        rx = st_round(fdx * cs - fdy * sn)
+        ry = st_round(fdx * sn + fdy * cs)
+    }
+    give back point(st_half_floor(rx + w - 1), st_half_floor(ry + h - 1))
+}
+
+------------------------------------------------------------------------------------------
+-- Brushes.
+
+pilot BRUSH_SQUARE = 0
+pilot BRUSH_ROUND = 1
+
+-- kind is a BRUSH_* shape; size the diameter, 1..MAX_BRUSH_SIZE. A custom brush stamps
+-- its image instead (image.px 0 for a plain brush). The image is shared between copies of
+-- a brush: brush_clone takes another share, brush_free gives one back. A brush of size 0
+-- is "no brush" (what brush_custom gives back when the image will not do).
+shape Brush {
+    kind: int
+    size: int
+    image: Image
+}
+
+task brush_clamp(size: int) -> int {
+    if size < 1 { give back 1 }
+    if size > MAX_BRUSH_SIZE { give back MAX_BRUSH_SIZE }
+    give back size
+}
+
+task brush_new(kind: int, size: int) -> Brush {
+    give back Brush { kind: kind, size: brush_clamp(size), image: img_none() }
+}
+
+task brush_default() -> Brush {
+    give back brush_new(BRUSH_ROUND, 1)
+}
+
+-- A brush that stamps `img`, cropped to what is visible in it. A brush of size 0 if
+-- nothing is, or if that is larger than MAX_BRUSH_SIZE on a side. The caller keeps `img`.
+task brush_custom(img: Image) -> Brush {
+    pilot content = img_content_bounds(img)
+    if content.w < 1 or content.h < 1 or content.w > MAX_BRUSH_SIZE or content.h > MAX_BRUSH_SIZE {
+        give back Brush { kind: BRUSH_SQUARE, size: 0, image: img_none() }
+    }
+    pilot mut size = content.w
+    if content.h > size { size = content.h }
+    give back Brush { kind: BRUSH_SQUARE, size: size, image: img_crop(img, content) }
+}
+
+task brush_is_none(b: Brush) -> bool {
+    give back b.size == 0
+}
+
+task brush_is_custom(b: Brush) -> bool {
+    give back b.image.px != 0
+}
+
+task brush_clone(b: Brush) -> Brush {
+    hp_retain(b.image.px)
+    give back b
+}
+
+task brush_free(b: Brush) -> void {
+    hp_release(b.image.px)
+}
+
+-- Makes this a plain brush of the given shape (giving back its share of a custom image).
+task brush_set_shape(b: Brush, kind: int) -> Brush {
+    hp_release(b.image.px)
+    give back Brush { kind: kind, size: brush_clamp(b.size), image: img_none() }
+}
+
+-- Changes the size of a plain brush; a custom brush keeps the size of its image.
+task brush_set_size(b: Brush, size: int) -> Brush {
+    if brush_is_custom(b) { give back b }
+    give back Brush { kind: b.kind, size: brush_clamp(size), image: b.image }
+}
+
+task brush_equal(a: Brush, b: Brush) -> bool {
+    if a.kind != b.kind or a.size != b.size { give back false }
+    if a.image.px == b.image.px { give back true }
+    if a.image.px == 0 or b.image.px == 0 { give back false }
+    if a.image.w != b.image.w or a.image.h != b.image.h { give back false }
+    for each y in 0..a.image.h {
+        for each x in 0..a.image.w {
+            if img_get(a.image, x, y) != img_get(b.image, x, y) { give back false }
+        }
+    }
+    give back true
+}
+
+task brush_extent_w(b: Brush) -> int {
+    if brush_is_custom(b) { give back b.image.w }
+    give back b.size
+}
+
+task brush_extent_h(b: Brush) -> int {
+    if brush_is_custom(b) { give back b.image.h }
+    give back b.size
+}
+
+-- The rectangle the brush fits in when stamped at (x, y).
+task brush_bounds_at(b: Brush, x: int, y: int) -> Rect {
+    pilot w = brush_extent_w(b)
+    pilot h = brush_extent_h(b)
+    give back rect(x - w / 2, y - h / 2, w, h)
+}
+
+-- The footprint with the colour each pixel of a custom brush carries: a vector of
+-- (dx, dy, colour) triples, colour 0 for a plain brush. The caller frees it.
+task brush_stamp(b: Brush) -> int {
+    if brush_is_custom(b) {
+        pilot iw = b.image.w
+        pilot ih = b.image.h
+        pilot out = hp_with_capacity(3 * iw * ih)
+        for each y in 0..ih {
+            for each x in 0..iw {
+                pilot c = img_get(b.image, x, y)
+                if color_a(c) != 0 {
+                    hp_push(out, x - iw / 2)
+                    hp_push(out, y - ih / 2)
+                    hp_push(out, c)
+                }
+            }
+        }
+        give back out
+    }
+    pilot size = b.size
+    pilot half = size / 2
+    -- Inside the circle when (x + 0.5 - r)^2 + (y + 0.5 - r)^2 <= r^2 - 0.5 with r = size / 2;
+    -- times four, in whole numbers. Shaving half a pixel off keeps small circles round:
+    -- size 3 is a plus, not a block.
+    pilot mut limit = size * size - 2
+    if limit < 0 { limit = 0 }
+    pilot out = hp_with_capacity(3 * size * size)
+    for each y in 0..size {
+        for each x in 0..size {
+            pilot mut inside = true
+            if b.kind == BRUSH_ROUND {
+                pilot ex = 2 * x + 1 - size
+                pilot ey = 2 * y + 1 - size
+                inside = ex * ex + ey * ey <= limit
+            }
+            if inside {
+                hp_push(out, x - half)
+                hp_push(out, y - half)
+                hp_push(out, 0)
+            }
+        }
+    }
+    give back out
+}
+
+-- The pixels the brush covers, as offsets from the pixel it is stamped on: a point list.
+task brush_footprint(b: Brush) -> int {
+    pilot stamp = brush_stamp(b)
+    pilot out = pts_new()
+    pilot mut i = 0
+    while i < hp_len(stamp) {
+        pts_push(out, hp_get(stamp, i), hp_get(stamp, i + 1))
+        i = i + 3
+    }
+    hp_free(stamp)
+    give back out
+}
+
+-- Renders a brush footprint into a small image, for tests and brush previews.
+task footprint_image(b: Brush, c: int) -> Image {
+    pilot bounds = brush_bounds_at(b, 0, 0)
+    pilot img = img_new(bounds.w, bounds.h)
+    pilot foot = brush_footprint(b)
+    for each i in 0..pts_len(foot) {
+        img_set(img, pts_x(foot, i) - bounds.x, pts_y(foot, i) - bounds.y, c)
+    }
+    hp_free(foot)
+    give back img
+}
+
+------------------------------------------------------------------------------------------
+-- Inks: how a covered pixel changes.
+
+pilot INK_SIMPLE = 0
+pilot INK_ERASE = 1
+pilot INK_DITHER = 2
+pilot INK_SHADE = 3
+
+-- INK_SIMPLE sets the pixel to `first`. INK_ERASE makes it transparent. INK_DITHER sets
+-- it to `first` or `second` as `pattern` picks, `density` percent getting `first`.
+-- INK_SHADE moves the pixel's colour `step` places along the first ramp that contains it;
+-- `ramps` is a vector of ramp vectors, shared between copies of the ink like the image
+-- of a brush (ink_clone, ink_free).
+shape Ink {
+    kind: int
+    first: int
+    second: int
+    pattern: Pattern
+    density: int
+    ramps: int
+    step: int
+}
+
+task ink_simple(c: int) -> Ink {
+    give back Ink { kind: INK_SIMPLE, first: c, second: 0, pattern: pattern_of(PATTERN_CHECKER), density: 0, ramps: 0, step: 0 }
+}
+
+task ink_erase() -> Ink {
+    give back Ink { kind: INK_ERASE, first: 0, second: 0, pattern: pattern_of(PATTERN_CHECKER), density: 0, ramps: 0, step: 0 }
+}
+
+task ink_dither(first: int, second: int, p: Pattern, density: int) -> Ink {
+    give back Ink { kind: INK_DITHER, first: first, second: second, pattern: p, density: density, ramps: 0, step: 0 }
+}
+
+-- A shade ink over `ramps`, which it takes over: a vector of ramp vectors, each a vector
+-- of colours.
+task ink_shade(ramps: int, step: int) -> Ink {
+    give back Ink { kind: INK_SHADE, first: 0, second: 0, pattern: pattern_of(PATTERN_CHECKER), density: 0, ramps: ramps, step: step }
+}
+
+task ink_clone(ink: Ink) -> Ink {
+    hp_retain(ink.ramps)
+    give back ink
+}
+
+task ink_free(ink: Ink) -> void {
+    pilot r = ink.ramps
+    if r == 0 { give back }
+    if hp_refs(r) <= 1 {
+        for each i in 0..hp_len(r) { hp_free(hp_get(r, i)) }
+    }
+    hp_release(r)
+}
+
+-- The new value of the pixel at a canvas position, given what the sprite held there
+-- before the stroke began.
+task ink_apply(ink: Ink, original: int, x: int, y: int) -> int {
+    if ink.kind == INK_SIMPLE { give back color_normalized(ink.first) }
+    if ink.kind == INK_ERASE { give back COLOR_TRANSPARENT }
+    if ink.kind == INK_DITHER {
+        if pattern_picks_first(ink.pattern, x, y, ink.density) { give back color_normalized(ink.first) }
+        give back color_normalized(ink.second)
+    }
+    pilot ramps = ink.ramps
+    for each i in 0..hp_len(ramps) {
+        pilot ramp = hp_get(ramps, i)
+        pilot n = hp_len(ramp)
+        for each at in 0..n {
+            if hp_get(ramp, at) == original {
+                pilot mut to = at + ink.step
+                if to < 0 { to = 0 }
+                if to > n - 1 { to = n - 1 }
+                give back hp_get(ramp, to)
+            }
+        }
+    }
+    give back original
+}
+
+-- The mask for a layer with alpha lock: drawing recolours the pixels that are already
+-- there and never changes how transparent anything is.
+task lock_alpha(original: int, inked: int) -> int {
+    if color_a(original) == 0 or color_a(inked) == 0 { give back original }
+    give back rgba(color_r(inked), color_g(inked), color_b(inked), color_a(original))
+}
+
+------------------------------------------------------------------------------------------
+-- Strokes.
+
+-- Everything about a stroke that is decided when it starts. pixel_perfect: freehand lines
+-- lose the corner pixel of every L-shaped step. symmetric: the stroke is repeated in the
+-- mirror images the sprite's symmetry asks for. tiled: what leaves the canvas on one side
+-- comes back in on the other.
+shape StrokeSettings {
+    brush: Brush
+    ink: Ink
+    pixel_perfect: bool
+    symmetric: bool
+    tiled: bool
+}
+
+-- A plain stroke: no filter, no symmetry, no wrap-around.
+task stroke_settings(b: Brush, ink: Ink) -> StrokeSettings {
+    give back StrokeSettings { brush: b, ink: ink, pixel_perfect: false, symmetric: false, tiled: false }
+}
+
+pilot ST_LAYER = 0
+pilot ST_FRAME = 1
+pilot ST_CX = 2
+pilot ST_CY = 3
+pilot ST_CW = 4
+pilot ST_CH = 5
+pilot ST_ALPHA_LOCK = 6
+pilot ST_TILED = 7
+-- The selection when the stroke began (a share of its vector; 0 for none).
+pilot ST_SEL_V = 8
+pilot ST_SEL_W = 9
+pilot ST_SEL_H = 10
+-- brush_stamp of the brush.
+pilot ST_FOOT = 11
+pilot ST_BKIND = 12
+pilot ST_BSIZE = 13
+pilot ST_BIMG = 14
+pilot ST_BIMG_W = 15
+pilot ST_BIMG_H = 16
+pilot ST_IKIND = 17
+pilot ST_IFIRST = 18
+pilot ST_ISECOND = 19
+pilot ST_PKIND = 20
+pilot ST_PTILE_V = 21
+pilot ST_PTILE_W = 22
+pilot ST_PTILE_H = 23
+pilot ST_IDENSITY = 24
+pilot ST_IRAMPS = 25
+pilot ST_ISTEP = 26
+pilot ST_PIXEL_PERFECT = 27
+pilot ST_SYM = 28
+pilot ST_SYM_COUNT = 29
+-- The last pointer position of a freehand line.
+pilot ST_HAS_LAST = 30
+pilot ST_LAST_X = 31
+pilot ST_LAST_Y = 32
+-- The freehand point before the tail.
+pilot ST_HAS_BEFORE = 33
+pilot ST_BEFORE_X = 34
+pilot ST_BEFORE_Y = 35
+-- The newest point of a pixel-perfect line, which the next point may still turn into a
+-- corner that has to go: the point, the buffer indices only it wrote, and where each
+-- symmetry copy stood before it (a copies vector).
+pilot ST_HAS_TAIL = 36
+pilot ST_TAIL_X = 37
+pilot ST_TAIL_Y = 38
+pilot ST_TAIL_WROTE = 39
+pilot ST_TAIL_COPIES = 40
+-- The last pixel stamped for each symmetry copy of the line being drawn: (set, x, y)
+-- triples.
+pilot ST_COPIES = 41
+pilot ST_BUFFER = 42
+pilot ST_SIZE = 43
+
+-- Starts a plain stroke on an image layer that is neither locked nor hidden. Takes over
+-- the brush, the ink and `buffer` (an old preview buffer to reuse, or sb_new()). The
+-- stroke, or the negated SE_* code; on failure the brush, ink and buffer are given back.
+task stroke_begin(s: int, layer: int, frame: int, b: Brush, ink: Ink, buffer: int) -> int {
+    give back stroke_begin_with(s, layer, frame, stroke_settings(b, ink), buffer)
+}
+
+-- Like stroke_begin, with every stage of the pipeline configurable.
+task stroke_begin_with(s: int, layer: int, frame: int, settings: StrokeSettings, buffer: int) -> int {
+    pilot code = sprite_check_drawable(s, layer, frame)
+    if code != 0 {
+        brush_free(settings.brush)
+        ink_free(settings.ink)
+        sb_free(buffer)
+        give back 0 - code
+    }
+    pilot canvas = sprite_bounds(s)
+    sb_reset(buffer, canvas)
+    pilot st = hp_new(ST_SIZE, 0)
+    hp_set(st, ST_LAYER, layer)
+    hp_set(st, ST_FRAME, frame)
+    hp_set(st, ST_CX, canvas.x)
+    hp_set(st, ST_CY, canvas.y)
+    hp_set(st, ST_CW, canvas.w)
+    hp_set(st, ST_CH, canvas.h)
+    if layer_alpha_lock(sprite_layer(s, layer)) { hp_set(st, ST_ALPHA_LOCK, 1) }
+    if settings.tiled { hp_set(st, ST_TILED, 1) }
+    pilot sel = sprite_selection(s)
+    hp_set(st, ST_SEL_V, hp_retain(sel.v))
+    hp_set(st, ST_SEL_W, sel.w)
+    hp_set(st, ST_SEL_H, sel.h)
+    pilot b = settings.brush
+    hp_set(st, ST_FOOT, brush_stamp(b))
+    hp_set(st, ST_BKIND, b.kind)
+    hp_set(st, ST_BSIZE, b.size)
+    hp_set(st, ST_BIMG, b.image.px)
+    hp_set(st, ST_BIMG_W, b.image.w)
+    hp_set(st, ST_BIMG_H, b.image.h)
+    pilot ink = settings.ink
+    hp_set(st, ST_IKIND, ink.kind)
+    hp_set(st, ST_IFIRST, ink.first)
+    hp_set(st, ST_ISECOND, ink.second)
+    hp_set(st, ST_PKIND, ink.pattern.kind)
+    hp_set(st, ST_PTILE_V, ink.pattern.tile.v)
+    hp_set(st, ST_PTILE_W, ink.pattern.tile.w)
+    hp_set(st, ST_PTILE_H, ink.pattern.tile.h)
+    hp_set(st, ST_IDENSITY, ink.density)
+    hp_set(st, ST_IRAMPS, ink.ramps)
+    hp_set(st, ST_ISTEP, ink.step)
+    if settings.pixel_perfect { hp_set(st, ST_PIXEL_PERFECT, 1) }
+    pilot mut kind = SYM_OFF
+    pilot mut count = 0
+    if settings.symmetric {
+        kind = sprite_symmetry(s)
+        count = sprite_symmetry_count(s)
+    }
+    hp_set(st, ST_SYM, kind)
+    hp_set(st, ST_SYM_COUNT, count)
+    hp_set(st, ST_COPIES, hp_new(3 * sym_copies(kind, count), 0))
+    hp_set(st, ST_BUFFER, buffer)
+    give back st
+}
+
+task stroke_layer(st: int) -> int {
+    give back hp_get(st, ST_LAYER)
+}
+
+task stroke_frame(st: int) -> int {
+    give back hp_get(st, ST_FRAME)
+}
+
+-- The stroke's brush (owned by the stroke: brush_clone it to keep it).
+task stroke_brush(st: int) -> Brush {
+    pilot img = Image { w: hp_get(st, ST_BIMG_W), h: hp_get(st, ST_BIMG_H), px: hp_get(st, ST_BIMG) }
+    give back Brush { kind: hp_get(st, ST_BKIND), size: hp_get(st, ST_BSIZE), image: img }
+}
+
+-- The stroke's ink (owned by the stroke: ink_clone it to keep it).
+task stroke_ink(st: int) -> Ink {
+    pilot tile = Mask { w: hp_get(st, ST_PTILE_W), h: hp_get(st, ST_PTILE_H), v: hp_get(st, ST_PTILE_V) }
+    pilot p = Pattern { kind: hp_get(st, ST_PKIND), tile: tile }
+    give back Ink { kind: hp_get(st, ST_IKIND), first: hp_get(st, ST_IFIRST), second: hp_get(st, ST_ISECOND), pattern: p, density: hp_get(st, ST_IDENSITY), ramps: hp_get(st, ST_IRAMPS), step: hp_get(st, ST_ISTEP) }
+}
+
+-- What the stroke has drawn so far (a preview buffer, owned by the stroke).
+task stroke_buffer(st: int) -> int {
+    give back hp_get(st, ST_BUFFER)
+}
+
+task stroke_canvas(st: int) -> Rect {
+    give back rect(hp_get(st, ST_CX), hp_get(st, ST_CY), hp_get(st, ST_CW), hp_get(st, ST_CH))
+}
+
+task stroke_drop_tail(st: int) -> void {
+    hp_free(hp_get(st, ST_TAIL_WROTE))
+    hp_free(hp_get(st, ST_TAIL_COPIES))
+    hp_set(st, ST_TAIL_WROTE, 0)
+    hp_set(st, ST_TAIL_COPIES, 0)
+    hp_set(st, ST_HAS_TAIL, 0)
+}
+
+-- Gives back everything the stroke holds except its buffer.
+task stroke_free(st: int) -> void {
+    stroke_drop_tail(st)
+    hp_free(hp_get(st, ST_COPIES))
+    hp_free(hp_get(st, ST_FOOT))
+    hp_release(hp_get(st, ST_SEL_V))
+    brush_free(stroke_brush(st))
+    ink_free(stroke_ink(st))
+    hp_free(st)
+}
+
+-- Wipes what has been drawn so far, to draw the shape again from scratch. Returns the
+-- canvas area that was covered.
+task stroke_reset(st: int) -> Rect {
+    pilot buffer = hp_get(st, ST_BUFFER)
+    pilot covered = sb_bounds(buffer)
+    sb_reset(buffer, stroke_canvas(st))
+    hp_set(st, ST_HAS_LAST, 0)
+    hp_set(st, ST_HAS_BEFORE, 0)
+    stroke_drop_tail(st)
+    pilot copies = hp_get(st, ST_COPIES)
+    for each i in 0..hp_len(copies) { hp_set(copies, i, 0) }
+    give back covered
+}
+
+-- Runs one pixel through ink and masks into the preview. Each pixel is inked once per
+-- stroke, from what the sprite held before it.
+task stroke_plot(st: int, s: int, px: int, py: int, ink: Ink) -> void {
+    pilot buffer = hp_get(st, ST_BUFFER)
+    pilot mut x = px
+    pilot mut y = py
+    pilot cw = hp_get(st, ST_CW)
+    pilot ch = hp_get(st, ST_CH)
+    if hp_get(st, ST_TILED) != 0 and cw > 0 and ch > 0 {
+        x = st_rem(x, cw)
+        y = st_rem(y, ch)
+    }
+    if not sb_is_free(buffer, x, y) { give back }
+    pilot sel = hp_get(st, ST_SEL_V)
+    if sel != 0 {
+        if not mask_contains(Mask { w: hp_get(st, ST_SEL_W), h: hp_get(st, ST_SEL_H), v: sel }, x, y) { give back }
+    }
+    pilot original = sprite_pixel(s, hp_get(st, ST_LAYER), hp_get(st, ST_FRAME), x, y)
+    pilot mut c = ink_apply(ink, original, x, y)
+    if hp_get(st, ST_ALPHA_LOCK) != 0 { c = lock_alpha(original, c) }
+    sb_put(buffer, x, y, c)
+}
+
+-- Sets one pixel regardless of selection and alpha lock, for tools that move pixels
+-- rather than paint them. The first write to a pixel wins.
+task stroke_plot_unmasked(st: int, x: int, y: int, c: int) -> void {
+    pilot buffer = hp_get(st, ST_BUFFER)
+    if sb_is_free(buffer, x, y) { sb_put(buffer, x, y, color_normalized(c)) }
+}
+
+-- Paints one pixel, and its mirror images, with the stroke's ink but without the brush.
+task stroke_fill(st: int, s: int, x: int, y: int) -> void {
+    pilot ink = stroke_ink(st)
+    pilot kind = hp_get(st, ST_SYM)
+    pilot count = hp_get(st, ST_SYM_COUNT)
+    pilot w = hp_get(st, ST_CW)
+    pilot h = hp_get(st, ST_CH)
+    for each nth in 0..sym_copies(kind, count) {
+        pilot p = sym_image(kind, count, nth, x, y, w, h)
+        stroke_plot(st, s, p.x, p.y, ink)
+    }
+}
+
+-- Stamps the brush at one place with `ink`. A custom brush carries its own colours, which
+-- a plain colour ink lets through.
+task stroke_stamp_at(st: int, s: int, cx: int, cy: int, ink: Ink) -> void {
+    pilot own_colors = ink.kind == INK_SIMPLE
+    pilot foot = hp_get(st, ST_FOOT)
+    pilot mut i = 0
+    pilot n = hp_len(foot)
+    while i < n {
+        pilot x = cx + hp_get(foot, i)
+        pilot y = cy + hp_get(foot, i + 1)
+        pilot c = hp_get(foot, i + 2)
+        if c != 0 and own_colors {
+            stroke_plot(st, s, x, y, ink_simple(c))
+        } else {
+            stroke_plot(st, s, x, y, ink)
+        }
+        i = i + 3
+    }
+}
+
+-- Stamps the brush at (cx, cy) and at its mirror images. With `connected`, a copy that had
+-- to be rounded into place is joined up with where that copy was stamped last.
+task stroke_stamp_copies(st: int, s: int, cx: int, cy: int, connected: bool, ink: Ink) -> void {
+    pilot kind = hp_get(st, ST_SYM)
+    pilot count = hp_get(st, ST_SYM_COUNT)
+    pilot w = hp_get(st, ST_CW)
+    pilot h = hp_get(st, ST_CH)
+    pilot exact = sym_is_exact(kind, count)
+    pilot copies = hp_get(st, ST_COPIES)
+    for each nth in 0..sym_copies(kind, count) {
+        pilot at = sym_image(kind, count, nth, cx, cy, w, h)
+        pilot was_set = hp_get(copies, 3 * nth) != 0
+        pilot px = hp_get(copies, 3 * nth + 1)
+        pilot py = hp_get(copies, 3 * nth + 2)
+        if was_set and connected and not exact and not touching(px, py, at.x, at.y) {
+            pilot between = line_points(px, py, at.x, at.y)
+            for each i in 1..pts_len(between) {
+                stroke_stamp_at(st, s, pts_x(between, i), pts_y(between, i), ink)
+            }
+            hp_free(between)
+        } else {
+            stroke_stamp_at(st, s, at.x, at.y, ink)
+        }
+        hp_set(copies, 3 * nth, 1)
+        hp_set(copies, 3 * nth + 1, at.x)
+        hp_set(copies, 3 * nth + 2, at.y)
+    }
+}
+
+-- Stamps the brush at (x, y) with the stroke's ink, and at its mirror images.
+task stroke_stamp(st: int, s: int, x: int, y: int) -> void {
+    stroke_stamp_copies(st, s, x, y, false, stroke_ink(st))
+}
+
+-- Stamps the brush on every pixel of the straight line between two points.
+task stroke_stamp_line(st: int, s: int, x0: int, y0: int, x1: int, y1: int) -> void {
+    pilot ink = stroke_ink(st)
+    pilot copies = hp_get(st, ST_COPIES)
+    for each i in 0..hp_len(copies) { hp_set(copies, i, 0) }
+    pilot pts = line_points(x0, y0, x1, y1)
+    for each i in 0..pts_len(pts) {
+        stroke_stamp_copies(st, s, pts_x(pts, i), pts_y(pts, i), true, ink)
+    }
+    hp_free(pts)
+}
+
+-- Adds one pixel to a freehand line, taking the previous one back if that turned out to
+-- be the corner of an L.
+task stroke_freehand_point(st: int, s: int, x: int, y: int, ink: Ink) -> void {
+    if hp_get(st, ST_PIXEL_PERFECT) == 0 {
+        stroke_stamp_copies(st, s, x, y, true, ink)
+        give back
+    }
+    pilot buffer = hp_get(st, ST_BUFFER)
+    if hp_get(st, ST_HAS_TAIL) != 0 {
+        pilot tx = hp_get(st, ST_TAIL_X)
+        pilot ty = hp_get(st, ST_TAIL_Y)
+        pilot has_before = hp_get(st, ST_HAS_BEFORE) != 0
+        if has_before and is_corner(hp_get(st, ST_BEFORE_X), hp_get(st, ST_BEFORE_Y), tx, ty, x, y) {
+            sb_take_back(buffer, hp_get(st, ST_TAIL_WROTE))
+            hp_free(hp_get(st, ST_COPIES))
+            hp_set(st, ST_COPIES, hp_get(st, ST_TAIL_COPIES))
+            hp_set(st, ST_TAIL_COPIES, 0)
+        } else {
+            hp_set(st, ST_HAS_BEFORE, 1)
+            hp_set(st, ST_BEFORE_X, tx)
+            hp_set(st, ST_BEFORE_Y, ty)
+        }
+        stroke_drop_tail(st)
+    }
+    pilot copies_before = hp_clone(hp_get(st, ST_COPIES))
+    sb_journal_begin(buffer)
+    stroke_stamp_copies(st, s, x, y, true, ink)
+    pilot mut wrote = sb_journal_take(buffer)
+    if wrote == 0 { wrote = hp_with_capacity(1) }
+    hp_set(st, ST_HAS_TAIL, 1)
+    hp_set(st, ST_TAIL_X, x)
+    hp_set(st, ST_TAIL_Y, y)
+    hp_set(st, ST_TAIL_WROTE, wrote)
+    hp_set(st, ST_TAIL_COPIES, copies_before)
+}
+
+-- Continues the stroke to (x, y), filling every pixel on the way from the previous point.
+-- Returns the canvas area whose preview changed.
+task stroke_extend_to(st: int, s: int, x: int, y: int) -> Rect {
+    pilot had_last = hp_get(st, ST_HAS_LAST) != 0
+    pilot mut fx = x
+    pilot mut fy = y
+    pilot mut skip = 0
+    if had_last {
+        fx = hp_get(st, ST_LAST_X)
+        fy = hp_get(st, ST_LAST_Y)
+        -- The line from the last point starts on a pixel that is already drawn.
+        skip = 1
+    }
+    hp_set(st, ST_HAS_LAST, 1)
+    hp_set(st, ST_LAST_X, x)
+    hp_set(st, ST_LAST_Y, y)
+    pilot ink = stroke_ink(st)
+    pilot pts = line_points(fx, fy, x, y)
+    for each i in skip..pts_len(pts) {
+        stroke_freehand_point(st, s, pts_x(pts, i), pts_y(pts, i), ink)
+    }
+    hp_free(pts)
+    pilot b = stroke_brush(st)
+    pilot around = rect_union(brush_bounds_at(b, fx, fy), brush_bounds_at(b, x, y))
+    pilot damage = rect_union(around, sb_take_dirty(hp_get(st, ST_BUFFER)))
+    give back rect_intersect(damage, sprite_bounds(s))
+}
+
+-- Writes the stroke into the transaction already open on `d` and ends the stroke. The
+-- preview buffer for the next stroke, or the negated SE_* code (the buffer is then given
+-- back too).
+task stroke_apply(st: int, d: int) -> int {
+    pilot layer = hp_get(st, ST_LAYER)
+    pilot frame = hp_get(st, ST_FRAME)
+    pilot buffer = hp_get(st, ST_BUFFER)
+    stroke_free(st)
+    pilot r = sb_bounds(buffer)
+    if rect_is_empty(r) { give back buffer }
+    pilot pixels = sprite_read_region(doc_sprite(d), layer, frame, r)
+    for each y in r.y..rect_bottom(r) {
+        for each x in r.x..rect_right(r) {
+            pilot c = sb_get(buffer, x, y)
+            if c >= 0 { img_set(pixels, x - r.x, y - r.y, c) }
+        }
+    }
+    pilot outcome = tx_set_pixels(d, layer, frame, r, pixels)
+    img_free(pixels)
+    if outcome < 0 {
+        sb_free(buffer)
+        give back outcome
+    }
+    give back buffer
+}
+
+-- Writes the stroke into the document as one undo step called `name` and ends it. The
+-- preview buffer for the next stroke, or the negated SE_* code.
+task stroke_commit(st: int, d: int, name: word) -> int {
+    doc_begin(d)
+    give back doc_end(d, name, stroke_apply(st, d))
+}
+
+-- The canvas area the stroke has covered so far.
+task stroke_covered(st: int) -> Rect {
+    give back sb_bounds(hp_get(st, ST_BUFFER))
+}
+
+-- Abandons the stroke. Returns the preview buffer (stroke_covered says what it covered).
+task stroke_cancel(st: int) -> int {
+    pilot buffer = hp_get(st, ST_BUFFER)
+    stroke_free(st)
+    give back buffer
+}
