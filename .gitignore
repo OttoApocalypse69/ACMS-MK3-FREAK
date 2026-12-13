@@ -1,3 +1,4 @@
 .freak/
 hangar.lock
 tests/out/
+tests/golden/*.actual.png
