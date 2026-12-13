@@ -1,8 +1,8 @@
--- The egui port (acms::emath/style/context/ui/widgets/containers) against the Rust build.
+-- The egui port (acms::emath ... acms::panels) against the Rust build.
 --
 -- tools/rust-harness dumps the clipped shapes of the start screen to shapes.lines. The FREAK
--- port builds the same frame (menu bar, status bar and the central panel the dock sits in)
--- and its shapes must be the first shapes of that file, field for field.
+-- port builds the same frame (menu bar, status bar and the dock with every panel in the
+-- central panel) and its shapes must be those of that file, field for field.
 use std::test::{test_assert, test_assert_int}
 use self::iofile::{io_read_file}
 use self::mesh::{sm_reset, sm_x, sm_y, sm_c, sm_i}
@@ -18,7 +18,7 @@ use self::widgets::{rich, wt_weak, label}
 use self::containers::{panel_top, panel_bottom, panel_begin, panel_end, central_begin, central_end, frame_new, frame_fill, menubar_begin, menubar_end, menu_button}
 use self::editor::{ed_new, ed_add_tool}
 use self::tools::{tool_custom}
-use self::panels::{no_sprite, tools, colour, colour_ui_new, canvas_empty}
+use self::panels::{no_sprite, tools, tool_options, colour, colour_ui_new, canvas_empty}
 use self::dock::{SPLIT_LEFT, SPLIT_RIGHT, SPLIT_BELOW, ds_a, ds_b, dock_new, dock_split, dock_tabs1, dock_tabs2, dock_tabs4, dock_tab_info, dock_tab_body_override, acms_dock_style, dock_begin, dock_next, dock_tab, dock_tab_ui, dock_leaf_end, dock_end}
 
 pilot START = "tests/samples/screens/start/"
@@ -136,6 +136,7 @@ task start_frame(time: num) -> void {
         if tab == P_CANVAS { canvas_empty(dock_tab_ui(), THEME_DARK) }
         if tab == P_PALETTE or tab == P_LAYERS or tab == P_HISTORY { no_sprite(dock_tab_ui()) }
         if tab == P_TOOLS { tools(dock_tab_ui(), ed) }
+        if tab == P_TOOL_OPTIONS { tool_options(dock_tab_ui(), ed) }
         dock_leaf_end(du)
     }
     dock_end(du)
@@ -242,12 +243,12 @@ task the_start_screen_chrome_matches_rust() -> void {
         at = at + sh_d[at + 1].to_int()
     }
     if bad != 0 { say "first difference (shape {first_bad_record}): {first_bad}" }
-    -- Everything up to the Colour panel's contents (shape 69) matches; the panel contents
-    -- after it are stand-ins until they are ported.
     pilot mut matched = first_bad_record
     if matched < 0 { matched = n }
     say "matching shapes: {matched}"
-    test_assert("start screen up to the Tool Options contents", matched >= 225)
+    -- The whole start screen: every shape, field for field, and no more or fewer of them.
+    test_assert_int("start screen shapes", n, rust.length() / 2)
+    test_assert("every start screen shape matches Rust", bad == 0)
 }
 
 task main() {
