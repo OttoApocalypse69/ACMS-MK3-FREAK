@@ -21,8 +21,10 @@ use self::widgets::{rich, wt, wt_weak, label, button_new, button_small, button_e
 use self::drag_value::{dv_int, dv_suffix, dv_show}
 use self::combo_box::{combo_box}
 use self::appstate::{AppState, range_contains}
-use self::command::{reg_get}
+use self::command::{reg_get, cmd_name}
 use self::commands::{cmd_run0, cmd_is_enabled}
+use self::popup::{on_hover_text}
+use self::keymap::{with_shortcut}
 
 -- Width of the column with the layer names.
 pilot NAMES = 110.0
@@ -44,8 +46,19 @@ task timeline_ui_new() -> TimelineUi {
 
 -- A small button for a registered command: enabled when the command is, runs it on a click.
 task command_button(u: Ui, reg: int, st: AppState, id: word, text: word) -> void {
-    if reg_get(reg, id) == 0 { give back }
-    if button_enabled(u, button_small(button_new(wt(text))), cmd_is_enabled(reg, st, id)).clicked { cmd_run0(reg, st, id) }
+    pilot c = reg_get(reg, id)
+    if c == 0 { give back }
+    pilot tip = with_shortcut(trim_ellipsis(cmd_name(c)), id)
+    pilot b = button_enabled(u, button_small(button_new(wt(text))), cmd_is_enabled(reg, st, id))
+    on_hover_text(u, b, tip)
+    if b.clicked { cmd_run0(reg, st, id) }
+}
+
+-- str::trim_end_matches('…').
+task trim_ellipsis(name: word) -> word {
+    pilot mut n = name
+    while n.ends_with("…") { n = n.substring(0, n.byte_length() - "…".byte_length()) }
+    give back n
 }
 
 -- The row of buttons and settings above the grid.
@@ -69,7 +82,8 @@ task controls(u: Ui, reg: int, ed: int, st: AppState, me: TimelineUi) -> void {
     pilot mut shown = "All frames"
     pilot tags = sprite_tags(s)
     if st.play_tag >= 0 and st.play_tag < hp_len(tags) { shown = tag_name(hp_get(tags, st.play_tag)) }
-    combo_box(h, id_word("play_tag"), wt(shown), 96.0)
+    pilot tag_combo = combo_box(h, id_word("play_tag"), wt(shown), 96.0)
+    on_hover_text(h, tag_combo, "What Play and the Preview panel loop")
     ui_separator(h)
     command_button(h, reg, st, "frame.new", "+ Frame")
     command_button(h, reg, st, "frame.duplicate", "Duplicate")
@@ -81,14 +95,16 @@ task controls(u: Ui, reg: int, ed: int, st: AppState, me: TimelineUi) -> void {
     pilot mut ms = stored_ms
     if me.duration_frame == frame { ms = me.duration_ms }
     pilot field = dv_show(h, dv_suffix(dv_int(ms, 1, MAX_FRAME_MS), " ms"))
+    on_hover_text(h, field, "How long this frame is shown")
     ui_separator(h)
-    checkbox(h, st.onion_enabled, "Onion skin")
+    pilot onion = checkbox(h, st.onion_enabled, "Onion skin")
+    on_hover_text(h, onion, with_shortcut("Show the frames before and after faintly", "onion.toggle"))
     if st.onion_enabled {
-        dv_show(h, dv_int(st.onion_before, 0, 8))
-        dv_show(h, dv_int(st.onion_after, 0, 8))
+        on_hover_text(h, dv_show(h, dv_int(st.onion_before, 0, 8)), "Frames shown before this one")
+        on_hover_text(h, dv_show(h, dv_int(st.onion_after, 0, 8)), "Frames shown after this one")
         pilot percent = math::floor(st.onion_opacity.to_num() / 255.0 * 100.0 + 0.5).to_int()
-        dv_show(h, dv_suffix(dv_int(percent, 5, 100), "%"))
-        checkbox(h, st.onion_tint, "Tint")
+        on_hover_text(h, dv_show(h, dv_suffix(dv_int(percent, 5, 100), "%")), "Onion skin opacity")
+        on_hover_text(h, checkbox(h, st.onion_tint, "Tint"), "Earlier frames red, later frames blue")
     }
     ui_scope_end(u, h)
 }
