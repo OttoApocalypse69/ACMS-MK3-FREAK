@@ -1,0 +1,318 @@
+-- acms::emath: the rectangles and alignment of emath 0.36.2, in f32 steps (acms::fmath).
+--
+-- ERect is a value: every operation gives back a new rect and never changes its argument,
+-- so sharing one between Uis (FREAK shapes are references) is safe. Sizes travel as two
+-- nums. f32 min/max follow Rust and ignore a NaN operand.
+use std::math
+use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fround, ffloor}
+
+-- Align.
+pilot ALIGN_MIN = 0
+pilot ALIGN_CENTER = 1
+pilot ALIGN_MAX = 2
+
+shape ERect {
+    x0: num
+    y0: num
+    x1: num
+    y1: num
+}
+
+pilot mut em_inf = 0.0
+pilot mut em_ready = false
+
+task em_init() -> void {
+    if em_ready { give back }
+    em_ready = true
+    pilot zero = 0.0
+    em_inf = 1.0 / zero
+}
+
+task inf() -> num {
+    em_init()
+    give back em_inf
+}
+
+task is_nan(x: num) -> bool {
+    give back x != x
+}
+
+-- f32::max / f32::min.
+task emax(a: num, b: num) -> num {
+    if a != a { give back b }
+    if b != b { give back a }
+    if a > b { give back a }
+    give back b
+}
+
+task emin(a: num, b: num) -> num {
+    if a != a { give back b }
+    if b != b { give back a }
+    if a < b { give back a }
+    give back b
+}
+
+task is_finite(x: num) -> bool {
+    if x != x { give back false }
+    give back x < inf() and x > 0.0 - inf()
+}
+
+task rect(x0: num, y0: num, x1: num, y1: num) -> ERect {
+    give back ERect { x0: x0, y0: y0, x1: x1, y1: y1 }
+}
+
+task rect_from_min_size(x: num, y: num, w: num, h: num) -> ERect {
+    give back ERect { x0: x, y0: y, x1: fadd(x, w), y1: fadd(y, h) }
+}
+
+-- Rect::NOTHING: min at +inf, max at -inf.
+task rect_nothing() -> ERect {
+    pilot i = inf()
+    give back ERect { x0: i, y0: i, x1: 0.0 - i, y1: 0.0 - i }
+}
+
+task rect_everything() -> ERect {
+    pilot i = inf()
+    give back ERect { x0: 0.0 - i, y0: 0.0 - i, x1: i, y1: i }
+}
+
+task rect_copy(r: ERect) -> ERect {
+    give back ERect { x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1 }
+}
+
+task width(r: ERect) -> num {
+    give back fsub(r.x1, r.x0)
+}
+
+task height(r: ERect) -> num {
+    give back fsub(r.y1, r.y0)
+}
+
+-- emath::fast_midpoint.
+task midpoint(a: num, b: num) -> num {
+    give back fdiv(fadd(a, b), 2.0)
+}
+
+task center_x(r: ERect) -> num {
+    give back midpoint(r.x0, r.x1)
+}
+
+task center_y(r: ERect) -> num {
+    give back midpoint(r.y0, r.y1)
+}
+
+task rect_from_center_size(cx: num, cy: num, w: num, h: num) -> ERect {
+    pilot hw = fmul(w, 0.5)
+    pilot hh = fmul(h, 0.5)
+    give back ERect { x0: fsub(cx, hw), y0: fsub(cy, hh), x1: fadd(cx, hw), y1: fadd(cy, hh) }
+}
+
+task expand2(r: ERect, dx: num, dy: num) -> ERect {
+    give back ERect { x0: fsub(r.x0, dx), y0: fsub(r.y0, dy), x1: fadd(r.x1, dx), y1: fadd(r.y1, dy) }
+}
+
+task expand(r: ERect, d: num) -> ERect {
+    give back expand2(r, d, d)
+}
+
+task shrink2(r: ERect, dx: num, dy: num) -> ERect {
+    give back ERect { x0: fadd(r.x0, dx), y0: fadd(r.y0, dy), x1: fsub(r.x1, dx), y1: fsub(r.y1, dy) }
+}
+
+task shrink(r: ERect, d: num) -> ERect {
+    give back shrink2(r, d, d)
+}
+
+-- Rect::translate keeps the size: max = (min + d) + size.
+task translate(r: ERect, dx: num, dy: num) -> ERect {
+    pilot x0 = fadd(r.x0, dx)
+    pilot y0 = fadd(r.y0, dy)
+    give back ERect { x0: x0, y0: y0, x1: fadd(x0, width(r)), y1: fadd(y0, height(r)) }
+}
+
+-- rect + Margin (MarginF32): grows by left, right, top, bottom.
+task add_margin(r: ERect, l: num, rt: num, t: num, b: num) -> ERect {
+    give back ERect { x0: fsub(r.x0, l), y0: fsub(r.y0, t), x1: fadd(r.x1, rt), y1: fadd(r.y1, b) }
+}
+
+-- rect - Margin.
+task sub_margin(r: ERect, l: num, rt: num, t: num, b: num) -> ERect {
+    give back ERect { x0: fadd(r.x0, l), y0: fadd(r.y0, t), x1: fsub(r.x1, rt), y1: fsub(r.y1, b) }
+}
+
+task intersects(a: ERect, b: ERect) -> bool {
+    give back a.x0 <= b.x1 and b.x0 <= a.x1 and a.y0 <= b.y1 and b.y0 <= a.y1
+}
+
+task contains(r: ERect, x: num, y: num) -> bool {
+    give back r.x0 <= x and x <= r.x1 and r.y0 <= y and y <= r.y1
+}
+
+task contains_rect(r: ERect, o: ERect) -> bool {
+    give back contains(r, o.x0, o.y0) and contains(r, o.x1, o.y1)
+}
+
+task union(a: ERect, b: ERect) -> ERect {
+    give back ERect { x0: emin(a.x0, b.x0), y0: emin(a.y0, b.y0), x1: emax(a.x1, b.x1), y1: emax(a.y1, b.y1) }
+}
+
+task intersect(a: ERect, b: ERect) -> ERect {
+    give back ERect { x0: emax(a.x0, b.x0), y0: emax(a.y0, b.y0), x1: emin(a.x1, b.x1), y1: emin(a.y1, b.y1) }
+}
+
+task extend_with_x(r: ERect, x: num) -> ERect {
+    give back ERect { x0: emin(r.x0, x), y0: r.y0, x1: emax(r.x1, x), y1: r.y1 }
+}
+
+task extend_with_y(r: ERect, y: num) -> ERect {
+    give back ERect { x0: r.x0, y0: emin(r.y0, y), x1: r.x1, y1: emax(r.y1, y) }
+}
+
+task is_positive(r: ERect) -> bool {
+    give back r.x0 < r.x1 and r.y0 < r.y1
+}
+
+task is_negative(r: ERect) -> bool {
+    give back r.x1 < r.x0 or r.y1 < r.y0
+}
+
+task rect_is_finite(r: ERect) -> bool {
+    give back is_finite(r.x0) and is_finite(r.y0) and is_finite(r.x1) and is_finite(r.y1)
+}
+
+task rect_eq(a: ERect, b: ERect) -> bool {
+    give back a.x0 == b.x0 and a.y0 == b.y0 and a.x1 == b.x1 and a.y1 == b.y1
+}
+
+task with_x0(r: ERect, v: num) -> ERect {
+    give back ERect { x0: v, y0: r.y0, x1: r.x1, y1: r.y1 }
+}
+
+task with_y0(r: ERect, v: num) -> ERect {
+    give back ERect { x0: r.x0, y0: v, x1: r.x1, y1: r.y1 }
+}
+
+task with_x1(r: ERect, v: num) -> ERect {
+    give back ERect { x0: r.x0, y0: r.y0, x1: v, y1: r.y1 }
+}
+
+task with_y1(r: ERect, v: num) -> ERect {
+    give back ERect { x0: r.x0, y0: r.y0, x1: r.x1, y1: v }
+}
+
+-- The min or max coordinate on an axis (0 = x, 1 = y).
+task rmin(r: ERect, axis: int) -> num {
+    if axis == 0 { give back r.x0 }
+    give back r.y0
+}
+
+task rmax(r: ERect, axis: int) -> num {
+    if axis == 0 { give back r.x1 }
+    give back r.y1
+}
+
+task size_along(r: ERect, axis: int) -> num {
+    if axis == 0 { give back width(r) }
+    give back height(r)
+}
+
+-- GuiRounding (GUI_ROUNDING = 1/32).
+task round_ui(x: num) -> num {
+    if x != x { give back x }
+    if not is_finite(x) { give back x }
+    give back fmul(fround(fdiv(x, 0.03125)), 0.03125)
+}
+
+task floor_ui(x: num) -> num {
+    if not is_finite(x) { give back x }
+    give back fmul(ffloor(fdiv(x, 0.03125)), 0.03125)
+}
+
+task rect_round_ui(r: ERect) -> ERect {
+    give back ERect { x0: round_ui(r.x0), y0: round_ui(r.y0), x1: round_ui(r.x1), y1: round_ui(r.y1) }
+}
+
+-- Align::align_size_within_range: the start of a `size` long range placed in [lo, hi].
+pilot mut ar_lo = 0.0
+pilot mut ar_hi = 0.0
+
+task align_range(align: int, size: num, lo: num, hi: num) -> void {
+    if fsub(hi, lo) == inf() and size == inf() {
+        ar_lo = lo
+        ar_hi = hi
+        give back
+    }
+    if align == ALIGN_MIN {
+        ar_lo = lo
+        ar_hi = fadd(lo, size)
+    } else if align == ALIGN_CENTER {
+        if size == inf() {
+            ar_lo = 0.0 - inf()
+            ar_hi = inf()
+        } else {
+            ar_lo = fsub(midpoint(lo, hi), fdiv(size, 2.0))
+            ar_hi = fadd(ar_lo, size)
+        }
+    } else {
+        ar_lo = fsub(hi, size)
+        ar_hi = hi
+    }
+}
+
+-- Align2::align_size_within_rect.
+task align_size_within_rect(ax: int, ay: int, w: num, h: num, frame: ERect) -> ERect {
+    align_range(ax, w, frame.x0, frame.x1)
+    pilot x0 = ar_lo
+    pilot x1 = ar_hi
+    align_range(ay, h, frame.y0, frame.y1)
+    give back ERect { x0: x0, y0: ar_lo, x1: x1, y1: ar_hi }
+}
+
+-- Align2::anchor_size: a rect of size (w, h) placed by its anchor at (x, y).
+task anchor_size(ax: int, ay: int, x: num, y: num, w: num, h: num) -> ERect {
+    pilot mut left = x
+    if ax == ALIGN_CENTER { left = fsub(x, fmul(0.5, w)) }
+    if ax == ALIGN_MAX { left = fsub(x, w) }
+    pilot mut top = y
+    if ay == ALIGN_CENTER { top = fsub(y, fmul(0.5, h)) }
+    if ay == ALIGN_MAX { top = fsub(y, h) }
+    give back rect_from_min_size(left, top, w, h)
+}
+
+-- Align::to_sign.
+task align_sign(a: int) -> num {
+    if a == ALIGN_MIN { give back -1.0 }
+    if a == ALIGN_MAX { give back 1.0 }
+    give back 0.0
+}
+
+-- NumExt::at_least / at_most.
+task at_least(x: num, lo: num) -> num {
+    give back emax(x, lo)
+}
+
+task at_most(x: num, hi: num) -> num {
+    give back emin(x, hi)
+}
+
+-- f32::clamp.
+task eclamp(x: num, lo: num, hi: num) -> num {
+    if x < lo { give back lo }
+    if x > hi { give back hi }
+    give back x
+}
+
+-- emath::remap_clamp.
+task remap_clamp(x: num, a0: num, a1: num, b0: num, b1: num) -> num {
+    if a1 < a0 { give back remap_clamp(x, a1, a0, b1, b0) }
+    if x <= a0 { give back b0 }
+    if a1 <= x { give back b1 }
+    pilot t = fdiv(fsub(x, a0), fsub(a1, a0))
+    if 1.0 <= t { give back b1 }
+    give back fadd(b0, fmul(t, fsub(b1, b0)))
+}
+
+-- emath::lerp in f32.
+task lerp(a: num, b: num, t: num) -> num {
+    give back fadd(fmul(fsub(1.0, t), a), fmul(t, b))
+}
