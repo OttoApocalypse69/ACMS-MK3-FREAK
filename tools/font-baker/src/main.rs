@@ -254,9 +254,18 @@ fn main() {
     for &ppp in &PIXELS_PER_POINT {
         for &(mono, size) in &SIZES {
             let family = if mono { &MONOSPACE[..] } else { &PROPORTIONAL[..] };
+            // Every character, then every ligature whose characters all land in its face.
+            let mut items: Vec<(String, usize, u32)> = Vec::new();
             for &c in &chars {
                 let Some(f) = resolve(family, c) else { continue };
-                let g = glyph_id(&faces[f], c).unwrap();
+                items.push((c.to_string(), f, glyph_id(&faces[f], c).unwrap()));
+            }
+            for ((f, text), (g, _)) in &ligas {
+                if text.chars().all(|c| resolve(family, c) == Some(*f)) {
+                    items.push((text.clone(), *f, *g));
+                }
+            }
+            for (text, f, g) in items {
                 let scale = size * FACES[f].2 * ppp;
                 for bin in 0u8..4 {
                     let key = (f, g, scale.to_bits(), ppp.to_bits(), bin);
@@ -269,7 +278,7 @@ fn main() {
                         color: Color32::WHITE,
                         ..Default::default()
                     };
-                    job.append(&c.to_string(), bin as f32 * 0.25 / ppp, format);
+                    job.append(&text, bin as f32 * 0.25 / ppp, format);
                     let galley = fonts.with_pixels_per_point(ppp).layout_job(job);
                     let glyph = &galley.rows[0].row.glyphs[0];
                     let uv = glyph.uv_rect;
