@@ -1,0 +1,445 @@
+-- acms::style: egui's Style (spacing, interaction, visuals, text styles), with the values of
+-- egui 0.36.2's defaults and Visuals::dark/light, and the ACMS theme (acms-app theme.rs)
+-- built on top of them.
+--
+-- A Style is shared by reference between Uis: never change one you were given. Change a
+-- copy (style_clone), as egui's clone-on-write Arc<Style> does; see ui_style_mut.
+use self::fmath::{gamma_multiply}
+
+-- TextStyle.
+pilot TS_SMALL = 0
+pilot TS_BODY = 1
+pilot TS_MONOSPACE = 2
+pilot TS_BUTTON = 3
+pilot TS_HEADING = 4
+
+-- FontFamily (acms::font numbers).
+pilot FAM_PROPORTIONAL = 0
+pilot FAM_MONOSPACE = 1
+
+-- TextWrapMode (-1 in a Style = not set).
+pilot WRAP_EXTEND = 0
+pilot WRAP_WRAP = 1
+pilot WRAP_TRUNCATE = 2
+
+-- Widget states (WidgetState + open).
+pilot WS_NONINTERACTIVE = 0
+pilot WS_INACTIVE = 1
+pilot WS_HOVERED = 2
+pilot WS_ACTIVE = 3
+pilot WS_OPEN = 4
+
+pilot TRANSPARENT = 0
+pilot WHITE = 0xFFFFFFFF
+pilot PLACEHOLDER = 0x40FE0080
+
+-- Theme (acms-app ThemeKind).
+pilot THEME_DARK = 0
+pilot THEME_LIGHT = 1
+
+task rgb(r: int, g: int, b: int) -> int {
+    give back (r << 24) | (g << 16) | (b << 8) | 255
+}
+
+task gray(l: int) -> int {
+    give back rgb(l, l, l)
+}
+
+task black_alpha(a: int) -> int {
+    give back a
+}
+
+-- WidgetVisuals. Corner radii are u8 per corner.
+shape WV {
+    bg_fill: int
+    weak_bg_fill: int
+    bg_stroke_w: num
+    bg_stroke_c: int
+    cr_nw: int
+    cr_ne: int
+    cr_sw: int
+    cr_se: int
+    fg_stroke_w: num
+    fg_stroke_c: int
+    expansion: num
+}
+
+task wv(weak: int, fill: int, bw: num, bc: int, fw: num, fc: int, radius: int) -> WV {
+    give back WV { bg_fill: fill, weak_bg_fill: weak, bg_stroke_w: bw, bg_stroke_c: bc, cr_nw: radius, cr_ne: radius, cr_sw: radius, cr_se: radius, fg_stroke_w: fw, fg_stroke_c: fc, expansion: 0.0 }
+}
+
+task wv_clone(v: WV) -> WV {
+    give back WV { bg_fill: v.bg_fill, weak_bg_fill: v.weak_bg_fill, bg_stroke_w: v.bg_stroke_w, bg_stroke_c: v.bg_stroke_c, cr_nw: v.cr_nw, cr_ne: v.cr_ne, cr_sw: v.cr_sw, cr_se: v.cr_se, fg_stroke_w: v.fg_stroke_w, fg_stroke_c: v.fg_stroke_c, expansion: v.expansion }
+}
+
+shape Style {
+    -- Text.
+    override_text_style: int
+    override_font_size: num
+    override_font_family: int
+    override_text_valign: int
+    ts_small: num
+    ts_body: num
+    ts_monospace: num
+    ts_button: num
+    ts_heading: num
+    drag_value_text_style: int
+    wrap_mode: int
+    animation_time: num
+    compact_menu_style: bool
+    -- Spacing.
+    item_x: num
+    item_y: num
+    window_margin: int
+    menu_margin: int
+    button_pad_x: num
+    button_pad_y: num
+    indent: num
+    interact_x: num
+    interact_y: num
+    slider_width: num
+    slider_rail_height: num
+    combo_width: num
+    text_edit_width: num
+    extra_text_line_spacing: num
+    icon_width: num
+    icon_width_inner: num
+    icon_spacing: num
+    default_area_w: num
+    default_area_h: num
+    tooltip_width: num
+    menu_width: num
+    menu_spacing: num
+    indent_ends_with_horizontal_line: bool
+    combo_height: num
+    -- ScrollStyle (floating).
+    scroll_floating: bool
+    scroll_bar_width: num
+    scroll_handle_min_length: num
+    scroll_bar_inner_margin: num
+    scroll_bar_outer_margin: num
+    scroll_floating_width: num
+    scroll_floating_allocated_width: num
+    scroll_foreground_color: bool
+    scroll_dormant_bg_opacity: num
+    scroll_active_bg_opacity: num
+    scroll_interact_bg_opacity: num
+    scroll_dormant_handle_opacity: num
+    scroll_active_handle_opacity: num
+    scroll_interact_handle_opacity: num
+    scroll_fade_strength: num
+    scroll_fade_size: num
+    -- Interaction.
+    interact_radius: num
+    resize_grab_radius_side: num
+    resize_grab_radius_corner: num
+    show_tooltips_only_when_still: bool
+    tooltip_delay: num
+    tooltip_grace_time: num
+    selectable_labels: bool
+    multi_widget_text_select: bool
+    -- Visuals.
+    dark_mode: bool
+    override_text_color: int
+    weak_text_alpha: num
+    weak_text_color: int
+    w_noninteractive: WV
+    w_inactive: WV
+    w_hovered: WV
+    w_active: WV
+    w_open: WV
+    selection_bg: int
+    selection_stroke_w: num
+    selection_stroke_c: int
+    hyperlink_color: int
+    faint_bg_color: int
+    extreme_bg_color: int
+    text_edit_bg_color: int
+    code_bg_color: int
+    warn_fg_color: int
+    error_fg_color: int
+    window_corner_radius: int
+    window_shadow_x: int
+    window_shadow_y: int
+    window_shadow_blur: int
+    window_shadow_spread: int
+    window_shadow_color: int
+    window_fill: int
+    window_stroke_w: num
+    window_stroke_c: int
+    window_highlight_topmost: bool
+    menu_corner_radius: int
+    panel_fill: int
+    popup_shadow_x: int
+    popup_shadow_y: int
+    popup_shadow_blur: int
+    popup_shadow_spread: int
+    popup_shadow_color: int
+    resize_corner_size: num
+    text_cursor_w: num
+    text_cursor_c: int
+    text_cursor_blink: bool
+    text_cursor_on: num
+    text_cursor_off: num
+    clip_rect_margin: num
+    button_frame: bool
+    collapsing_header_frame: bool
+    indent_has_left_vline: bool
+    striped: bool
+    slider_trailing_fill: bool
+    handle_aspect_ratio: num
+    disabled_alpha: num
+}
+
+-- egui's Style::default() with Visuals::dark() (dark) or Visuals::light().
+task style_egui_default(dark: bool) -> Style {
+    pilot non = wv(gray(27), gray(27), 1.0, gray(60), 1.0, gray(140), 2)
+    pilot ina = wv(gray(60), gray(60), 0.0, TRANSPARENT, 1.0, gray(180), 2)
+    pilot hov = WV { bg_fill: gray(70), weak_bg_fill: gray(70), bg_stroke_w: 1.0, bg_stroke_c: gray(150), cr_nw: 3, cr_ne: 3, cr_sw: 3, cr_se: 3, fg_stroke_w: 1.5, fg_stroke_c: gray(240), expansion: 0.0 }
+    pilot act = wv(gray(55), gray(55), 1.0, WHITE, 2.0, WHITE, 2)
+    pilot opn = wv(gray(45), gray(27), 1.0, gray(60), 1.0, gray(210), 2)
+    pilot s = Style {
+        override_text_style: -1, override_font_size: -1.0, override_font_family: -1, override_text_valign: 1,
+        ts_small: 9.0, ts_body: 13.0, ts_monospace: 13.0, ts_button: 13.0, ts_heading: 18.0,
+        drag_value_text_style: TS_BUTTON, wrap_mode: -1, animation_time: 0.2, compact_menu_style: true,
+        item_x: 8.0, item_y: 3.0, window_margin: 6, menu_margin: 6, button_pad_x: 4.0, button_pad_y: 1.0,
+        indent: 18.0, interact_x: 40.0, interact_y: 18.0, slider_width: 100.0, slider_rail_height: 8.0,
+        combo_width: 100.0, text_edit_width: 280.0, extra_text_line_spacing: 0.0, icon_width: 14.0,
+        icon_width_inner: 8.0, icon_spacing: 4.0, default_area_w: 600.0, default_area_h: 400.0,
+        tooltip_width: 500.0, menu_width: 400.0, menu_spacing: 2.0, indent_ends_with_horizontal_line: false,
+        combo_height: 200.0,
+        scroll_floating: true, scroll_bar_width: 10.0, scroll_handle_min_length: 12.0, scroll_bar_inner_margin: 4.0,
+        scroll_bar_outer_margin: 0.0, scroll_floating_width: 2.0, scroll_floating_allocated_width: 0.0,
+        scroll_foreground_color: true, scroll_dormant_bg_opacity: 0.0, scroll_active_bg_opacity: 0.4,
+        scroll_interact_bg_opacity: 0.7, scroll_dormant_handle_opacity: 0.0, scroll_active_handle_opacity: 0.6,
+        scroll_interact_handle_opacity: 1.0, scroll_fade_strength: 0.5, scroll_fade_size: 20.0,
+        interact_radius: 5.0, resize_grab_radius_side: 3.0, resize_grab_radius_corner: 10.0,
+        show_tooltips_only_when_still: true, tooltip_delay: 0.5, tooltip_grace_time: 0.2,
+        selectable_labels: true, multi_widget_text_select: true,
+        dark_mode: true, override_text_color: -1, weak_text_alpha: 0.6, weak_text_color: -1,
+        w_noninteractive: non, w_inactive: ina, w_hovered: hov, w_active: act, w_open: opn,
+        selection_bg: rgb(0, 92, 128), selection_stroke_w: 1.0, selection_stroke_c: rgb(192, 222, 255),
+        hyperlink_color: rgb(90, 170, 255), faint_bg_color: 0x05050500, extreme_bg_color: gray(10),
+        text_edit_bg_color: -1, code_bg_color: gray(64), warn_fg_color: rgb(255, 143, 0),
+        error_fg_color: rgb(255, 0, 0), window_corner_radius: 6,
+        window_shadow_x: 10, window_shadow_y: 20, window_shadow_blur: 15, window_shadow_spread: 0,
+        window_shadow_color: black_alpha(96), window_fill: gray(27), window_stroke_w: 1.0,
+        window_stroke_c: gray(60), window_highlight_topmost: true, menu_corner_radius: 6,
+        panel_fill: gray(27), popup_shadow_x: 6, popup_shadow_y: 10, popup_shadow_blur: 8,
+        popup_shadow_spread: 0, popup_shadow_color: black_alpha(96), resize_corner_size: 12.0,
+        text_cursor_w: 2.0, text_cursor_c: rgb(192, 222, 255), text_cursor_blink: true,
+        text_cursor_on: 0.5, text_cursor_off: 0.5, clip_rect_margin: 0.0, button_frame: true,
+        collapsing_header_frame: false, indent_has_left_vline: true, striped: false,
+        slider_trailing_fill: false, handle_aspect_ratio: 0.75, disabled_alpha: 0.5
+    }
+    if not dark {
+        s.dark_mode = false
+        s.w_noninteractive = wv(gray(248), gray(248), 1.0, gray(190), 1.0, gray(80), 2)
+        s.w_inactive = wv(gray(230), gray(230), 0.0, TRANSPARENT, 1.0, gray(60), 2)
+        s.w_hovered = WV { bg_fill: gray(220), weak_bg_fill: gray(220), bg_stroke_w: 1.0, bg_stroke_c: gray(105), cr_nw: 3, cr_ne: 3, cr_sw: 3, cr_se: 3, fg_stroke_w: 1.5, fg_stroke_c: 0x000000FF, expansion: 0.0 }
+        s.w_active = wv(gray(165), gray(165), 1.0, 0x000000FF, 2.0, 0x000000FF, 2)
+        s.w_open = wv(gray(220), gray(220), 1.0, gray(160), 1.0, 0x000000FF, 2)
+        s.selection_bg = rgb(144, 209, 255)
+        s.selection_stroke_c = rgb(0, 83, 125)
+        s.hyperlink_color = rgb(0, 155, 255)
+        s.extreme_bg_color = gray(255)
+        s.code_bg_color = gray(230)
+        s.warn_fg_color = rgb(255, 100, 0)
+        s.window_shadow_color = black_alpha(25)
+        s.window_fill = gray(248)
+        s.window_stroke_c = gray(190)
+        s.panel_fill = gray(248)
+        s.popup_shadow_color = black_alpha(25)
+        s.text_cursor_c = rgb(0, 83, 125)
+    }
+    give back s
+}
+
+task style_clone(s: Style) -> Style {
+    give back Style {
+        override_text_style: s.override_text_style, override_font_size: s.override_font_size,
+        override_font_family: s.override_font_family, override_text_valign: s.override_text_valign,
+        ts_small: s.ts_small, ts_body: s.ts_body, ts_monospace: s.ts_monospace, ts_button: s.ts_button,
+        ts_heading: s.ts_heading, drag_value_text_style: s.drag_value_text_style, wrap_mode: s.wrap_mode,
+        animation_time: s.animation_time, compact_menu_style: s.compact_menu_style,
+        item_x: s.item_x, item_y: s.item_y, window_margin: s.window_margin, menu_margin: s.menu_margin,
+        button_pad_x: s.button_pad_x, button_pad_y: s.button_pad_y, indent: s.indent,
+        interact_x: s.interact_x, interact_y: s.interact_y, slider_width: s.slider_width,
+        slider_rail_height: s.slider_rail_height, combo_width: s.combo_width,
+        text_edit_width: s.text_edit_width, extra_text_line_spacing: s.extra_text_line_spacing,
+        icon_width: s.icon_width, icon_width_inner: s.icon_width_inner, icon_spacing: s.icon_spacing,
+        default_area_w: s.default_area_w, default_area_h: s.default_area_h, tooltip_width: s.tooltip_width,
+        menu_width: s.menu_width, menu_spacing: s.menu_spacing,
+        indent_ends_with_horizontal_line: s.indent_ends_with_horizontal_line, combo_height: s.combo_height,
+        scroll_floating: s.scroll_floating, scroll_bar_width: s.scroll_bar_width,
+        scroll_handle_min_length: s.scroll_handle_min_length, scroll_bar_inner_margin: s.scroll_bar_inner_margin,
+        scroll_bar_outer_margin: s.scroll_bar_outer_margin, scroll_floating_width: s.scroll_floating_width,
+        scroll_floating_allocated_width: s.scroll_floating_allocated_width,
+        scroll_foreground_color: s.scroll_foreground_color, scroll_dormant_bg_opacity: s.scroll_dormant_bg_opacity,
+        scroll_active_bg_opacity: s.scroll_active_bg_opacity, scroll_interact_bg_opacity: s.scroll_interact_bg_opacity,
+        scroll_dormant_handle_opacity: s.scroll_dormant_handle_opacity,
+        scroll_active_handle_opacity: s.scroll_active_handle_opacity,
+        scroll_interact_handle_opacity: s.scroll_interact_handle_opacity,
+        scroll_fade_strength: s.scroll_fade_strength, scroll_fade_size: s.scroll_fade_size,
+        interact_radius: s.interact_radius, resize_grab_radius_side: s.resize_grab_radius_side,
+        resize_grab_radius_corner: s.resize_grab_radius_corner,
+        show_tooltips_only_when_still: s.show_tooltips_only_when_still, tooltip_delay: s.tooltip_delay,
+        tooltip_grace_time: s.tooltip_grace_time, selectable_labels: s.selectable_labels,
+        multi_widget_text_select: s.multi_widget_text_select,
+        dark_mode: s.dark_mode, override_text_color: s.override_text_color, weak_text_alpha: s.weak_text_alpha,
+        weak_text_color: s.weak_text_color, w_noninteractive: wv_clone(s.w_noninteractive),
+        w_inactive: wv_clone(s.w_inactive), w_hovered: wv_clone(s.w_hovered), w_active: wv_clone(s.w_active),
+        w_open: wv_clone(s.w_open), selection_bg: s.selection_bg, selection_stroke_w: s.selection_stroke_w,
+        selection_stroke_c: s.selection_stroke_c, hyperlink_color: s.hyperlink_color,
+        faint_bg_color: s.faint_bg_color, extreme_bg_color: s.extreme_bg_color,
+        text_edit_bg_color: s.text_edit_bg_color, code_bg_color: s.code_bg_color,
+        warn_fg_color: s.warn_fg_color, error_fg_color: s.error_fg_color,
+        window_corner_radius: s.window_corner_radius, window_shadow_x: s.window_shadow_x,
+        window_shadow_y: s.window_shadow_y, window_shadow_blur: s.window_shadow_blur,
+        window_shadow_spread: s.window_shadow_spread, window_shadow_color: s.window_shadow_color,
+        window_fill: s.window_fill, window_stroke_w: s.window_stroke_w, window_stroke_c: s.window_stroke_c,
+        window_highlight_topmost: s.window_highlight_topmost, menu_corner_radius: s.menu_corner_radius,
+        panel_fill: s.panel_fill, popup_shadow_x: s.popup_shadow_x, popup_shadow_y: s.popup_shadow_y,
+        popup_shadow_blur: s.popup_shadow_blur, popup_shadow_spread: s.popup_shadow_spread,
+        popup_shadow_color: s.popup_shadow_color, resize_corner_size: s.resize_corner_size,
+        text_cursor_w: s.text_cursor_w, text_cursor_c: s.text_cursor_c, text_cursor_blink: s.text_cursor_blink,
+        text_cursor_on: s.text_cursor_on, text_cursor_off: s.text_cursor_off,
+        clip_rect_margin: s.clip_rect_margin, button_frame: s.button_frame,
+        collapsing_header_frame: s.collapsing_header_frame, indent_has_left_vline: s.indent_has_left_vline,
+        striped: s.striped, slider_trailing_fill: s.slider_trailing_fill,
+        handle_aspect_ratio: s.handle_aspect_ratio, disabled_alpha: s.disabled_alpha
+    }
+}
+
+-- ---------------------------------------------------------------------------
+-- The ACMS theme (theme.rs Tokens + egui_style).
+
+shape Tokens {
+    surface: int
+    panel: int
+    control: int
+    border: int
+    text: int
+    text_muted: int
+    accent: int
+    on_accent: int
+    danger: int
+    checker0: int
+    checker1: int
+}
+
+task tokens(kind: int) -> Tokens {
+    if kind == THEME_LIGHT {
+        give back Tokens { surface: 0xE6E8ECFF, panel: 0xF7F8FAFF, control: 0xE2E5EAFF, border: 0xCBCFD7FF, text: 0x1D2026FF, text_muted: 0x626975FF, accent: 0x2F6FEBFF, on_accent: WHITE, danger: 0xD1242FFF, checker0: 0xFFFFFFFF, checker1: 0xD6D9E0FF }
+    }
+    give back Tokens { surface: 0x16171BFF, panel: 0x1F2126FF, control: 0x2A2D34FF, border: 0x363942FF, text: 0xE6E8ECFF, text_muted: 0x9096A2FF, accent: 0x5B8DEFFF, on_accent: WHITE, danger: 0xE5534BFF, checker0: 0x4B4E57FF, checker1: 0x3C3F47FF }
+}
+
+-- theme::SPACING, PANEL_PADDING, RADIUS.
+pilot THEME_SPACING = 8.0
+pilot THEME_PANEL_PADDING = 12
+pilot THEME_RADIUS = 6
+
+task theme_widget(fill: int, outline: int, text: int) -> WV {
+    give back wv(fill, fill, 1.0, outline, 1.0, text, THEME_RADIUS)
+}
+
+-- theme::egui_style.
+task theme_style(kind: int) -> Style {
+    pilot t = tokens(kind)
+    pilot s = style_egui_default(kind == THEME_DARK)
+    s.ts_heading = 20.0
+    s.ts_body = 14.0
+    s.ts_button = 14.0
+    s.ts_small = 11.5
+    s.ts_monospace = 13.0
+    s.item_x = THEME_SPACING
+    s.item_y = THEME_SPACING
+    s.button_pad_x = 10.0
+    s.button_pad_y = 5.0
+    s.window_margin = THEME_PANEL_PADDING
+    s.menu_margin = 8
+    s.interact_y = 28.0
+    s.indent = 18.0
+    s.w_noninteractive = theme_widget(t.panel, t.border, t.text)
+    s.w_inactive = theme_widget(t.control, t.control, t.text)
+    s.w_hovered = theme_widget(t.border, t.accent, t.text)
+    s.w_active = theme_widget(t.accent, t.accent, t.on_accent)
+    s.w_open = theme_widget(t.border, t.border, t.text)
+    s.selection_bg = gamma_multiply(t.accent, 0.4)
+    s.selection_stroke_w = 1.0
+    s.selection_stroke_c = t.accent
+    s.weak_text_color = t.text_muted
+    s.hyperlink_color = t.accent
+    s.error_fg_color = t.danger
+    s.panel_fill = t.panel
+    s.window_fill = t.panel
+    s.window_stroke_w = 1.0
+    s.window_stroke_c = t.border
+    s.extreme_bg_color = t.surface
+    s.faint_bg_color = t.control
+    s.code_bg_color = t.control
+    s.window_corner_radius = THEME_RADIUS + 2
+    s.menu_corner_radius = THEME_RADIUS
+    give back s
+}
+
+-- ---------------------------------------------------------------------------
+-- Reading a style.
+
+task style_wv(s: Style, state: int) -> WV {
+    if state == WS_NONINTERACTIVE { give back s.w_noninteractive }
+    if state == WS_HOVERED { give back s.w_hovered }
+    if state == WS_ACTIVE { give back s.w_active }
+    if state == WS_OPEN { give back s.w_open }
+    give back s.w_inactive
+}
+
+-- Visuals::text_color.
+task text_color(s: Style) -> int {
+    if s.override_text_color != -1 { give back s.override_text_color }
+    give back s.w_noninteractive.fg_stroke_c
+}
+
+task weak_text_color(s: Style) -> int {
+    if s.weak_text_color != -1 { give back s.weak_text_color }
+    give back gamma_multiply(text_color(s), s.weak_text_alpha)
+}
+
+task strong_text_color(s: Style) -> int {
+    give back s.w_active.fg_stroke_c
+}
+
+task text_edit_bg_color(s: Style) -> int {
+    if s.text_edit_bg_color != -1 { give back s.text_edit_bg_color }
+    give back s.extreme_bg_color
+}
+
+-- TextStyle::resolve: font size and family.
+task ts_size(s: Style, ts: int) -> num {
+    if ts == TS_SMALL { give back s.ts_small }
+    if ts == TS_MONOSPACE { give back s.ts_monospace }
+    if ts == TS_BUTTON { give back s.ts_button }
+    if ts == TS_HEADING { give back s.ts_heading }
+    give back s.ts_body
+}
+
+task ts_family(ts: int) -> int {
+    if ts == TS_MONOSPACE { give back FAM_MONOSPACE }
+    give back FAM_PROPORTIONAL
+}
+
+-- menu::menu_style.
+task apply_menu_style(s: Style) -> void {
+    s.button_pad_x = 2.0
+    s.button_pad_y = 0.0
+    s.w_active.bg_stroke_w = 0.0
+    s.w_active.bg_stroke_c = TRANSPARENT
+    s.w_open.bg_stroke_w = 0.0
+    s.w_open.bg_stroke_c = TRANSPARENT
+    s.w_hovered.bg_stroke_w = 0.0
+    s.w_hovered.bg_stroke_c = TRANSPARENT
+    s.w_inactive.weak_bg_fill = TRANSPARENT
+    s.w_inactive.bg_stroke_w = 0.0
+    s.w_inactive.bg_stroke_c = TRANSPARENT
+}
