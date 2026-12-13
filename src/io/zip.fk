@@ -1,0 +1,282 @@
+-- acms::zip: reading and writing ZIP archives (stored and deflated entries), the container
+-- of .acms files. The Rust version uses the zip crate.
+--
+-- zp_open(bytes) reads the central directory into an archive record; zp_read gives back
+-- one entry's bytes, checked against its CRC. zp_writer, zp_add and zp_finish write an
+-- archive into a ByteBuffer. Entries carry the zip crate's default date (1980-01-01), so
+-- the same entries always give the same bytes.
+use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_free, hp_with_capacity}
+use self::table::{wt_new, wt_get, wt_free}
+use self::zlib::{zl_error, zl_inflate_raw, zl_deflate_raw_into, zl_crc32}
+use self::iofile::{IOE_ARCHIVE, IOE_INVALID, IOE_UNSUPPORTED, io_status, io_fail}
+
+pilot ZIP_STORED = 0
+pilot ZIP_DEFLATED = 8
+
+-- An archive record: a vector of entries, ZE_SIZE slots each.
+pilot ZE_NAME = 0
+pilot ZE_METHOD = 1
+pilot ZE_CRC = 2
+pilot ZE_PACKED = 3
+pilot ZE_SIZE_UNPACKED = 4
+pilot ZE_OFFSET = 5
+pilot ZE_SIZE = 6
+
+task zp_u16(b: ByteBuffer, at: int) -> int {
+    give back b.byte_at(at) | (b.byte_at(at + 1) << 8)
+}
+
+task zp_u32(b: ByteBuffer, at: int) -> int {
+    give back b.byte_at(at) | (b.byte_at(at + 1) << 8) | (b.byte_at(at + 2) << 16) | (b.byte_at(at + 3) << 24)
+}
+
+task zp_put16(out: ByteBuffer, v: int) -> void {
+    out.write_byte(v & 255)
+    out.write_byte((v >> 8) & 255)
+}
+
+task zp_put32(out: ByteBuffer, v: int) -> void {
+    out.write_byte(v & 255)
+    out.write_byte((v >> 8) & 255)
+    out.write_byte((v >> 16) & 255)
+    out.write_byte((v >> 24) & 255)
+}
+
+task zp_fail(reason: word) -> int {
+    give back io_fail(IOE_ARCHIVE, reason)
+}
+
+task zp_count(a: int) -> int {
+    give back hp_len(a) / ZE_SIZE
+}
+
+task zp_name_at(a: int, i: int) -> word {
+    give back wt_get(hp_get(a, i * ZE_SIZE + ZE_NAME))
+}
+
+task zp_unpacked_size_at(a: int, i: int) -> int {
+    give back hp_get(a, i * ZE_SIZE + ZE_SIZE_UNPACKED)
+}
+
+-- Where the entry called `name` is, or -1.
+task zp_find(a: int, name: word) -> int {
+    for each i in 0..zp_count(a) {
+        if zp_name_at(a, i) == name { give back i }
+    }
+    give back -1
+}
+
+task zp_close(a: int) -> void {
+    if a <= 0 { give back }
+    for each i in 0..zp_count(a) { wt_free(hp_get(a, i * ZE_SIZE + ZE_NAME)) }
+    hp_free(a)
+}
+
+-- The archive record for the ZIP file in `bytes`, or -IOE_ARCHIVE.
+task zp_open(bytes: ByteBuffer) -> int {
+    io_status = 0
+    pilot n = bytes.length()
+    -- The end record is in the last 22 + 65535 bytes (its comment may be that long).
+    pilot mut eocd = -1
+    pilot mut at = n - 22
+    pilot mut lowest = n - 22 - 65535
+    if lowest < 0 { lowest = 0 }
+    while eocd < 0 and at >= lowest {
+        if zp_u32(bytes, at) == 0x06054B50 { eocd = at }
+        at = at - 1
+    }
+    if eocd < 0 { give back zp_fail("invalid Zip archive: Could not find EOCD") }
+    pilot count = zp_u16(bytes, eocd + 10)
+    pilot dir_size = zp_u32(bytes, eocd + 12)
+    pilot dir_at = zp_u32(bytes, eocd + 16)
+    if count == 0xFFFF or dir_at == 0xFFFFFFFF { give back zp_fail("unsupported Zip archive: ZIP64 archives are not read") }
+    if dir_at + dir_size > eocd { give back zp_fail("invalid Zip archive: the central directory is out of place") }
+    pilot a = hp_with_capacity(count * ZE_SIZE)
+    pilot mut p = dir_at
+    for each i in 0..count {
+        if p + 46 > eocd or zp_u32(bytes, p) != 0x02014B50 {
+            zp_close(a)
+            give back zp_fail("invalid Zip archive: invalid Central Directory header")
+        }
+        pilot flags = zp_u16(bytes, p + 8)
+        pilot mut method = zp_u16(bytes, p + 10)
+        pilot crc = zp_u32(bytes, p + 16)
+        pilot packed = zp_u32(bytes, p + 20)
+        pilot unpacked = zp_u32(bytes, p + 24)
+        pilot name_len = zp_u16(bytes, p + 28)
+        pilot extra_len = zp_u16(bytes, p + 30)
+        pilot comment_len = zp_u16(bytes, p + 32)
+        pilot offset = zp_u32(bytes, p + 42)
+        if p + 46 + name_len > eocd {
+            zp_close(a)
+            give back zp_fail("invalid Zip archive: invalid Central Directory header")
+        }
+        pilot name_bytes = bytes.slice(p + 46, name_len)
+        pilot mut name = ""
+        if name_len > 0 { name = name_bytes.to_word() }
+        name_bytes.release()
+        if (flags & 1) != 0 { method = -1 }
+        hp_push(a, wt_new(name))
+        hp_push(a, method)
+        hp_push(a, crc)
+        hp_push(a, packed)
+        hp_push(a, unpacked)
+        hp_push(a, offset)
+        p = p + 46 + name_len + extra_len + comment_len
+    }
+    give back a
+}
+
+-- The bytes of the entry called `name`, which may unpack to at most `limit` bytes. On
+-- failure io_status is -IOE_INVALID (missing), -IOE_UNSUPPORTED (too large) or
+-- -IOE_ARCHIVE (damaged), and the buffer is empty.
+task zp_read(a: int, bytes: ByteBuffer, name: word, limit: int) -> ByteBuffer {
+    io_status = 0
+    pilot i = zp_find(a, name)
+    if i < 0 {
+        io_fail(IOE_INVALID, "`{name}` is missing")
+        give back ByteBuffer::new()
+    }
+    pilot e = i * ZE_SIZE
+    pilot method = hp_get(a, e + ZE_METHOD)
+    pilot packed = hp_get(a, e + ZE_PACKED)
+    pilot unpacked = hp_get(a, e + ZE_SIZE_UNPACKED)
+    pilot offset = hp_get(a, e + ZE_OFFSET)
+    if unpacked > limit {
+        io_fail(IOE_UNSUPPORTED, "`{name}` is larger than ACMS opens")
+        give back ByteBuffer::new()
+    }
+    if method != ZIP_STORED and method != ZIP_DEFLATED {
+        zp_fail("unsupported Zip archive: `{name}` is encrypted or packed in a way that is not read")
+        give back ByteBuffer::new()
+    }
+    if offset + 30 > bytes.length() or zp_u32(bytes, offset) != 0x04034B50 {
+        zp_fail("invalid Zip archive: invalid local file header")
+        give back ByteBuffer::new()
+    }
+    pilot data = offset + 30 + zp_u16(bytes, offset + 26) + zp_u16(bytes, offset + 28)
+    if data + packed > bytes.length() {
+        zp_fail("invalid Zip archive: `{name}` ends past the end of the file")
+        give back ByteBuffer::new()
+    }
+    pilot mut out = ByteBuffer::new()
+    if method == ZIP_STORED {
+        if packed != unpacked {
+            zp_fail("invalid Zip archive: a stored entry has two sizes")
+            give back out
+        }
+        out.release()
+        out = bytes.slice(data, packed)
+    } else {
+        out.release()
+        out = zl_inflate_raw(bytes, data, packed, unpacked)
+        if zl_error != "" {
+            zp_fail("invalid Zip archive: {zl_error}")
+            give back out
+        }
+        if out.length() != unpacked {
+            out.clear()
+            zp_fail("invalid Zip archive: `{name}` has the wrong size")
+            give back out
+        }
+    }
+    if zl_crc32(out, 0, out.length()) != hp_get(a, e + ZE_CRC) {
+        out.clear()
+        zp_fail("invalid checksum")
+    }
+    give back out
+}
+
+-- Writing: the record holds the central directory entries written so far.
+task zp_writer() -> int {
+    give back hp_with_capacity(ZE_SIZE * 8)
+}
+
+task zp_ascii(name: word) -> bool {
+    for each i in 0..name.byte_length() {
+        if name.byte_at(i) > 127 { give back false }
+    }
+    give back true
+}
+
+-- Adds `data` as `name`, stored or deflated.
+task zp_add(w: int, out: ByteBuffer, name: word, data: ByteBuffer, deflate: bool) -> void {
+    pilot offset = out.length()
+    pilot crc = zl_crc32(data, 0, data.length())
+    pilot mut method = ZIP_STORED
+    if deflate { method = ZIP_DEFLATED }
+    pilot mut flags = 0
+    if not zp_ascii(name) { flags = 2048 }
+    zp_put32(out, 0x04034B50)
+    zp_put16(out, 20)
+    zp_put16(out, flags)
+    zp_put16(out, method)
+    zp_put16(out, 0)
+    zp_put16(out, 0x21)
+    zp_put32(out, crc)
+    -- The sizes are filled in once the data is written.
+    pilot sizes = out.length()
+    zp_put32(out, 0)
+    zp_put32(out, data.length())
+    zp_put16(out, name.byte_length())
+    zp_put16(out, 0)
+    out.write_word(name)
+    pilot start = out.length()
+    if deflate {
+        zl_deflate_raw_into(out, data, 0, data.length())
+    } else {
+        for each i in 0..data.length() { out.write_byte(data.byte_at(i)) }
+    }
+    pilot packed = out.length() - start
+    out.set_byte(sizes, packed & 255)
+    out.set_byte(sizes + 1, (packed >> 8) & 255)
+    out.set_byte(sizes + 2, (packed >> 16) & 255)
+    out.set_byte(sizes + 3, (packed >> 24) & 255)
+    hp_push(w, wt_new(name))
+    hp_push(w, method | (flags << 16))
+    hp_push(w, crc)
+    hp_push(w, packed)
+    hp_push(w, data.length())
+    hp_push(w, offset)
+}
+
+-- Writes the central directory and the end record, and frees the writer.
+task zp_finish(w: int, out: ByteBuffer) -> void {
+    pilot dir_at = out.length()
+    pilot count = hp_len(w) / ZE_SIZE
+    for each i in 0..count {
+        pilot e = i * ZE_SIZE
+        pilot name = wt_get(hp_get(w, e + ZE_NAME))
+        pilot packed_method = hp_get(w, e + ZE_METHOD)
+        zp_put32(out, 0x02014B50)
+        -- Made by: Unix, spec 2.0 (as the zip crate writes).
+        zp_put16(out, 0x0314)
+        zp_put16(out, 20)
+        zp_put16(out, packed_method >> 16)
+        zp_put16(out, packed_method & 65535)
+        zp_put16(out, 0)
+        zp_put16(out, 0x21)
+        zp_put32(out, hp_get(w, e + ZE_CRC))
+        zp_put32(out, hp_get(w, e + ZE_PACKED))
+        zp_put32(out, hp_get(w, e + ZE_SIZE_UNPACKED))
+        zp_put16(out, name.byte_length())
+        zp_put16(out, 0)
+        zp_put16(out, 0)
+        zp_put16(out, 0)
+        zp_put16(out, 0)
+        -- rw-r--r-- regular file.
+        zp_put32(out, 0x81A40000)
+        zp_put32(out, hp_get(w, e + ZE_OFFSET))
+        out.write_word(name)
+    }
+    pilot dir_size = out.length() - dir_at
+    zp_put32(out, 0x06054B50)
+    zp_put16(out, 0)
+    zp_put16(out, 0)
+    zp_put16(out, count)
+    zp_put16(out, count)
+    zp_put32(out, dir_size)
+    zp_put32(out, dir_at)
+    zp_put16(out, 0)
+    zp_close(w)
+}
