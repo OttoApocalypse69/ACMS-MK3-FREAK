@@ -1,0 +1,103 @@
+-- Tests for the JSON reader and writer (the Rust version uses serde_json).
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::json::{JS_NULL, JS_BOOL, JS_INT, JS_NUMBER, JS_STRING, JS_ARRAY, JS_OBJECT, js_error, js_parse, js_free, js_kind, js_int, js_bool, js_text, js_len, js_at, js_key_at, js_get, js_has, js_set, js_new_int, js_new_array, js_new_object, js_new_text, js_push, jw_reset, jw_node, jw_begin_object, jw_end_object, jw_begin_array, jw_end_array, jw_key, jw_int, jw_text, jw_bool, jw_null}
+
+task bytes_of(text: word) -> ByteBuffer {
+    pilot b = ByteBuffer::new()
+    b.write_word(text)
+    give back b
+}
+
+task parse(text: word) -> int {
+    pilot b = bytes_of(text)
+    pilot n = js_parse(b, 0, b.length())
+    b.release()
+    give back n
+}
+
+task pretty(n: int) -> word {
+    pilot out = ByteBuffer::new()
+    jw_reset()
+    jw_node(out, n)
+    pilot text = out.to_word()
+    out.release()
+    give back text
+}
+
+task values_are_read() -> void {
+    pilot n = parse(" {\"a\": 1, \"b\": [true, false, null, -12, 3.5e2], \"c\": \"x\\ny\\u00e9\\ud83d\\ude00\", \"a\": 7} ")
+    test_assert_word("no error", "", js_error)
+    test_assert_int("object", JS_OBJECT, js_kind(n))
+    test_assert_int("last a wins", 7, js_int(js_get(n, "a")))
+    pilot b = js_get(n, "b")
+    test_assert_int("five", 5, js_len(b))
+    test_assert("true", js_bool(js_at(b, 0)))
+    test_assert_int("false", JS_BOOL, js_kind(js_at(b, 1)))
+    test_assert_int("null", JS_NULL, js_kind(js_at(b, 2)))
+    test_assert_int("negative", -12, js_int(js_at(b, 3)))
+    test_assert_int("float", JS_NUMBER, js_kind(js_at(b, 4)))
+    test_assert_word("escapes", "x\nyé😀", js_text(js_get(n, "c")))
+    test_assert("missing", not js_has(n, "zzz"))
+    test_assert_int("missing kind", JS_NULL, js_kind(js_get(n, "zzz")))
+    js_free(n)
+    test_assert_int("big", 9223372036854775807, js_int(parse("9223372036854775807")))
+    test_assert_int("too big for an int", JS_NUMBER, js_kind(parse("18446744073709551615")))
+}
+
+task bad_text_is_an_error() -> void {
+    pilot bad = ["", "{", "[1,]", "{\"a\" 1}", "01", "\"abc", "tru", "[1] 2", "\"\\x\"", "\"\\ud800\"", "-", "1.", "{\"a\":1,}"]
+    for each i in 0..bad.length() {
+        test_assert_int("bad {i}", 0, parse(bad[i]))
+        test_assert("bad {i} says why", js_error != "")
+    }
+    pilot mut deep = ""
+    repeat 200 times { deep = deep + "[" }
+    test_assert_int("too deep", 0, parse(deep))
+}
+
+task trees_are_written_like_serde_json_pretty() -> void {
+    pilot n = parse("{\"format_version\":5,\"palette\":[{\"color\":\"#000000\",\"name\":\"a\\\"b\"}],\"ramps\":[],\"empty\":{},\"flag\":false,\"none\":null,\"nested\":[[1,2],[]]}")
+    pilot want = "{\n  \"format_version\": 5,\n  \"palette\": [\n    {\n      \"color\": \"#000000\",\n      \"name\": \"a\\\"b\"\n    }\n  ],\n  \"ramps\": [],\n  \"empty\": {},\n  \"flag\": false,\n  \"none\": null,\n  \"nested\": [\n    [\n      1,\n      2\n    ],\n    []\n  ]\n}"
+    test_assert_word("pretty", want, pretty(n))
+    -- What is written reads back the same.
+    pilot again = parse(pretty(n))
+    test_assert_word("again", want, pretty(again))
+}
+
+task the_writer_builds_documents_directly() -> void {
+    pilot out = ByteBuffer::new()
+    jw_reset()
+    jw_begin_object(out)
+    jw_key(out, "tab")
+    pilot ctl = ByteBuffer::new()
+    ctl.write_byte(97)
+    ctl.write_byte(9)
+    ctl.write_byte(98)
+    ctl.write_byte(1)
+    jw_text(out, ctl.to_word())
+    jw_key(out, "list")
+    jw_begin_array(out)
+    jw_int(out, -3)
+    jw_bool(out, true)
+    jw_null(out)
+    jw_end_array(out)
+    jw_end_object(out)
+    test_assert_word("built", "{\n  \"tab\": \"a\\tb\\u0001\",\n  \"list\": [\n    -3,\n    true,\n    null\n  ]\n}", out.to_word())
+}
+
+task trees_can_be_changed() -> void {
+    pilot n = parse("{\"layers\": [{\"id\": 1}]}")
+    js_set(js_at(js_get(n, "layers"), 0), "visible", js_new_int(1))
+    js_set(n, "layers", js_new_array())
+    js_set(n, "format_version", js_new_int(2))
+    test_assert_word("changed", "{\n  \"layers\": [],\n  \"format_version\": 2\n}", pretty(n))
+    js_free(n)
+}
+
+task main() {
+    values_are_read()
+    bad_text_is_an_error()
+    trees_are_written_like_serde_json_pretty()
+    the_writer_builds_documents_directly()
+    trees_can_be_changed()
+}

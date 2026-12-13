@@ -1,0 +1,84 @@
+-- Tests for the ZIP reader and writer (the Rust version uses the zip crate).
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::iofile::{IOE_ARCHIVE, IOE_INVALID, IOE_UNSUPPORTED, io_status, io_read_file}
+use self::zip::{zp_open, zp_close, zp_count, zp_name_at, zp_find, zp_read, zp_writer, zp_add, zp_finish}
+
+task bytes_of(text: word) -> ByteBuffer {
+    pilot b = ByteBuffer::new()
+    b.write_word(text)
+    give back b
+}
+
+task archives_made_by_the_zip_crate_are_read() -> void {
+    pilot bytes = io_read_file("tests/samples/phase4-v3.acms")
+    test_assert_int("read the sample", 0, io_status)
+    pilot a = zp_open(bytes)
+    test_assert("opened", a > 0)
+    test_assert("has a manifest", zp_find(a, "manifest.json") >= 0)
+    pilot manifest = zp_read(a, bytes, "manifest.json", 1 << 20)
+    test_assert_int("manifest status", 0, io_status)
+    test_assert("manifest text", manifest.to_word().starts_with("{"))
+    pilot thumb = zp_read(a, bytes, "thumb.png", 1 << 20)
+    test_assert_int("thumb status", 0, io_status)
+    test_assert_int("png signature", 137, thumb.byte_at(0))
+    zp_read(a, bytes, "nope.txt", 100)
+    test_assert_int("missing", 0 - IOE_INVALID, io_status)
+    zp_read(a, bytes, "manifest.json", 10)
+    test_assert_int("too large", 0 - IOE_UNSUPPORTED, io_status)
+    zp_close(a)
+}
+
+task what_is_written_is_read_back() -> void {
+    pilot out = ByteBuffer::new()
+    pilot w = zp_writer()
+    pilot text = bytes_of("hello hello hello hello hello hello, a manifest")
+    zp_add(w, out, "manifest.json", text, true)
+    pilot raw = ByteBuffer::new()
+    for each i in 0..1000 { raw.write_byte(i & 255) }
+    zp_add(w, out, "cels/1.png", raw, false)
+    zp_add(w, out, "empty", ByteBuffer::new(), true)
+    zp_finish(w, out)
+    pilot a = zp_open(out)
+    test_assert_int("three", 3, zp_count(a))
+    test_assert_word("order", "cels/1.png", zp_name_at(a, 1))
+    test_assert_word("text", "hello hello hello hello hello hello, a manifest", zp_read(a, out, "manifest.json", 1000).to_word())
+    pilot back = zp_read(a, out, "cels/1.png", 1000)
+    test_assert_int("raw length", 1000, back.length())
+    test_assert_int("raw byte", 999 & 255, back.byte_at(999))
+    test_assert_int("empty", 0, zp_read(a, out, "empty", 10).length())
+    test_assert_int("status", 0, io_status)
+    -- The same entries give the same bytes.
+    pilot again = ByteBuffer::new()
+    pilot w2 = zp_writer()
+    zp_add(w2, again, "manifest.json", text, true)
+    zp_add(w2, again, "cels/1.png", raw, false)
+    zp_add(w2, again, "empty", ByteBuffer::new(), true)
+    zp_finish(w2, again)
+    test_assert_int("same length", out.length(), again.length())
+    pilot mut same = true
+    for each i in 0..out.length() {
+        if out.byte_at(i) != again.byte_at(i) { same = false }
+    }
+    test_assert("same bytes", same)
+    -- A changed byte in a stored entry is caught by its CRC.
+    pilot mut at = -1
+    for each i in 0..out.length() - 4 {
+        if at < 0 and out.byte_at(i) == 10 and out.byte_at(i + 1) == 11 and out.byte_at(i + 2) == 12 and out.byte_at(i + 3) == 13 { at = i }
+    }
+    test_assert("found the stored bytes", at > 0)
+    out.set_byte(at, 99)
+    zp_read(a, out, "cels/1.png", 1000)
+    test_assert_int("crc", 0 - IOE_ARCHIVE, io_status)
+    zp_close(a)
+}
+
+task junk_is_not_an_archive() -> void {
+    test_assert_int("junk", 0 - IOE_ARCHIVE, zp_open(bytes_of("this is not a zip file, not at all, no")))
+    test_assert_int("empty", 0 - IOE_ARCHIVE, zp_open(ByteBuffer::new()))
+}
+
+task main() {
+    archives_made_by_the_zip_crate_are_read()
+    what_is_written_is_read_back()
+    junk_is_not_an_archive()
+}
