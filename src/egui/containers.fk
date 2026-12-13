@@ -1,0 +1,498 @@
+-- acms::containers: egui's Frame, Panel (top/bottom/left/right), CentralPanel, MenuBar and
+-- menu_button (egui 0.36.2 containers/frame.rs, containers/panel.rs, containers/menu.rs).
+--
+-- Each container has a begin call that gives back what egui's closure would get, and an
+-- end call that finishes it:
+--
+--     pilot top = panel_begin(root, panel_top("menu_bar"))
+--     ... widgets on top.content ...
+--     panel_end(root, top)
+use self::fmath::{fadd, fsub, fmul, ffloor}
+use self::emath::{ERect, ALIGN_MIN, ALIGN_CENTER, rect, width, height, inf, intersect, at_least, at_most, eclamp, emax, round_ui, rect_round_ui, sub_margin, add_margin, size_along}
+use self::style::{Style, TRANSPARENT, style_clone, apply_menu_style}
+use self::context::{SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, id_with, id_with_word, id_word, mem_find, mem_get_or_insert, md_d, ix_has_active, ix_active, in_down, in_released, in_px, in_py}
+use self::shapes::{SK_INSIDE}
+use self::ui::{Ui, Response, UK_FRAME, UK_TOP_PANEL, UK_BOTTOM_PANEL, UK_LEFT_PANEL, UK_RIGHT_PANEL, UK_CENTRAL_PANEL, UK_MENU, MENU_TAG_NONE, MENU_TAG_BAR, MENU_TAG_MENU, ui_stk, ui_stk_set, ui_child, ui_end, ui_scope_begin, ui_scope_end, ui_horizontal_begin, ub_new, ub_max_rect, ub_layout, ub_id_salt, ub_kind, ub_menu_tag, layout_top_down, layout_left_to_right, ui_available_rect_before_wrap, ui_available_width, ui_expand_to_include_rect, ui_set_clip_rect, ui_set_min_width, ui_set_min_height, ui_set_min_size, ui_set_cursor, ui_allocate_rect, ui_advance_cursor_after_rect, ui_interact, ui_is_rect_visible, ui_style_mut, painter_noop, painter_rect_at, painter_hline, painter_vline}
+use self::widgets::{WText, wt, button_new, button_ui}
+
+-- ---------------------------------------------------------------------------
+-- Frame.
+
+shape Frame {
+    -- Margins (i8 in egui): inner and outer, per side.
+    in_l: num
+    in_r: num
+    in_t: num
+    in_b: num
+    out_l: num
+    out_r: num
+    out_t: num
+    out_b: num
+    fill: int
+    stroke_w: num
+    stroke_c: int
+    nw: int
+    ne: int
+    sw: int
+    se: int
+}
+
+-- Frame::new (Frame::NONE).
+task frame_new() -> Frame {
+    give back Frame { in_l: 0.0, in_r: 0.0, in_t: 0.0, in_b: 0.0, out_l: 0.0, out_r: 0.0, out_t: 0.0, out_b: 0.0, fill: TRANSPARENT, stroke_w: 0.0, stroke_c: TRANSPARENT, nw: 0, ne: 0, sw: 0, se: 0 }
+}
+
+task frame_inner_margin(f: Frame, x: num, y: num) -> Frame {
+    f.in_l = x
+    f.in_r = x
+    f.in_t = y
+    f.in_b = y
+    give back f
+}
+
+task frame_fill(f: Frame, c: int) -> Frame {
+    f.fill = c
+    give back f
+}
+
+task frame_stroke(f: Frame, w: num, c: int) -> Frame {
+    f.stroke_w = w
+    f.stroke_c = c
+    give back f
+}
+
+task frame_radius(f: Frame, r: int) -> Frame {
+    f.nw = r
+    f.ne = r
+    f.sw = r
+    f.se = r
+    give back f
+}
+
+task frame_side_top_panel(s: Style) -> Frame {
+    give back frame_fill(frame_inner_margin(frame_new(), 8.0, 2.0), s.panel_fill)
+}
+
+task frame_central_panel(s: Style) -> Frame {
+    give back frame_fill(frame_inner_margin(frame_new(), 8.0, 8.0), s.panel_fill)
+}
+
+task frame_group(s: Style) -> Frame {
+    pilot v = s.w_noninteractive
+    pilot f = frame_stroke(frame_inner_margin(frame_new(), 6.0, 6.0), v.bg_stroke_w, v.bg_stroke_c)
+    f.nw = v.cr_nw
+    f.ne = v.cr_ne
+    f.sw = v.cr_sw
+    f.se = v.cr_se
+    give back f
+}
+
+-- Frame::total_margin, per side.
+task fm_l(f: Frame) -> num {
+    give back fadd(fadd(f.in_l, f.stroke_w), f.out_l)
+}
+
+task fm_r(f: Frame) -> num {
+    give back fadd(fadd(f.in_r, f.stroke_w), f.out_r)
+}
+
+task fm_t(f: Frame) -> num {
+    give back fadd(fadd(f.in_t, f.stroke_w), f.out_t)
+}
+
+task fm_b(f: Frame) -> num {
+    give back fadd(fadd(f.in_b, f.stroke_w), f.out_b)
+}
+
+-- Frame::widget_rect: the content rect with the inner margin and the stroke around it.
+task frame_widget_rect(f: Frame, content: ERect) -> ERect {
+    give back add_margin(content, fadd(f.in_l, f.stroke_w), fadd(f.in_r, f.stroke_w), fadd(f.in_t, f.stroke_w), fadd(f.in_b, f.stroke_w))
+}
+
+task frame_outer_rect(f: Frame, content: ERect) -> ERect {
+    give back add_margin(content, fm_l(f), fm_r(f), fm_t(f), fm_b(f))
+}
+
+-- Frame::begin's Prepared: the frame, where its background goes and the content Ui.
+shape FramePrep {
+    frame: Frame
+    bg: int
+    content: Ui
+}
+
+task frame_begin(u: Ui, f: Frame) -> FramePrep {
+    pilot bg = painter_noop(u.painter)
+    pilot bounds = ui_available_rect_before_wrap(u)
+    pilot m = sub_margin(bounds, fm_l(f), fm_r(f), fm_t(f), fm_b(f))
+    pilot mut x1 = m.x1
+    pilot mut y1 = m.y1
+    if x1 < m.x0 { x1 = m.x0 }
+    if y1 < m.y0 { y1 = m.y0 }
+    pilot content = ui_child(u, ub_kind(ub_max_rect(ub_new(), rect(m.x0, m.y0, x1, y1)), UK_FRAME))
+    give back FramePrep { frame: f, bg: bg, content: content }
+}
+
+-- Prepared::end: paints the background into its place and allocates the outer rect in u.
+task frame_end(u: Ui, fp: FramePrep) -> Response {
+    pilot f = fp.frame
+    pilot content = fp.content.min_rect
+    pilot w = frame_widget_rect(f, content)
+    if ui_is_rect_visible(u, w) {
+        painter_rect_at(u.painter, fp.bg, w, f.nw, f.ne, f.sw, f.se, f.fill, f.stroke_w, f.stroke_c, SK_INSIDE)
+    }
+    ui_stk_set(u)
+    pilot resp = ui_allocate_rect(u, frame_outer_rect(f, content), SENSE_HOVER)
+    ui_end(fp.content)
+    give back resp
+}
+
+-- ---------------------------------------------------------------------------
+-- Panel.
+
+pilot SIDE_LEFT = 0
+pilot SIDE_RIGHT = 1
+pilot SIDE_TOP = 2
+pilot SIDE_BOTTOM = 3
+
+shape Panel {
+    side: int
+    id: int
+    has_frame: bool
+    frame: Frame
+    resizable: bool
+    show_separator_line: bool
+    default_size: num
+    min_size: num
+    max_size: num
+}
+
+task panel_new(side: int, name: word) -> Panel {
+    pilot mut d = -1.0
+    pilot mut lo = 20.0
+    if side == SIDE_LEFT or side == SIDE_RIGHT {
+        d = 200.0
+        lo = 96.0
+    }
+    give back Panel { side: side, id: id_word(name), has_frame: false, frame: frame_new(), resizable: true, show_separator_line: true, default_size: d, min_size: lo, max_size: inf() }
+}
+
+task panel_top(name: word) -> Panel {
+    give back panel_new(SIDE_TOP, name)
+}
+
+task panel_bottom(name: word) -> Panel {
+    give back panel_new(SIDE_BOTTOM, name)
+}
+
+task panel_left(name: word) -> Panel {
+    give back panel_new(SIDE_LEFT, name)
+}
+
+task panel_right(name: word) -> Panel {
+    give back panel_new(SIDE_RIGHT, name)
+}
+
+task panel_frame(pn: Panel, f: Frame) -> Panel {
+    pn.has_frame = true
+    pn.frame = f
+    give back pn
+}
+
+task panel_resizable(pn: Panel, v: bool) -> Panel {
+    pn.resizable = v
+    give back pn
+}
+
+task panel_exact_size(pn: Panel, size: num) -> Panel {
+    pn.default_size = size
+    pn.min_size = size
+    pn.max_size = size
+    give back pn
+}
+
+task panel_default_size(pn: Panel, size: num) -> Panel {
+    pn.default_size = size
+    give back pn
+}
+
+task side_axis(side: int) -> int {
+    if side == SIDE_LEFT or side == SIDE_RIGHT { give back 0 }
+    give back 1
+}
+
+task side_sign(side: int) -> num {
+    if side == SIDE_LEFT or side == SIDE_TOP { give back -1.0 }
+    give back 1.0
+}
+
+task side_fixed_pos(side: int, r: ERect) -> num {
+    if side == SIDE_LEFT { give back r.x0 }
+    if side == SIDE_RIGHT { give back r.x1 }
+    if side == SIDE_TOP { give back r.y0 }
+    give back r.y1
+}
+
+task side_resize_pos(side: int, r: ERect) -> num {
+    if side == SIDE_LEFT { give back r.x1 }
+    if side == SIDE_RIGHT { give back r.x0 }
+    if side == SIDE_TOP { give back r.y1 }
+    give back r.y0
+}
+
+task side_set_size(side: int, r: ERect, size: num) -> ERect {
+    if side == SIDE_LEFT { give back rect(r.x0, r.y0, fadd(r.x0, size), r.y1) }
+    if side == SIDE_RIGHT { give back rect(fsub(r.x1, size), r.y0, r.x1, r.y1) }
+    if side == SIDE_TOP { give back rect(r.x0, r.y0, r.x1, fadd(r.y0, size)) }
+    give back rect(r.x0, fsub(r.y1, size), r.x1, r.y1)
+}
+
+task side_kind(side: int) -> int {
+    if side == SIDE_LEFT { give back UK_LEFT_PANEL }
+    if side == SIDE_RIGHT { give back UK_RIGHT_PANEL }
+    if side == SIDE_TOP { give back UK_TOP_PANEL }
+    give back UK_BOTTOM_PANEL
+}
+
+-- Panel::resolve_frame: the separator line gets room in the outer margin.
+task panel_resolve_frame(pn: Panel, s: Style) -> Frame {
+    pilot mut f = frame_side_top_panel(s)
+    if pn.has_frame {
+        f = Frame { in_l: pn.frame.in_l, in_r: pn.frame.in_r, in_t: pn.frame.in_t, in_b: pn.frame.in_b, out_l: pn.frame.out_l, out_r: pn.frame.out_r, out_t: pn.frame.out_t, out_b: pn.frame.out_b, fill: pn.frame.fill, stroke_w: pn.frame.stroke_w, stroke_c: pn.frame.stroke_c, nw: pn.frame.nw, ne: pn.frame.ne, sw: pn.frame.sw, se: pn.frame.se }
+    }
+    if pn.show_separator_line {
+        pilot w = round_ui_i8(s.w_noninteractive.bg_stroke_w)
+        if pn.side == SIDE_LEFT { f.out_r = fadd(f.out_r, w) }
+        if pn.side == SIDE_RIGHT { f.out_l = fadd(f.out_l, w) }
+        if pn.side == SIDE_TOP { f.out_b = fadd(f.out_b, w) }
+        if pn.side == SIDE_BOTTOM { f.out_t = fadd(f.out_t, w) }
+    }
+    give back f
+}
+
+task round_ui_i8(x: num) -> num {
+    if x >= 0.0 { give back ffloor(x + 0.5) }
+    give back 0.0 - ffloor(0.5 - x)
+}
+
+-- PanelState: the outer rect a panel had last pass (4 nums in memory, -1 = none).
+task panel_state(id: int) -> int {
+    give back mem_find(id_with_word(id, "panel_state"))
+}
+
+task panel_store(id: int, r: ERect) -> void {
+    pilot at = mem_get_or_insert(id_with_word(id, "panel_state"), 4)
+    md_d[at] = r.x0
+    md_d[at + 1] = r.y0
+    md_d[at + 2] = r.x1
+    md_d[at + 3] = r.y1
+}
+
+task panel_resize_id(id: int) -> int {
+    give back id_with_word(id, "__resize")
+}
+
+-- Panel::outer_size.
+task panel_outer_size(pn: Panel, f: Frame, s: Style) -> num {
+    pilot axis = side_axis(pn.side)
+    pilot st = panel_state(pn.id)
+    pilot mut raw = 0.0
+    if st >= 0 {
+        if axis == 0 { raw = fsub(md_d[st + 2], md_d[st]) } else { raw = fsub(md_d[st + 3], md_d[st + 1]) }
+    } else if pn.default_size >= 0.0 {
+        raw = pn.default_size
+    } else if axis == 0 {
+        raw = fadd(s.interact_x, fadd(fm_l(f), fm_r(f)))
+    } else {
+        raw = fadd(s.interact_y, fadd(fm_t(f), fm_b(f)))
+    }
+    give back eclamp(raw, pn.min_size, pn.max_size)
+}
+
+shape PanelPrep {
+    panel: Panel
+    frame: Frame
+    max_rect: ERect
+    outer_size: num
+    dragging: bool
+    panel_ui: Ui
+    fp: FramePrep
+    content: Ui
+}
+
+-- Panel::show up to add_contents: the Ui to fill is .content.
+task panel_begin(parent: Ui, pn0: Panel) -> PanelPrep {
+    pilot pn = Panel { side: pn0.side, id: pn0.id, has_frame: pn0.has_frame, frame: pn0.frame, resizable: pn0.resizable, show_separator_line: pn0.show_separator_line, default_size: pn0.default_size, min_size: pn0.min_size, max_size: pn0.max_size }
+    pilot side = pn.side
+    pilot axis = side_axis(side)
+    pilot available = ui_available_rect_before_wrap(parent)
+    pn.max_size = emin_num(pn.max_size, size_along(available, axis))
+    pilot f = panel_resolve_frame(pn, parent.style)
+    pilot max_rect = side_set_size(side, available, pn.max_size)
+    pilot mut outer_size = at_most(panel_outer_size(pn, f, parent.style), size_along(available, axis))
+    pilot mut outer = side_set_size(side, available, outer_size)
+    pilot mut dragging = false
+    if pn.resizable {
+        pilot rid = panel_resize_id(pn.id)
+        if ix_has_active and ix_active == rid and (in_down or in_released) {
+            dragging = in_down
+            pilot mut p = in_px
+            if axis == 1 { p = in_py }
+            pilot raw = 0.0 - side_sign(side) * fsub(p, side_fixed_pos(side, outer))
+            outer_size = at_most(eclamp(raw, pn.min_size, pn.max_size), size_along(available, axis))
+            outer = side_set_size(side, outer, outer_size)
+        }
+    }
+    outer = rect_round_ui(outer)
+    pilot visible = intersect(outer, max_rect)
+    pilot pu = ui_child(parent, ub_kind(ub_layout(ub_max_rect(ub_id_salt(ub_new(), pn.id), outer), layout_top_down(ALIGN_MIN)), side_kind(side)))
+    ui_expand_to_include_rect(pu, outer)
+    ui_set_clip_rect(pu, visible)
+    pilot msum = size_along(rect(0.0, 0.0, fadd(fm_l(f), fm_r(f)), fadd(fm_t(f), fm_b(f))), axis)
+    pilot panel_axis_min = at_least(fsub(pn.min_size, msum), 0.0)
+    pilot fp = frame_begin(pu, f)
+    pilot c = fp.content
+    if axis == 0 {
+        ui_set_min_height(c, height(c.max_rect))
+        ui_set_min_width(c, panel_axis_min)
+    } else {
+        ui_set_min_width(c, width(c.max_rect))
+        ui_set_min_height(c, panel_axis_min)
+    }
+    give back PanelPrep { panel: pn, frame: f, max_rect: max_rect, outer_size: outer_size, dragging: dragging, panel_ui: pu, fp: fp, content: c }
+}
+
+task emin_num(a: num, b: num) -> num {
+    if b < a { give back b }
+    give back a
+}
+
+-- The rest of Panel::show: allocates the panel in the parent, the resize handle, the
+-- stored state and the separator line.
+task panel_end(parent: Ui, pp: PanelPrep) -> Response {
+    pilot pn = pp.panel
+    pilot side = pn.side
+    pilot axis = side_axis(side)
+    pilot resp = frame_end(pp.panel_ui, pp.fp)
+    if pn.max_size < size_along(resp.rect, axis) {
+        resp.rect = side_set_size(side, resp.rect, pn.max_size)
+    }
+    pilot outer = resp.rect
+    pilot visible = intersect(outer, pp.max_rect)
+    ui_stk_set(parent)
+    pilot c = parent.cursor
+    if side == SIDE_LEFT { ui_set_cursor(parent, rect(visible.x1, c.y0, c.x1, c.y1)) }
+    if side == SIDE_TOP { ui_set_cursor(parent, rect(c.x0, visible.y1, c.x1, c.y1)) }
+    if side == SIDE_RIGHT { ui_set_cursor(parent, rect(c.x0, c.y0, visible.x0, c.y1)) }
+    if side == SIDE_BOTTOM { ui_set_cursor(parent, rect(c.x0, c.y0, c.x1, visible.y0)) }
+    ui_expand_to_include_rect(parent, visible)
+    pilot mut hover = false
+    pilot mut resizing = false
+    if pn.resizable {
+        -- Panel::resize_panel.
+        pilot rp = side_resize_pos(side, outer)
+        pilot g = parent.style.resize_grab_radius_side
+        pilot mut rr = rect(fsub(outer.x0, 0.0), fsub(rp, g), outer.x1, fadd(rp, g))
+        if axis == 0 { rr = rect(fsub(rp, g), outer.y0, fadd(rp, g), outer.y1) }
+        pilot r = ui_interact(parent, rr, panel_resize_id(pn.id), SENSE_CLICK | SENSE_DRAG)
+        hover = r.hovered
+        resizing = r.dragged
+    }
+    if not pp.dragging or panel_state(pn.id) < 0 { panel_store(pn.id, outer) }
+    pilot s = parent.style
+    pilot mut sw = 0.0
+    pilot mut sc = TRANSPARENT
+    if resizing {
+        sw = s.w_active.fg_stroke_w
+        sc = s.w_active.fg_stroke_c
+    } else if hover {
+        sw = s.w_hovered.fg_stroke_w
+        sc = s.w_hovered.fg_stroke_c
+    } else if pn.show_separator_line {
+        sw = s.w_noninteractive.bg_stroke_w
+        sc = s.w_noninteractive.bg_stroke_c
+    }
+    if sw > 0.0 {
+        pilot f = pp.frame
+        pilot mut om = f.out_b
+        if side == SIDE_LEFT { om = f.out_r }
+        if side == SIDE_RIGHT { om = f.out_l }
+        if side == SIDE_BOTTOM { om = f.out_t }
+        pilot edge = fadd(side_resize_pos(side, outer), fmul(side_sign(side), om))
+        pilot pos = fsub(edge, fmul(fmul(0.5, side_sign(side)), sw))
+        if axis == 0 {
+            painter_vline(parent.painter, pos, outer.y0, outer.y1, sw, sc)
+        } else {
+            painter_hline(parent.painter, outer.x0, outer.x1, pos, sw, sc)
+        }
+    }
+    ui_end(pp.panel_ui)
+    give back resp
+}
+
+-- ---------------------------------------------------------------------------
+-- CentralPanel.
+
+shape CentralPrep {
+    panel_ui: Ui
+    fp: FramePrep
+    content: Ui
+}
+
+-- CentralPanel::show with a frame (use frame_central_panel for the default one).
+task central_begin(parent: Ui, f: Frame) -> CentralPrep {
+    pilot outer = ui_available_rect_before_wrap(parent)
+    pilot pu = ui_child(parent, ub_kind(ub_layout(ub_max_rect(ub_new(), outer), layout_top_down(ALIGN_MIN)), UK_CENTRAL_PANEL))
+    ui_set_clip_rect(pu, outer)
+    pilot fp = frame_begin(pu, f)
+    pilot c = fp.content
+    ui_expand_to_include_rect(c, c.max_rect)
+    give back CentralPrep { panel_ui: pu, fp: fp, content: c }
+}
+
+task central_end(parent: Ui, cp: CentralPrep) -> Response {
+    pilot resp = frame_end(cp.panel_ui, cp.fp)
+    ui_stk_set(parent)
+    ui_advance_cursor_after_rect(parent, resp.rect)
+    ui_end(cp.panel_ui)
+    give back resp
+}
+
+-- ---------------------------------------------------------------------------
+-- Menus.
+
+shape MenuBarPrep {
+    row: Ui
+    content: Ui
+}
+
+-- MenuBar::ui up to its content: a horizontal Ui, then a scope in it with the menu style.
+task menubar_begin(u: Ui) -> MenuBarPrep {
+    pilot row = ui_horizontal_begin(u)
+    pilot b = ub_menu_tag(ub_kind(ub_layout(ub_new(), layout_left_to_right(ALIGN_CENTER)), UK_MENU), MENU_TAG_BAR)
+    pilot m = ui_scope_begin(row, b)
+    apply_menu_style(ui_style_mut(m))
+    ui_set_min_size(m, ui_available_width(m), m.style.interact_y)
+    give back MenuBarPrep { row: row, content: m }
+}
+
+task menubar_end(u: Ui, mp: MenuBarPrep) -> Response {
+    ui_scope_end(mp.row, mp.content)
+    give back ui_scope_end(u, mp.row)
+}
+
+-- menu::is_in_menu: the nearest Ui with a menu tag is a menu (not a bar).
+task is_in_menu(u: Ui) -> bool {
+    pilot mut d = u.depth
+    while d >= 0 {
+        pilot t = ui_stk[d].menu_tag
+        if t == MENU_TAG_BAR { give back false }
+        if t == MENU_TAG_MENU { give back true }
+        d = d - 1
+    }
+    give back false
+}
+
+-- Ui::menu_button while its menu is closed: the button. (Opening menus comes with popups.)
+task menu_button(u: Ui, title: word) -> Response {
+    give back button_ui(u, button_new(wt(title)))
+}
