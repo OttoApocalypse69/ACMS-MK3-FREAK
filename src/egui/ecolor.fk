@@ -1,0 +1,279 @@
+-- acms::ecolor: the parts of the ecolor crate (0.36.2) that egui's colour picker and the
+-- app use: Hsva, HsvaGamma, the gamma <-> linear conversions and Color32 <-> Rgba.
+--
+-- Colours are packed 0xRRGGBBAA, premultiplied in gamma space (Color32). Rgba values
+-- (linear, premultiplied) are four nums in rg_r/rg_g/rg_b/rg_a. Everything is computed in
+-- f32 like the Rust crate, so the bytes come out the same.
+use std::math
+use self::fmath::{f32r, fadd, fsub, fmul, fdiv, ffract, fabs, to_u8, c32, c32_r, c32_g, c32_b, c32_a}
+
+-- h, s, v in 0..=1; v is linear. a < 0 means additive.
+shape Hsva {
+    h: num
+    s: num
+    v: num
+    a: num
+}
+
+task hsva(h: num, s: num, v: num, a: num) -> Hsva {
+    give back Hsva { h: h, s: s, v: v, a: a }
+}
+
+task hsva_copy(c: Hsva) -> Hsva {
+    give back Hsva { h: c.h, s: c.s, v: c.v, a: c.a }
+}
+
+task hsva_eq(x: Hsva, y: Hsva) -> bool {
+    give back x.h == y.h and x.s == y.s and x.v == y.v and x.a == y.a
+}
+
+-- ---------------------------------------------------------------------------
+-- Gamma.
+
+-- f32::powf: the f64 power rounded to f32 (glibc's powf rounds correctly in all but
+-- extremely rare cases).
+task powf(x: num, y: num) -> num {
+    give back f32r(math::pow(x, y))
+}
+
+-- `(r + 0.5) as u8`.
+task fast_round(r: num) -> int {
+    give back to_u8(fadd(r, 0.5))
+}
+
+task linear_f32_from_gamma_u8(s: int) -> num {
+    if s <= 10 { give back fdiv(s.to_num(), f32r(3294.6)) }
+    give back powf(fdiv(fadd(s.to_num(), f32r(14.025)), f32r(269.025)), f32r(2.4))
+}
+
+task linear_f32_from_linear_u8(a: int) -> num {
+    give back fdiv(a.to_num(), 255.0)
+}
+
+task gamma_u8_from_linear_f32(l: num) -> int {
+    if l <= 0.0 { give back 0 }
+    if l <= f32r(0.0031308) { give back fast_round(fmul(f32r(3294.6), l)) }
+    if l <= 1.0 { give back fast_round(fsub(fmul(f32r(269.025), powf(l, f32r(1.0 / 2.4))), f32r(14.025))) }
+    give back 255
+}
+
+task linear_u8_from_linear_f32(a: num) -> int {
+    give back fast_round(fmul(a, 255.0))
+}
+
+task linear_from_gamma(g: num) -> num {
+    if g < 0.0 { give back 0.0 - linear_from_gamma(0.0 - g) }
+    if g <= f32r(0.04045) { give back fdiv(g, f32r(12.92)) }
+    give back powf(fdiv(fadd(g, f32r(0.055)), f32r(1.055)), f32r(2.4))
+}
+
+task gamma_from_linear(l: num) -> num {
+    if l < 0.0 { give back 0.0 - gamma_from_linear(0.0 - l) }
+    if l <= f32r(0.0031308) { give back fmul(f32r(12.92), l) }
+    give back fsub(fmul(f32r(1.055), powf(l, f32r(1.0 / 2.4))), f32r(0.055))
+}
+
+-- mul_frac_round: val * frac / 255 in 8.8 fixed point.
+task mul_frac_round(val: int, frac: int) -> int {
+    pilot p = val * frac + 128
+    give back ((p + (p >> 8)) >> 8) & 255
+}
+
+-- Color32::from_rgba_unmultiplied.
+task color32_from_rgba_unmultiplied(r: int, g: int, b: int, a: int) -> int {
+    if a == 0 { give back 0 }
+    if a == 255 { give back c32(r, g, b, 255) }
+    give back c32(mul_frac_round(r, a), mul_frac_round(g, a), mul_frac_round(b, a), a)
+}
+
+-- ---------------------------------------------------------------------------
+-- Rgba (linear, premultiplied), passed through these globals.
+
+pilot mut rg_r = 0.0
+pilot mut rg_g = 0.0
+pilot mut rg_b = 0.0
+pilot mut rg_a = 0.0
+
+-- Rgba::from(Color32).
+task rgba_from_color32(c: int) -> void {
+    pilot a8 = c32_a(c)
+    if a8 == 0 {
+        rg_r = linear_f32_from_gamma_u8(c32_r(c))
+        rg_g = linear_f32_from_gamma_u8(c32_g(c))
+        rg_b = linear_f32_from_gamma_u8(c32_b(c))
+        rg_a = 0.0
+        give back
+    }
+    pilot a = linear_f32_from_linear_u8(a8)
+    pilot d = fmul(255.0, a)
+    rg_r = fmul(linear_from_gamma(fdiv(c32_r(c).to_num(), d)), a)
+    rg_g = fmul(linear_from_gamma(fdiv(c32_g(c).to_num(), d)), a)
+    rg_b = fmul(linear_from_gamma(fdiv(c32_b(c).to_num(), d)), a)
+    rg_a = a
+}
+
+-- Color32::from(Rgba) of rg_*.
+task color32_from_rgba() -> int {
+    if rg_a == 0.0 {
+        give back c32(gamma_u8_from_linear_f32(rg_r), gamma_u8_from_linear_f32(rg_g), gamma_u8_from_linear_f32(rg_b), 0)
+    }
+    pilot r = fast_round(fmul(gamma_u8_from_linear_f32(fdiv(rg_r, rg_a)).to_num(), rg_a))
+    pilot g = fast_round(fmul(gamma_u8_from_linear_f32(fdiv(rg_g, rg_a)).to_num(), rg_a))
+    pilot b = fast_round(fmul(gamma_u8_from_linear_f32(fdiv(rg_b, rg_a)).to_num(), rg_a))
+    give back c32(r, g, b, linear_u8_from_linear_f32(rg_a))
+}
+
+-- Rgba::intensity of a Color32.
+task color32_intensity(c: int) -> num {
+    rgba_from_color32(c)
+    give back fadd(fadd(fmul(f32r(0.3), rg_r), fmul(f32r(0.59), rg_g)), fmul(f32r(0.11), rg_b))
+}
+
+-- Color32::to_opaque.
+task color32_to_opaque(c: int) -> int {
+    rgba_from_color32(c)
+    if rg_a != 0.0 {
+        rg_r = fdiv(rg_r, rg_a)
+        rg_g = fdiv(rg_g, rg_a)
+        rg_b = fdiv(rg_b, rg_a)
+    }
+    rg_a = 1.0
+    give back color32_from_rgba()
+}
+
+-- ---------------------------------------------------------------------------
+-- HSV.
+
+pilot mut hv_h = 0.0
+pilot mut hv_s = 0.0
+pilot mut hv_v = 0.0
+
+-- hsv_from_rgb into hv_*.
+task hsv_from_rgb(r: num, g: num, b: num) -> void {
+    pilot mut lo = r
+    if g < lo { lo = g }
+    if b < lo { lo = b }
+    pilot mut hi = r
+    if g > hi { hi = g }
+    if b > hi { hi = b }
+    pilot range = fsub(hi, lo)
+    pilot mut h = 0.0
+    if hi == lo {
+        h = 0.0
+    } else {
+        pilot six = fmul(6.0, range)
+        if hi == r {
+            h = fdiv(fsub(g, b), six)
+        } else {
+            if hi == g {
+                h = fadd(fdiv(fsub(b, r), six), f32r(1.0 / 3.0))
+            } else {
+                h = fadd(fdiv(fsub(r, g), six), f32r(2.0 / 3.0))
+            }
+        }
+    }
+    hv_h = ffract(fadd(h, 1.0))
+    if hi == 0.0 { hv_s = 0.0 } else { hv_s = fsub(1.0, fdiv(lo, hi)) }
+    hv_v = hi
+}
+
+-- rgb_from_hsv into rg_r/rg_g/rg_b.
+task rgb_from_hsv(h0: num, s0: num, v: num) -> void {
+    pilot h = ffract(fadd(ffract(h0), 1.0))
+    pilot mut s = s0
+    if s < 0.0 { s = 0.0 }
+    if s > 1.0 { s = 1.0 }
+    pilot h6 = fmul(h, 6.0)
+    pilot fl = math::floor(h6)
+    pilot f = fsub(h6, fl)
+    pilot p = fmul(v, fsub(1.0, s))
+    pilot q = fmul(v, fsub(1.0, fmul(f, s)))
+    pilot t = fmul(v, fsub(1.0, fmul(fsub(1.0, f), s)))
+    pilot k = fl.to_int() % 6
+    if k == 0 {
+        rg_r = v
+        rg_g = t
+        rg_b = p
+    }
+    if k == 1 {
+        rg_r = q
+        rg_g = v
+        rg_b = p
+    }
+    if k == 2 {
+        rg_r = p
+        rg_g = v
+        rg_b = t
+    }
+    if k == 3 {
+        rg_r = p
+        rg_g = q
+        rg_b = v
+    }
+    if k == 4 {
+        rg_r = t
+        rg_g = p
+        rg_b = v
+    }
+    if k == 5 {
+        rg_r = v
+        rg_g = p
+        rg_b = q
+    }
+}
+
+-- Hsva::from_rgba_premultiplied.
+task hsva_from_rgba_premultiplied(r: num, g: num, b: num, a: num) -> Hsva {
+    if a <= 0.0 {
+        if r == 0.0 and b == 0.0 and a == 0.0 { give back hsva(0.0, 0.0, 0.0, 0.0) }
+        hsv_from_rgb(r, g, b)
+        give back hsva(hv_h, hv_s, hv_v, 0.0 - 0.5)
+    }
+    hsv_from_rgb(fdiv(r, a), fdiv(g, a), fdiv(b, a))
+    give back hsva(hv_h, hv_s, hv_v, a)
+}
+
+-- Hsva::from(Color32).
+task hsva_from_color32(c: int) -> Hsva {
+    rgba_from_color32(c)
+    give back hsva_from_rgba_premultiplied(rg_r, rg_g, rg_b, rg_a)
+}
+
+-- Hsva::from_srgba_unmultiplied, the colour packed 0xRRGGBBAA unmultiplied.
+task hsva_from_srgba_unmultiplied(c: int) -> Hsva {
+    give back hsva_from_color32(color32_from_rgba_unmultiplied(c32_r(c), c32_g(c), c32_b(c), c32_a(c)))
+}
+
+-- Hsva::to_srgba_unmultiplied, packed 0xRRGGBBAA.
+task hsva_to_srgba_unmultiplied(c: Hsva) -> int {
+    rgb_from_hsv(c.h, c.s, c.v)
+    give back c32(gamma_u8_from_linear_f32(rg_r), gamma_u8_from_linear_f32(rg_g), gamma_u8_from_linear_f32(rg_b), linear_u8_from_linear_f32(fabs(c.a)))
+}
+
+-- Color32::from(Hsva) (through Rgba: to_rgba_premultiplied).
+task hsva_to_color32(c: Hsva) -> int {
+    rgb_from_hsv(c.h, c.s, c.v)
+    if c.a < 0.0 {
+        rg_a = 0.0
+    } else {
+        rg_r = fmul(c.a, rg_r)
+        rg_g = fmul(c.a, rg_g)
+        rg_b = fmul(c.a, rg_b)
+        rg_a = c.a
+    }
+    give back color32_from_rgba()
+}
+
+-- HsvaGamma (v in gamma space) <-> Hsva.
+task hsvag_from_hsva(c: Hsva) -> Hsva {
+    give back hsva(c.h, c.s, gamma_from_linear(c.v), c.a)
+}
+
+task hsva_from_hsvag(c: Hsva) -> Hsva {
+    give back hsva(c.h, c.s, linear_from_gamma(c.v), c.a)
+}
+
+-- Color32::from(HsvaGamma).
+task hsvag_to_color32(h: num, s: num, v: num, a: num) -> int {
+    give back hsva_to_color32(hsva(h, s, linear_from_gamma(v), a))
+}
