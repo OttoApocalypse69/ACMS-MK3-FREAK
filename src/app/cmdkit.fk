@@ -1,0 +1,137 @@
+-- acms::cmdkit: what the app's command modules share (the helpers at the top of acms-app's
+-- commands.rs, layer_commands.rs and anim_commands.rs).
+--
+-- A command's run task gives back 0 (or more) when it worked, or a negative CE_* code from
+-- acms::command (ce_failed("why") for a command that ran and failed). Transactions go
+-- like Rust's `transact(state, name, |tx| ...)`:
+--
+--     pilot d = tx_open(st)
+--     if d == 0 { give back no_document() }
+--     give back tx_close(d, "New Frame", tx_add_frame(d, at, -1))
+--
+-- where tx_close turns a sprite error into the failure the user sees.
+use self::command::{ce_failed}
+use self::sprite::{sprite_error_text, sprite_frame_count}
+use self::editor::{ed_document, ed_document_mut}
+use self::document::{doc_sprite, doc_begin, doc_end, doc_end_merging, doc_active_frame, doc_set_active_frame}
+use self::appstate::{AppState, st_stop_playback, range_has_frame, range_first, range_last}
+
+-- Enabled checks every module uses (cmd_enabled_when codes; 0 is always enabled).
+pilot EN_HAS_DOCUMENT = 1
+pilot EN_HAS_FRAMES = 2
+
+-- A position argument that cannot be a position (Rust's usize::MAX).
+pilot NO_INDEX = 4611686018427387903
+
+-- commands.rs sentence: "the layer is locked" -> "The layer is locked."
+task sentence(message: word) -> word {
+    pilot n = message.length()
+    if n == 0 { give back message }
+    pilot mut out = ascii_upper(message.substring(0, 1)) + message.substring(1, n)
+    pilot last = out.substring(out.length() - 1, out.length())
+    if last != "." and last != "!" and last != "?" { out = out + "." }
+    give back out
+}
+
+pilot LOWER = "abcdefghijklmnopqrstuvwxyz"
+pilot UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+-- One character in capitals, if it is an ASCII letter (the messages start with one).
+task ascii_upper(ch: word) -> word {
+    for each i in 0..26 {
+        if LOWER.substring(i, i + 1) == ch { give back UPPER.substring(i, i + 1) }
+    }
+    give back ch
+}
+
+-- A sprite error (SE_*, as either sign) as a failure: CommandError::failed(sentence(err)).
+task failed_se(code: int) -> int {
+    pilot mut c = code
+    if c < 0 { c = 0 - c }
+    give back ce_failed(sentence(sprite_error_text(c)))
+}
+
+task no_document() -> int {
+    give back ce_failed("No sprite is open.")
+}
+
+task has_document(st: AppState) -> bool {
+    give back ed_document(st.ed) != 0
+}
+
+task has_frames(st: AppState) -> bool {
+    pilot d = ed_document(st.ed)
+    give back d != 0 and sprite_frame_count(doc_sprite(d)) > 1
+}
+
+-- The shared enabled checks; false for codes that are not theirs.
+task kit_enabled(st: AppState, code: int) -> bool {
+    if code == EN_HAS_DOCUMENT { give back has_document(st) }
+    if code == EN_HAS_FRAMES { give back has_frames(st) }
+    give back false
+}
+
+-- Opens a transaction on the active document (abandoning a stroke in progress). 0 if no
+-- sprite is open.
+task tx_open(st: AppState) -> int {
+    pilot d = ed_document_mut(st.ed)
+    if d == 0 { give back 0 }
+    doc_begin(d)
+    give back d
+}
+
+-- Closes it as one undo step called `name`: the result if it is zero or more; otherwise
+-- everything is taken back and the sprite error becomes a failure.
+task tx_close(d: int, name: word, outcome: int) -> int {
+    pilot r = doc_end(d, name, outcome)
+    if r < 0 { give back failed_se(r) }
+    give back r
+}
+
+-- Document::transact_merging: like tx_close; steps with the same `merge` token (-1 none)
+-- that only change layer properties join into one.
+task tx_close_merging(d: int, name: word, merge: int, outcome: int) -> int {
+    pilot r = doc_end_merging(d, name, merge, outcome)
+    if r < 0 { give back failed_se(r) }
+    give back r
+}
+
+-- anim_commands.rs show_frame: shows a frame. Picking a frame by hand ends playback.
+task show_frame(st: AppState, frame: int) -> void {
+    st_stop_playback(st)
+    pilot d = ed_document_mut(st.ed)
+    if d != 0 { doc_set_active_frame(d, frame) }
+}
+
+-- target_frames: the frames a frame command is about: those selected in the timeline if the
+-- frame shown is among them, otherwise just that frame. The first; tf_last is the last.
+pilot mut tf_last = 0
+
+task target_frames(st: AppState) -> int {
+    pilot active = doc_active_frame(ed_document(st.ed))
+    if range_has_frame(st, active) {
+        tf_last = range_last(st)
+        give back range_first(st)
+    }
+    tf_last = active
+    give back active
+}
+
+-- anim_commands.rs index: a whole number argument as a position; a negative one becomes
+-- one that does not exist.
+task as_index(v: int) -> int {
+    if v < 0 { give back NO_INDEX }
+    give back v
+}
+
+-- An id argument as a layer id; one that does not fit in a u32 names no layer.
+task as_layer_id(v: int) -> int {
+    if v < 0 or v > 4294967295 { give back 4294967295 }
+    give back v
+}
+
+-- A whole number as a u32 (u32::try_from(n).unwrap_or(0)).
+task as_u32_or_zero(v: int) -> int {
+    if v < 0 or v > 4294967295 { give back 0 }
+    give back v
+}
