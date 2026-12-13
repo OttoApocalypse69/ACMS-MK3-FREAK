@@ -10,7 +10,7 @@
 use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fceil, round_to_pixels, gamma_multiply}
 use self::emath::{ERect, rect, rect_from_min_size, width, height, intersect, contains, is_positive, emin, emax, remap_clamp, lerp, round_ui}
 use self::style::{Style, WV, TRANSPARENT, style_wv, WS_INACTIVE, WS_HOVERED, WS_ACTIVE}
-use self::context::{id_with, id_with_word, mem_find, mem_get_or_insert, md_d, in_has_pointer, in_px, in_py, in_ppp, in_scroll_x, in_scroll_y, in_clear_scroll, ix_top_layer, ix_has_active, animate_bool_eased, EASE_CUBIC_OUT, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG}
+use self::context::{id_with, id_with_word, mem_find, mem_get_or_insert, md_d, in_has_pointer, in_px, in_py, in_ppp, in_scroll_x, in_scroll_y, in_clear_scroll, rect_contains_pointer, sn_has_dragged, animate_bool_eased, EASE_CUBIC_OUT, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG}
 use self::shapes::{sh_d, sh_begin, sh_int, sh_end, SH_MESH}
 use self::mesh::{TEX_FONT, sm_vertex, sm_index, sm_vertex_count, sm_index_count}
 use self::ui::{Ui, Painter, Response, UK_SCROLL_AREA, ui_child, ui_end, ui_stk_set, ub_new, ub_max_rect, ub_kind, ui_available_rect_before_wrap, ui_set_clip_rect, ui_clip, ui_layer, ui_interact, ui_is_rect_visible, ui_advance_cursor_after_rect, ui_make_persistent_id, ui_bg_color, painter_rect_at, painter_skip, pc, global_style}
@@ -207,9 +207,7 @@ task animate_responsive(id: int, v: bool) -> num {
 
 -- Ui::rect_contains_pointer.
 task ui_rect_contains_pointer(u: Ui, r: ERect) -> bool {
-    pilot c = intersect(ui_clip(u), r)
-    if not is_positive(c) { give back false }
-    give back in_has_pointer and contains(c, in_px, in_py) and ix_top_layer == ui_layer(u)
+    give back rect_contains_pointer(ui_layer(u), intersect(ui_clip(u), r))
 }
 
 -- Shape::gradient_rect: colours left-top, right-top, left-bottom, right-bottom.
@@ -361,8 +359,8 @@ task scroll_end(u: Ui, sp: ScrollPrep) -> void {
     pilot too_large_y = sa.v_enabled and fceil(height(limit)) < content_h
     pilot max_off_x = fsub(content_w, iw)
     pilot max_off_y = fsub(content_h, ih)
-    -- dragged_id: the port's nearest is a pressed widget.
-    pilot hovering_outer = ui_rect_contains_pointer(u, outer) and not ix_has_active
+    -- Drag-to-scroll (is_dragging_background) is not ported, see the top of this file.
+    pilot hovering_outer = ui_rect_contains_pointer(u, outer) and not sn_has_dragged
     if sa.source_wheel and u.enabled and hovering_outer {
         if sa.h_enabled {
             pilot d = fmul(in_scroll_x, sa.wheel_mul_x)

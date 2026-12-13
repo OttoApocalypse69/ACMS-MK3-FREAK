@@ -20,7 +20,8 @@
 use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fround, ffloor, fceil}
 use self::emath::{ERect, ALIGN_MIN, ALIGN_CENTER, rect, rect_from_min_size, rect_from_center_size, width, height, center_x, center_y, expand, expand2, shrink, shrink2, intersect, contains, emax, emin, inf, remap_clamp, lerp}
 use self::style::{Style, TRANSPARENT, Tokens, tokens, text_color, strong_text_color, TS_BUTTON}
-use self::context::{id_new, id_with, id_word, id_with_word, in_ppp, in_has_pointer, in_px, in_py, in_released, in_scroll_x, in_scroll_y, in_dx, in_dy, ix_top_layer, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG}
+use self::context::{id_new, id_with, id_word, id_with_word, in_ppp, in_has_pointer, in_px, in_py, in_released, in_scroll_x, in_scroll_y, in_dx, in_dy, layer_id_at, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG}
+use self::input::{ps_any_released, ps_any_click, ps_has_latest, ps_latest_x, ps_latest_y}
 use self::shapes::{SK_INSIDE, SK_OUTSIDE}
 use self::heap::{hp_new, hp_len, hp_get, hp_push, hp_with_capacity}
 use self::ui::{Ui, Response, layout_top_down_justified, layout_left_to_right, ui_child, ui_end, ui_new, ui_stk_set, ub_new, ub_max_rect, ub_layout, ub_id_salt, ub_layer, ui_style_mut, ui_set_clip_rect, ui_clip, ui_layer, ui_available_width, ui_available_height, ui_available_rect_before_wrap, ui_expand_to_include_rect, ui_allocate_exact_size, ae_rect, ui_allocate_space, ui_allocate_rect, ui_interact, painter_rect_at, painter_hline, painter_line_segment, painter_galley, galley_w, galley_h}
@@ -458,6 +459,10 @@ pilot mut da_id = 0
 pilot mut da_max_rect = ERect { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
 pilot mut da_next = 0
 pilot mut da_new_focused = -1
+-- State::last_hover_pos: the hover position, held back a pass while any button releases.
+pilot mut da_has_last_hover = false
+pilot mut da_last_hover_x = 0.0
+pilot mut da_last_hover_y = 0.0
 -- The leaf being shown: its Ui, its tab body Ui, scroll area and margin frame.
 pilot mut da_leaf: List<Ui> = []
 pilot mut da_body: List<Ui> = []
@@ -473,6 +478,11 @@ task dock_begin(u: Ui, style: DockStyle) -> void {
     da_id = id_word("egui_dock::DockArea")
     da_next = 0
     da_new_focused = -1
+    if not ps_any_released() {
+        da_has_last_hover = ps_has_latest
+        da_last_hover_x = ps_latest_x
+        da_last_hover_y = ps_latest_y
+    }
     dk_close.clear()
     -- allocate_area_for_root_node.
     pilot mut r = ui_available_rect_before_wrap(u)
@@ -737,7 +747,9 @@ task tab_body_begin(leaf: Ui, i: int, bar: ERect) -> bool {
     if k >= hp_len(tabs) { give back false }
     pilot tab = hp_get(tabs, k)
     ti_grow(tab)
-    if in_released and in_has_pointer and contains(body, in_px, in_py) and not contains(bar, in_px, in_py) and ix_top_layer == ui_layer(leaf) {
+    pilot hx = da_last_hover_x
+    pilot hy = da_last_hover_y
+    if ps_any_click() and da_has_last_hover and contains(body, hx, hy) and not contains(bar, hx, hy) and layer_id_at(hx, hy) == ui_layer(leaf) {
         da_new_focused = i
     }
     pilot mut margin = s.body_margin

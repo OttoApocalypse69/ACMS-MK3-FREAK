@@ -14,6 +14,7 @@
 use self::fmath::{f32r, fadd, fsub, fmul, fdiv}
 use self::emath::{ERect, rect, inf}
 use self::shapes::{sh_d, sh_reset}
+use self::input::{input_begin_pass, ps_has_latest, ps_latest_x, ps_latest_y, ps_has_interact, ps_interact_x, ps_interact_y, ps_press_x, ps_press_y, ps_delta_x, ps_delta_y, ps_button_down, ps_button_pressed, ps_button_released, ps_any_down, ps_is_decidedly_dragging, ps_could_any_button_be_click, is_scroll_x, is_scroll_y, key_pressed, KEY_ESCAPE, pe_kind, pe_clicks, PE_PRESSED, PE_RELEASED}
 
 -- Order.
 pilot ORDER_BACKGROUND = 0
@@ -412,61 +413,397 @@ task read_widget_rect(id: int) -> bool {
     give back true
 }
 
--- ---------------------------------------------------------------------------
--- Interaction state, worked out at the start of a pass from the last pass's widgets.
+-- Areas (Memory::areas): the rect each layer's area covered, for layer_id_at. The
+-- background area is the whole content rect, set each pass; Areas (popups) set theirs.
 
--- The widget under the pointer that senses clicks or drags (hit_test's `click`/`drag`).
-pilot mut ix_hover_click = 0
-pilot mut ix_has_hover_click = false
--- The widget the primary button went down on, while it stays down.
-pilot mut ix_active = 0
-pilot mut ix_has_active = false
--- Clicked this pass.
-pilot mut ix_clicked = 0
-pilot mut ix_has_clicked = false
--- The top layer under the pointer.
-pilot mut ix_top_layer = -1
+pilot mut ar_layer: List<int> = []
+pilot mut ar_x0: List<num> = []
+pilot mut ar_y0: List<num> = []
+pilot mut ar_x1: List<num> = []
+pilot mut ar_y1: List<num> = []
+pilot mut ar_interactable: List<bool> = []
+-- Pass number the area was last shown in (visible this pass or the last one).
+pilot mut ar_shown: List<int> = []
+
+task area_set(l: int, r: ERect, interactable: bool) -> void {
+    pilot mut at = -1
+    for each i in 0..ar_layer.length() {
+        if ar_layer[i] == l { at = i }
+    }
+    if at < 0 {
+        ar_layer.push(l)
+        ar_x0.push(r.x0)
+        ar_y0.push(r.y0)
+        ar_x1.push(r.x1)
+        ar_y1.push(r.y1)
+        ar_interactable.push(interactable)
+        ar_shown.push(pass_nr)
+        give back
+    }
+    ar_x0[at] = r.x0
+    ar_y0[at] = r.y0
+    ar_x1[at] = r.x1
+    ar_y1[at] = r.y1
+    ar_interactable[at] = interactable
+    ar_shown[at] = pass_nr
+}
+
+-- Memory::layer_id_at: the top visible, interactable area under (x, y); -1 if none.
+task layer_id_at(x: num, y: num) -> int {
+    pilot mut best = -1
+    for each i in 0..ar_layer.length() {
+        if ar_interactable[i] and ar_shown[i] >= pass_nr - 1 {
+            if ar_x0[i] <= x and x <= ar_x1[i] and ar_y0[i] <= y and y <= ar_y1[i] {
+                pilot l = ar_layer[i]
+                if best < 0 or layer_paint_rank(l) > layer_paint_rank(best) { best = l }
+            }
+        }
+    }
+    give back best
+}
+
+-- Context::rect_contains_pointer: r (in layer l) holds the pointer and l is the layer there.
+task rect_contains_pointer(l: int, r: ERect) -> bool {
+    if not (r.x0 < r.x1 and r.y0 < r.y1) { give back false }
+    if not in_has_pointer { give back false }
+    if not (r.x0 <= in_px and in_px <= r.x1 and r.y0 <= in_py and in_py <= r.y1) { give back false }
+    give back layer_id_at(in_px, in_py) == l
+}
+
+-- ---------------------------------------------------------------------------
+-- Hit test (hit_test.rs) on the last pass's widgets. Entries are indices into pw_*.
+
+-- Style::interaction.interact_radius.
+pilot INTERACT_RADIUS = 5.0
+
+-- WidgetHits: `close` back-to-front with their sense (disabled widgets sense nothing),
+-- `contains_pointer`, and the click / drag hit (-1 = none).
+pilot mut ht_close: List<int> = []
+pilot mut ht_sense: List<int> = []
+pilot mut ht_contains: List<int> = []
+pilot mut ht_click = -1
+pilot mut ht_drag = -1
 
 task layer_paint_rank(l: int) -> int {
     give back ly_order[l] * 1000000 + ly_rank[l]
 }
 
-task ix_begin_pass() -> void {
-    ix_has_hover_click = false
-    ix_has_clicked = false
-    ix_top_layer = -1
-    if in_has_pointer {
-        -- The top layer that has a widget under the pointer.
-        for each i in 0..pw_id.length() {
-            if pw_ix0[i] <= in_px and in_px <= pw_ix1[i] and pw_iy0[i] <= in_py and in_py <= pw_iy1[i] {
-                pilot l = pw_layer[i]
-                if ix_top_layer < 0 or layer_paint_rank(l) > layer_paint_rank(ix_top_layer) { ix_top_layer = l }
+task pw_negative(i: int) -> bool {
+    give back pw_ix1[i] < pw_ix0[i] or pw_iy1[i] < pw_iy0[i]
+}
+
+-- Rect::distance_sq_to_pos for widget i's interact rect.
+task pw_dist_sq(i: int, x: num, y: num) -> num {
+    if pw_negative(i) { give back inf() }
+    pilot mut dx = 0.0
+    if pw_ix0[i] > x { dx = fsub(pw_ix0[i], x) } else { if x > pw_ix1[i] { dx = fsub(x, pw_ix1[i]) } }
+    pilot mut dy = 0.0
+    if pw_iy0[i] > y { dy = fsub(pw_iy0[i], y) } else { if y > pw_iy1[i] { dy = fsub(y, pw_iy1[i]) } }
+    give back fadd(fmul(dx, dx), fmul(dy, dy))
+}
+
+task pw_contains(i: int, x: num, y: num) -> bool {
+    give back pw_ix0[i] <= x and x <= pw_ix1[i] and pw_iy0[i] <= y and y <= pw_iy1[i]
+}
+
+-- Widget a's interact rect contains widget b's.
+task pw_contains_rect(a: int, b: int) -> bool {
+    give back pw_contains(a, pw_ix0[b], pw_iy0[b]) and pw_contains(a, pw_ix1[b], pw_iy1[b])
+}
+
+-- find_closest_within over close entries whose sense has `need` bits (any of them when
+-- need = 3), skipping `skip` (a pw index or -1). Gives back a close position or -1.
+task ht_closest(x: num, y: num, need: int, max_dist: num, skip: int) -> int {
+    pilot mut best = -1
+    pilot mut best_d = fmul(max_dist, max_dist)
+    for each k in 0..ht_close.length() {
+        pilot i = ht_close[k]
+        if (ht_sense[k] & need) != 0 and i != skip and not pw_negative(i) {
+            pilot d = pw_dist_sq(i, x, y)
+            if d <= best_d {
+                best_d = d
+                best = k
             }
         }
-        -- The last-added interactive widget there.
-        for each i in 0..pw_id.length() {
-            if pw_layer[i] == ix_top_layer and pw_enabled[i] and (pw_sense[i] & 3) != 0 {
-                if pw_ix0[i] <= in_px and in_px <= pw_ix1[i] and pw_iy0[i] <= in_py and in_py <= pw_iy1[i] {
-                    ix_hover_click = pw_id[i]
-                    ix_has_hover_click = true
+    }
+    give back best
+}
+
+-- hit_test_on_close: sets ht_click / ht_drag (pw indices).
+task hit_test_on_close(x: num, y: num) -> void {
+    ht_click = -1
+    ht_drag = -1
+    pilot hc = ht_closest(x, y, SENSE_CLICK, 0.0, -1)
+    pilot hd = ht_closest(x, y, SENSE_DRAG, 0.0, -1)
+    if hc < 0 and hd < 0 {
+        pilot c = ht_closest(x, y, 3, inf(), -1)
+        if c >= 0 {
+            if (ht_sense[c] & SENSE_CLICK) != 0 { ht_click = ht_close[c] }
+            if (ht_sense[c] & SENSE_DRAG) != 0 { ht_drag = ht_close[c] }
+        }
+        give back
+    }
+    if hc < 0 {
+        pilot drag = ht_close[hd]
+        pilot cc = ht_closest(x, y, SENSE_CLICK, inf(), -1)
+        if cc >= 0 {
+            pilot click = ht_close[cc]
+            if (ht_sense[cc] & SENSE_DRAG) != 0 {
+                if pw_contains_rect(drag, click) {
+                    ht_click = click
+                    ht_drag = click
+                } else {
+                    ht_drag = drag
                 }
+            } else {
+                if pw_contains_rect(drag, click) { ht_click = click }
+                ht_drag = drag
+            }
+        } else {
+            pilot cd = ht_closest(x, y, SENSE_DRAG, inf(), drag)
+            if cd >= 0 and pw_contains_rect(drag, ht_close[cd]) {
+                ht_drag = ht_close[cd]
+            } else {
+                ht_drag = drag
+            }
+        }
+        give back
+    }
+    if hd < 0 {
+        ht_click = ht_close[hc]
+        give back
+    }
+    -- Direct hits on both: the topmost decides.
+    if hd < hc {
+        ht_click = ht_close[hc]
+        if (ht_sense[hc] & SENSE_DRAG) != 0 { ht_drag = ht_close[hc] } else { ht_drag = ht_close[hd] }
+    } else {
+        if (ht_sense[hd] & SENSE_CLICK) != 0 { ht_click = ht_close[hd] }
+        ht_drag = ht_close[hd]
+    }
+}
+
+task hit_test(x: num, y: num, radius: num) -> void {
+    ht_close.clear()
+    ht_sense.clear()
+    ht_contains.clear()
+    ht_click = -1
+    ht_drag = -1
+    -- The layers with widgets, back to front.
+    pilot mut layers: List<int> = []
+    for each i in 0..pw_id.length() {
+        pilot l = pw_layer[i]
+        pilot mut seen = false
+        for each k in 0..layers.length() {
+            if layers[k] == l { seen = true }
+        }
+        if not seen { layers.push(l) }
+    }
+    pilot nl = layers.length()
+    for each a in 0..nl {
+        for each b in 0..nl - 1 - a {
+            if layer_paint_rank(layers[b]) > layer_paint_rank(layers[b + 1]) {
+                pilot t = layers[b]
+                layers[b] = layers[b + 1]
+                layers[b + 1] = t
             }
         }
     }
-    if in_pressed {
-        ix_has_active = ix_has_hover_click
-        ix_active = ix_hover_click
+    pilot r2 = fmul(radius, radius)
+    pilot mut close: List<int> = []
+    for each k in 0..nl {
+        for each i in 0..pw_id.length() {
+            if pw_layer[i] == layers[k] and not pw_negative(i) and pw_dist_sq(i, x, y) <= r2 { close.push(i) }
+        }
     }
-    if in_released {
-        if ix_has_active and ix_has_hover_click and ix_active == ix_hover_click {
-            ix_clicked = ix_active
-            ix_has_clicked = true
+    -- Layers to keep: top-down until a hit covers the whole search circle.
+    pilot mut kept: List<int> = []
+    pilot mut j = close.length() - 1
+    pilot mut covering = false
+    while j >= 0 and not covering {
+        pilot i = close[j]
+        kept.push(pw_layer[i])
+        pilot sx0 = fadd(pw_ix0[i], radius)
+        pilot sx1 = fsub(pw_ix1[i], radius)
+        pilot sy0 = fadd(pw_iy0[i], radius)
+        pilot sy1 = fsub(pw_iy1[i], radius)
+        if sx0 <= x and x <= sx1 and sy0 <= y and y <= sy1 { covering = true }
+        j = j - 1
+    }
+    pilot mut c2: List<int> = []
+    for each k in 0..close.length() {
+        pilot mut keep = false
+        for each m in 0..kept.length() {
+            if kept[m] == pw_layer[close[k]] { keep = true }
+        }
+        if keep { c2.push(close[k]) }
+    }
+    -- Widgets fully covered by a later one on another layer are hidden.
+    pilot n = c2.length()
+    for each k in 0..n {
+        pilot cur = c2[k]
+        pilot mut hidden = false
+        for each m in k + 1..n {
+            pilot nx = c2[m]
+            if pw_contains_rect(nx, cur) and pw_layer[cur] != pw_layer[nx] { hidden = true }
+        }
+        if not hidden {
+            ht_close.push(cur)
+            pilot mut s = pw_sense[cur]
+            if not pw_enabled[cur] { s = s & SENSE_FOCUSABLE }
+            ht_sense.push(s)
+        }
+    }
+    hit_test_on_close(x, y)
+    for each k in 0..ht_close.length() {
+        if pw_contains(ht_close[k], x, y) { ht_contains.push(ht_close[k]) }
+    }
+}
+
+-- ---------------------------------------------------------------------------
+-- Interaction (interaction.rs): the InteractionSnapshot of this pass and the
+-- InteractionState kept in memory. Ids; `has_*` says whether one is set.
+
+pilot mut sn_has_clicked = false
+pilot mut sn_clicked = 0
+pilot mut sn_has_long_touched = false
+pilot mut sn_long_touched = 0
+pilot mut sn_has_drag_started = false
+pilot mut sn_drag_started = 0
+pilot mut sn_has_dragged = false
+pilot mut sn_dragged = 0
+pilot mut sn_has_drag_stopped = false
+pilot mut sn_drag_stopped = 0
+pilot mut sn_hovered: List<int> = []
+pilot mut sn_contains: List<int> = []
+
+pilot mut it_has_click = false
+pilot mut it_click = 0
+pilot mut it_has_drag = false
+pilot mut it_drag = 0
+
+task id_in(ids: List<int>, id: int) -> bool {
+    for each i in 0..ids.length() {
+        if ids[i] == id { give back true }
+    }
+    give back false
+}
+
+task id_add(ids: List<int>, id: int) -> void {
+    if not id_in(ids, id) { ids.push(id) }
+}
+
+-- Position of widget id in ht_close, or -1.
+task ht_order(id: int) -> int {
+    for each k in 0..ht_close.length() {
+        if pw_id[ht_close[k]] == id { give back k }
+    }
+    give back -1
+}
+
+task interact() -> void {
+    if it_has_click and pw_find(it_click) < 0 { it_has_click = false }
+    pilot mut has_clicked = false
+    pilot mut clicked = 0
+    pilot mut has_dragged = sn_has_dragged
+    pilot mut dragged = sn_dragged
+    pilot mut has_long = false
+    pilot mut long_touched = 0
+    if key_pressed(KEY_ESCAPE) {
+        has_dragged = false
+        it_has_drag = false
+    }
+    -- is_long_touch: only touch devices; a mouse never long-touches.
+    for each e in 0..pe_kind.length() {
+        if pe_kind[e] == PE_PRESSED {
+            if not it_has_click and ht_click >= 0 {
+                it_has_click = true
+                it_click = pw_id[ht_click]
+            }
+            if not it_has_drag and ht_drag >= 0 {
+                it_has_drag = true
+                it_drag = pw_id[ht_drag]
+            }
+        }
+        if pe_kind[e] == PE_RELEASED {
+            if pe_clicks[e] > 0 and not ps_is_decidedly_dragging() and it_has_click and pw_find(it_click) >= 0 {
+                has_clicked = true
+                clicked = it_click
+            }
+            it_has_drag = false
+            it_has_click = false
+            has_dragged = false
+        }
+    }
+    if not has_dragged and it_has_drag {
+        pilot w = pw_find(it_drag)
+        if w >= 0 and pw_enabled[w] {
+            pilot s = pw_sense[w]
+            pilot mut is_dragged = (s & SENSE_DRAG) != 0
+            if (s & SENSE_CLICK) != 0 and (s & SENSE_DRAG) != 0 {
+                pilot mut inside = false
+                for each k in 0..ht_contains.length() {
+                    if pw_id[ht_contains[k]] == it_drag { inside = true }
+                }
+                pilot could_still_be_clicked = inside or (ht_click >= 0 and pw_id[ht_click] == it_drag)
+                is_dragged = ps_is_decidedly_dragging() or not could_still_be_clicked
+            }
+            if is_dragged {
+                has_dragged = true
+                dragged = it_drag
+            }
+        }
+    }
+    if not ps_could_any_button_be_click() { it_has_click = false }
+    if not ps_any_down() or not ps_has_latest {
+        it_has_click = false
+        it_has_drag = false
+    }
+    pilot drag_changed = has_dragged != sn_has_dragged or (has_dragged and dragged != sn_dragged)
+    sn_has_drag_stopped = drag_changed and sn_has_dragged
+    sn_drag_stopped = sn_dragged
+    sn_has_drag_started = drag_changed and has_dragged
+    sn_drag_started = dragged
+    sn_has_clicked = has_clicked
+    sn_clicked = clicked
+    sn_has_long_touched = has_long
+    sn_long_touched = long_touched
+    sn_has_dragged = has_dragged
+    sn_dragged = dragged
+    sn_contains.clear()
+    for each k in 0..ht_contains.length() { id_add(sn_contains, pw_id[ht_contains[k]]) }
+    if ht_click >= 0 { id_add(sn_contains, pw_id[ht_click]) }
+    if ht_drag >= 0 { id_add(sn_contains, pw_id[ht_drag]) }
+    sn_hovered.clear()
+    if has_clicked or has_dragged or has_long {
+        if has_clicked { id_add(sn_hovered, clicked) }
+        if has_dragged { id_add(sn_hovered, dragged) }
+        if has_long { id_add(sn_hovered, long_touched) }
+    } else {
+        pilot mut click_order = 0
+        if ht_click >= 0 { click_order = emax_int(ht_order(pw_id[ht_click]), 0) }
+        pilot mut drag_order = 0
+        if ht_drag >= 0 { drag_order = emax_int(ht_order(pw_id[ht_drag]), 0) }
+        pilot top = emax_int(click_order, drag_order)
+        if ht_click >= 0 { id_add(sn_hovered, pw_id[ht_click]) }
+        if ht_drag >= 0 { id_add(sn_hovered, pw_id[ht_drag]) }
+        for each k in 0..ht_contains.length() {
+            pilot w = ht_contains[k]
+            if (pw_sense[w] & 3) == 0 {
+                if top <= emax_int(ht_order(pw_id[w]), 0) { id_add(sn_hovered, pw_id[w]) }
+            }
         }
     }
 }
 
-task ix_end_pass() -> void {
-    if in_released or not in_down { ix_has_active = false }
+task emax_int(a: int, b: int) -> int {
+    if a > b { give back a }
+    give back b
+}
+
+-- Whether the widget is the one dragged this pass (Context::dragged_id).
+task dragged_id_is(id: int) -> bool {
+    give back sn_has_dragged and sn_dragged == id
 }
 
 -- ---------------------------------------------------------------------------
@@ -500,10 +837,36 @@ task ctx_begin_pass(w: num, h: num, time: num) -> void {
     in_screen_w = w
     in_screen_h = h
     in_time = time
+    input_begin_pass(time, in_stable_dt, h)
+    -- The pointer as the widgets of this port read it.
+    in_has_pointer = ps_has_latest
+    in_px = ps_latest_x
+    in_py = ps_latest_y
+    in_down = ps_button_down(0)
+    in_pressed = ps_button_pressed(0)
+    in_released = ps_button_released(0)
+    in_secondary_pressed = ps_button_pressed(1)
+    in_press_x = ps_press_x
+    in_press_y = ps_press_y
+    in_dx = ps_delta_x
+    in_dy = ps_delta_y
+    in_scroll_x = is_scroll_x
+    in_scroll_y = is_scroll_y
+    -- Hit test the last pass's widgets, then work out the interaction.
+    if ps_has_interact {
+        hit_test(ps_interact_x, ps_interact_y, INTERACT_RADIUS)
+    } else {
+        ht_close.clear()
+        ht_sense.clear()
+        ht_contains.clear()
+        ht_click = -1
+        ht_drag = -1
+    }
+    interact()
+    area_set(layer_background(), rect(0.0, 0.0, w, h), true)
     sh_reset()
     en_reset()
     wr_reset()
-    ix_begin_pass()
 }
 
 task ctx_end_pass() -> void {
@@ -558,10 +921,6 @@ task ctx_end_pass() -> void {
     pw_enabled = wr_enabled
     wr_enabled = t_enabled
     wr_enabled.clear()
-    ix_end_pass()
-    in_pressed = false
-    in_released = false
-    in_secondary_pressed = false
     in_scroll_x = 0.0
     in_scroll_y = 0.0
     pass_nr = pass_nr + 1
