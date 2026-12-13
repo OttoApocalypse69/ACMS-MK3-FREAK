@@ -6,13 +6,13 @@
 -- change a RichText (wt_weak, wt_color, ...) change it in place and give it back, so they
 -- chain like egui's builder: wt_weak(rich("No sprite open")).
 use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fround, ffloor}
-use self::emath::{ERect, floor_ui, ALIGN_MIN, ALIGN_CENTER, ALIGN_MAX, rect, width, height, inf, is_finite, at_least, at_most, emax, sub_margin, add_margin, align_size_within_rect, midpoint, rect_from_center_size, center_x, center_y}
+use self::emath::{ERect, floor_ui, ALIGN_MIN, ALIGN_CENTER, ALIGN_MAX, rect, width, height, inf, is_finite, at_least, at_most, emax, sub_margin, add_margin, align_size_within_rect, anchor_size, midpoint, rect_from_center_size, center_x, center_y}
 use self::style::{Style, WV, TS_SMALL, TS_BODY, TS_MONOSPACE, TS_BUTTON, TS_HEADING, FAM_PROPORTIONAL, FAM_MONOSPACE, WRAP_EXTEND, WRAP_WRAP, WRAP_TRUNCATE, WS_INACTIVE, PLACEHOLDER, TRANSPARENT, style_wv, text_color, weak_text_color, strong_text_color, ts_size, ts_family}
 use self::context::{SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, in_ppp}
 use self::shapes::{SK_INSIDE, SK_MIDDLE}
 use self::font::{fn_family_metrics, fm_row_height}
-use self::text::{ELLIPSIS, NO_ROW_LIMIT, job_new, job_wrap, job_section, section_format, section_lines, layout_job, job_set_align, job_set_first_row_min_height, job_first_section, section_set_leading, gl_get, L_ISX, L_ISY}
-use self::ui::{Ui, Response, Layout, Painter, DIR_LEFT_TO_RIGHT, ui_text_valign, ui_wrap_mode, ui_available_width, ui_available_size, au_w, au_h, ui_allocate_exact_size, ae_rect, ui_allocate_space, ui_allocate_response, ui_available_rect_before_wrap, ui_interact, ui_next_auto_id, ui_is_rect_visible, ui_add_space, ui_layer, horizontal_placement, horizontal_justify, horizontal_align, vertical_align, is_horizontal, painter_rect_at, painter_galley_at, painter_hline, painter_vline, painter_path, galley_w, galley_h, read_response_state, response_state}
+use self::text::{ELLIPSIS, NO_ROW_LIMIT, job_new, job_wrap, job_layout_options, job_section, section_format, section_lines, layout_job, job_set_align, job_set_first_row_min_height, job_first_section, section_set_leading, gl_get, L_ISX, L_ISY}
+use self::ui::{Ui, Response, Layout, Painter, DIR_LEFT_TO_RIGHT, ui_text_valign, ui_wrap_mode, ui_available_width, ui_available_size, au_w, au_h, ui_allocate_exact_size, ae_rect, ui_allocate_space, ui_allocate_response, ui_available_rect_before_wrap, ui_interact, ui_next_auto_id, ui_is_rect_visible, ui_add_space, ui_layer, horizontal_placement, horizontal_justify, horizontal_align, vertical_align, is_horizontal, painter_rect_at, painter_galley_at, painter_galley, ui_disable, painter_hline, painter_vline, painter_path, galley_w, galley_h, read_response_state, response_state}
 
 -- ---------------------------------------------------------------------------
 -- WidgetText.
@@ -381,6 +381,12 @@ task button_selected(b: Button, selected: bool) -> Button {
     give back b
 }
 
+-- Button::small: no padding above and below the text, and no minimum height.
+task button_small(b: Button) -> Button {
+    b.small = true
+    give back b
+}
+
 task button_frame(b: Button, frame: bool) -> Button {
     if frame { b.frame = 1 } else { b.frame = 0 }
     give back b
@@ -622,6 +628,37 @@ task ui_button(u: Ui, text: word) -> Response {
     give back button_ui(u, button_new(wt(text)))
 }
 
+-- Ui::add_enabled for a button: in a disabled Ui it is painted faded and takes no input.
+task button_enabled(u: Ui, b: Button, enabled: bool) -> Response {
+    if enabled or not u.enabled { give back button_ui(u, b) }
+    pilot old = u.painter
+    ui_disable(u)
+    pilot r = button_ui(u, b)
+    u.enabled = true
+    u.painter = old
+    give back r
+}
+
+-- ---------------------------------------------------------------------------
+-- Painter text.
+
+-- Painter::layout_no_wrap: one line in a font, never wrapped or broken at newlines.
+task layout_no_wrap(text: word, size: num, family: int, color: int) -> int {
+    pilot j = job_new(text)
+    job_section(j, 0.0, 0, text.byte_length(), size, family, color)
+    job_layout_options(j, 0.0, false, ALIGN_MIN, false, true, false)
+    give back layout_job(j, in_ppp)
+}
+
+-- Painter::text: the text in a text style, placed by its anchor (ax, ay) at (x, y). Gives
+-- back the galley's rect.
+task painter_text(p: Painter, s: Style, x: num, y: num, ax: int, ay: int, text: word, ts: int, color: int) -> ERect {
+    pilot g = layout_no_wrap(text, ts_size(s, ts), ts_family(ts), color)
+    pilot r = anchor_size(ax, ay, x, y, galley_w(g), galley_h(g))
+    painter_galley(p, r.x0, r.y0, g, color)
+    give back r
+}
+
 -- ---------------------------------------------------------------------------
 -- Checkbox.
 
@@ -658,6 +695,8 @@ task checkbox(u: Ui, checked: bool, text: word) -> Response {
         pilot titem = align_size_within_rect(ALIGN_CENTER, ALIGN_CENTER, galley_w(g), galley_h(g), tcell)
         pilot mut tc = s.override_text_color
         if tc == -1 { tc = v.fg_stroke_c }
+        -- The AtomLayout's frame: Frame::new(), nothing to see.
+        painter_rect_at(u.painter, -1, r, 0, 0, 0, 0, TRANSPARENT, 0.0, TRANSPARENT, SK_INSIDE)
         painter_galley_at(u.painter, -1, titem.x0, titem.y0, g, tc, -1, 0.0, TRANSPARENT)
         pilot big = rect_from_center_size(fadd(icon.x0, fdiv(cb, 2.0)), center_y(icon), cb, cb)
         painter_rect_at(u.painter, -1, big, v.cr_nw, v.cr_ne, v.cr_sw, v.cr_se, v.bg_fill, v.bg_stroke_w, v.bg_stroke_c, SK_INSIDE)
