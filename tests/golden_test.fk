@@ -1,0 +1,627 @@
+-- Port of acms-io/tests/golden.rs: each test drives a tool with a scripted stroke and
+-- compares the flattened result with a PNG in tests/golden, the same images the Rust build
+-- checks against (copied from ACMS mk3 v0.4.2). When a result differs, it is written next to
+-- the golden image as <name>.actual.png.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::heap::{hp_get, hp_len}
+use self::geom::{Rect, rect}
+use self::color::{rgb, rgba}
+use self::image::{Image, img_free, img_filled, img_equal}
+use self::selection::{mask_from_rect, mask_none}
+use self::pattern::{PATTERN_BAYER2, PATTERN_BAYER4, PATTERN_BAYER8, PATTERN_CHECKER, pattern_of}
+use self::palette::{ramp_between, pal_with_ramp}
+use self::layer::{BLEND_NORMAL, BLEND_MULTIPLY, BLEND_ADD, BLEND_COUNT, SYM_HORIZONTAL, SYM_VERTICAL, SYM_BOTH, SYM_RADIAL, blend_id, slot, layer_id, props_set_image, props_set_visible}
+use self::sprite::{sprite_new, sprite_width, sprite_height, sprite_layers, sprite_siblings, sprite_palette}
+use self::compositor::{compose}
+use self::document::{doc_new, doc_free, doc_sprite, doc_begin, doc_end, doc_undo, doc_history_len, doc_history_name, doc_set_symmetry, doc_set_active_layer, doc_layer_props, tx_set_pixels, tx_add_layer, tx_update_layer, tx_merge_down, tx_flatten, tx_set_selection, tx_set_palette, tx_add_tileset, tx_add_tilemap_layer}
+use self::stroke::{BRUSH_SQUARE, BRUSH_ROUND, Brush, brush_new}
+use self::edit::{edit_brush_from_selection, edit_pattern_from_selection}
+use self::tool::{PointerEvent, BUTTON_PRIMARY, BUTTON_SECONDARY, INK_KIND_SIMPLE, INK_KIND_DITHER, INK_KIND_SHADE, OPT_INK, OPT_DENSITY, OPT_PIXEL_PERFECT, OPT_TILED, OPT_TILE, OPT_SHAPE_FILLED, OPT_FILL_CONTIGUOUS, OPT_GRADIENT_DITHER, pointer_event, opt_set, opt_set_flag, opt_set_pattern}
+use self::editor::{ed_new, ed_add_document, ed_document, ed_document_mut, ed_set_primary, ed_set_secondary, ed_set_brush, ed_options, ed_set_active_tool, ed_pointer_down, ed_pointer_move, ed_pointer_up}
+use self::iofile::{io_read_file, io_write_atomically}
+use self::png::{png_decode, png_encode}
+
+pilot RED = 0xC2293AFF
+pilot BLUE = 0x3B6FE0FF
+pilot YELLOW = 0xF2CE3BFF
+pilot GOLDEN = "tests/golden/"
+
+-- A 32×32 sprite with the pencil selected, red as primary and blue as secondary colour.
+task editor() -> int {
+    pilot ed = ed_new()
+    ed_add_document(ed, doc_new(sprite_new(32, 32)))
+    ed_set_primary(ed, RED)
+    ed_set_secondary(ed, BLUE)
+    give back ed
+}
+
+-- Presses `button` at the first point, drags through the rest, releases at the last; the
+-- path is (x, y) pairs.
+task drag(ed: int, button: int, path: List<int>) -> void {
+    pilot n = path.length()
+    ed_pointer_down(ed, pointer_event(path[0], path[1], button))
+    pilot mut k = 2
+    while k + 1 < n {
+        ed_pointer_move(ed, pointer_event(path[k], path[k + 1], button))
+        k = k + 2
+    }
+    ed_pointer_up(ed, pointer_event(path[n - 2], path[n - 1], button))
+}
+
+task primary(ed: int, path: List<int>) -> void {
+    drag(ed, BUTTON_PRIMARY, path)
+}
+
+task secondary(ed: int, path: List<int>) -> void {
+    drag(ed, BUTTON_SECONDARY, path)
+}
+
+task brush(ed: int, kind: int, size: int) -> void {
+    ed_set_brush(ed, brush_new(kind, size))
+}
+
+task tool(ed: int, id: word) -> void {
+    test_assert("a tool " + id, ed_set_active_tool(ed, id))
+}
+
+task check_image(name: word, actual: Image) -> void {
+    pilot bytes = io_read_file(GOLDEN + name + ".png")
+    test_assert("golden image " + name, bytes.length() > 0)
+    pilot expected = png_decode(bytes)
+    bytes.release()
+    pilot same = img_equal(expected, actual)
+    if not same {
+        pilot out = png_encode(actual)
+        io_write_atomically(GOLDEN + name + ".actual.png", out)
+        out.release()
+        say "`" + name + "` no longer matches its golden image; the result is in " + GOLDEN + name + ".actual.png"
+    }
+    img_free(expected)
+    test_assert(name + " matches its golden image", same)
+}
+
+task check_golden(name: word, ed: int) -> void {
+    pilot flat = compose(doc_sprite(ed_document(ed)), 0)
+    check_image(name, flat)
+    img_free(flat)
+}
+
+task pencil_one_pixel_line_through_far_apart_samples() -> void {
+    pilot ed = editor()
+    primary(ed, [2, 2, 29, 6, 4, 14, 28, 28, 2, 29])
+    check_golden("pencil_line", ed)
+}
+
+task pencil_brush_shapes_and_sizes() -> void {
+    pilot ed = editor()
+    -- A row of single stamps: round 1 to 8.
+    pilot mut x = 2
+    for each size in 1..9 {
+        brush(ed, BRUSH_ROUND, size)
+        primary(ed, [x + size / 2, 6])
+        x = x + size + 1
+    }
+    -- Square stamps with the secondary colour.
+    pilot sizes = [1, 2, 3, 4, 5]
+    pilot xs = [2, 6, 11, 17, 24]
+    for each i in 0..5 {
+        brush(ed, BRUSH_SQUARE, sizes[i])
+        secondary(ed, [xs[i], 15])
+    }
+    -- Thick lines.
+    brush(ed, BRUSH_ROUND, 3)
+    primary(ed, [3, 22, 28, 20])
+    brush(ed, BRUSH_SQUARE, 2)
+    secondary(ed, [3, 27, 16, 30, 28, 26])
+    check_golden("pencil_brushes", ed)
+}
+
+task pencil_replaces_pixels_and_strokes_run_off_the_canvas() -> void {
+    pilot ed = editor()
+    brush(ed, BRUSH_SQUARE, 6)
+    primary(ed, [-4, 8, 36, 8])
+    -- A translucent colour replaces what is there; it does not blend with it.
+    ed_set_primary(ed, rgba(0xF2, 0xCE, 0x3B, 0x80))
+    primary(ed, [16, -3, 16, 35])
+    ed_set_primary(ed, YELLOW)
+    brush(ed, BRUSH_ROUND, 1)
+    primary(ed, [0, 31, 31, 31, 31, 0])
+    check_golden("pencil_replace", ed)
+}
+
+task eraser_cuts_through_a_filled_canvas() -> void {
+    pilot ed = editor()
+    brush(ed, BRUSH_SQUARE, 32)
+    primary(ed, [16, 16])
+    tool(ed, "eraser")
+    brush(ed, BRUSH_ROUND, 5)
+    primary(ed, [4, 4, 27, 27])
+    brush(ed, BRUSH_SQUARE, 3)
+    -- The eraser erases with either button.
+    secondary(ed, [2, 24, 14, 24])
+    brush(ed, BRUSH_ROUND, 1)
+    primary(ed, [26, 5])
+    primary(ed, [28, 5, 28, 9])
+    check_golden("eraser", ed)
+}
+
+task eyedropper_picks_the_colours_later_strokes_use() -> void {
+    pilot ed = editor()
+    brush(ed, BRUSH_SQUARE, 4)
+    primary(ed, [4, 4])
+    secondary(ed, [12, 4])
+    ed_set_primary(ed, YELLOW)
+    ed_set_secondary(ed, YELLOW)
+    -- Pick blue into primary and red into secondary, the other way round from before.
+    tool(ed, "eyedropper")
+    primary(ed, [12, 4])
+    secondary(ed, [4, 4])
+    -- An empty pixel is not picked.
+    primary(ed, [28, 28])
+    tool(ed, "pencil")
+    brush(ed, BRUSH_ROUND, 2)
+    primary(ed, [4, 16, 27, 16])
+    secondary(ed, [4, 24, 27, 24])
+    check_golden("eyedropper", ed)
+}
+
+-- Fills a rectangle of a layer with one colour.
+task fill(d: int, layer: int, r: Rect, color: int) -> void {
+    pilot pixels = img_filled(r.w, r.h, color)
+    doc_begin(d)
+    test_assert("fill", doc_end(d, "Fill", tx_set_pixels(d, layer, 0, r, pixels)) >= 0)
+    img_free(pixels)
+}
+
+task add_layer(d: int, parent: int, group: bool) -> int {
+    pilot index = hp_len(sprite_siblings(doc_sprite(d), parent))
+    doc_begin(d)
+    pilot id = doc_end(d, "Add", tx_add_layer(d, slot(parent, index), "Layer", group))
+    test_assert("a layer", id > 0)
+    give back id
+}
+
+task style(d: int, layer: int, opacity: int, blend: int) -> void {
+    pilot p = doc_layer_props(d, layer)
+    props_set_image(p, opacity, blend, false, false)
+    doc_begin(d)
+    test_assert("style", doc_end(d, "Style", tx_update_layer(d, layer, p)) >= 0)
+}
+
+task hide(d: int, layer: int) -> void {
+    pilot p = doc_layer_props(d, layer)
+    props_set_visible(p, false)
+    doc_begin(d)
+    test_assert("hide", doc_end(d, "Hide", tx_update_layer(d, layer, p)) >= 0)
+}
+
+-- Four vertical stripes (dark, saturated, light, mid grey) with the bottom rows left empty,
+-- under a layer with an opaque band and a half-transparent band that both stick out to the
+-- right of nothing and over the empty rows.
+task blend_scene(mode: int) -> int {
+    pilot d = doc_new(sprite_new(32, 32))
+    pilot stripes = [rgb(30, 40, 90), rgb(200, 60, 60), rgb(240, 220, 120), rgb(128, 128, 128)]
+    for each i in 0..4 { fill(d, 1, rect(i * 8, 0, 8, 24), stripes[i]) }
+    pilot top = add_layer(d, 0, false)
+    fill(d, top, rect(2, 4, 28, 8), rgb(40, 180, 170))
+    fill(d, top, rect(2, 14, 28, 8), rgba(240, 140, 40, 128))
+    fill(d, top, rect(12, 20, 8, 10), rgb(250, 250, 250))
+    style(d, top, 255, mode)
+    give back d
+}
+
+task compositing_each_blend_mode() -> void {
+    for each mode in 0..BLEND_COUNT {
+        pilot d = blend_scene(mode)
+        pilot flat = compose(doc_sprite(d), 0)
+        check_image("blend_" + blend_id(mode), flat)
+        img_free(flat)
+        doc_free(d)
+    }
+}
+
+task compositing_opacity_groups_and_hidden_layers() -> void {
+    pilot d = doc_new(sprite_new(32, 32))
+    -- A dark backdrop with a light frame.
+    fill(d, 1, rect(0, 0, 32, 32), rgb(230, 230, 235))
+    fill(d, 1, rect(2, 2, 28, 28), rgb(40, 44, 60))
+    -- Three squares fading out: opacity 255, 128 and 48.
+    pilot opacities = [255, 128, 48]
+    for each i in 0..3 {
+        pilot layer = add_layer(d, 0, false)
+        fill(d, layer, rect(4 + i * 8, 4, 7, 7), rgb(240, 90, 60))
+        style(d, layer, opacities[i], BLEND_NORMAL)
+    }
+    -- A group: its two layers overlap, the upper one multiplied at 200.
+    pilot group = add_layer(d, 0, true)
+    pilot lower = add_layer(d, group, false)
+    fill(d, lower, rect(4, 14, 14, 7), rgb(90, 200, 120))
+    pilot upper = add_layer(d, group, false)
+    fill(d, upper, rect(10, 16, 14, 7), rgb(120, 140, 250))
+    style(d, upper, 200, BLEND_MULTIPLY)
+    -- A hidden layer inside the visible group must not show.
+    pilot hidden_inside = add_layer(d, group, false)
+    fill(d, hidden_inside, rect(0, 0, 32, 32), rgb(255, 0, 255))
+    hide(d, hidden_inside)
+    -- A hidden group: its visible child must not show either.
+    pilot hidden_group = add_layer(d, 0, true)
+    pilot child = add_layer(d, hidden_group, false)
+    fill(d, child, rect(0, 24, 32, 8), rgb(255, 255, 0))
+    hide(d, hidden_group)
+    -- On top of everything: a translucent bar set to Add, and a layer at opacity 0.
+    pilot glow = add_layer(d, 0, false)
+    fill(d, glow, rect(2, 25, 28, 4), rgba(90, 90, 160, 200))
+    style(d, glow, 255, BLEND_ADD)
+    pilot invisible = add_layer(d, 0, false)
+    fill(d, invisible, rect(0, 0, 32, 32), rgb(0, 255, 0))
+    style(d, invisible, 0, BLEND_NORMAL)
+    pilot flat = compose(doc_sprite(d), 0)
+    check_image("layers_opacity_groups", flat)
+    img_free(flat)
+    doc_free(d)
+}
+
+task merging_down_and_flattening_do_not_change_the_picture() -> void {
+    for each mode in 0..BLEND_COUNT {
+        pilot d = blend_scene(mode)
+        pilot picture = compose(doc_sprite(d), 0)
+        pilot top = layer_id(hp_get(sprite_layers(doc_sprite(d)), 1))
+        doc_begin(d)
+        test_assert("merge", doc_end(d, "Merge", tx_merge_down(d, top)) >= 0)
+        pilot merged = compose(doc_sprite(d), 0)
+        test_assert("merge, " + blend_id(mode), img_equal(merged, picture))
+        img_free(merged)
+        doc_undo(d)
+        doc_begin(d)
+        test_assert("flatten", doc_end(d, "Flatten", tx_flatten(d)) >= 0)
+        pilot flat = compose(doc_sprite(d), 0)
+        test_assert("flatten, " + blend_id(mode), img_equal(flat, picture))
+        img_free(flat)
+        -- Both leave exactly the image the golden test above pins down.
+        check_image("blend_" + blend_id(mode), picture)
+        img_free(picture)
+        doc_free(d)
+    }
+}
+
+task line_rectangle_and_ellipse() -> void {
+    pilot ed = editor()
+    pilot o = ed_options(ed)
+    tool(ed, "line")
+    primary(ed, [1, 1, 30, 5])
+    brush(ed, BRUSH_ROUND, 3)
+    secondary(ed, [2, 9, 29, 7])
+    brush(ed, BRUSH_ROUND, 1)
+    tool(ed, "rectangle")
+    primary(ed, [1, 12, 9, 19])
+    opt_set_flag(o, OPT_SHAPE_FILLED, true)
+    secondary(ed, [12, 12, 19, 19])
+    opt_set_flag(o, OPT_SHAPE_FILLED, false)
+    brush(ed, BRUSH_SQUARE, 2)
+    primary(ed, [22, 12, 30, 19])
+    brush(ed, BRUSH_ROUND, 1)
+    tool(ed, "ellipse")
+    primary(ed, [1, 22, 12, 30])
+    opt_set_flag(o, OPT_SHAPE_FILLED, true)
+    secondary(ed, [15, 22, 21, 30])
+    opt_set_flag(o, OPT_SHAPE_FILLED, false)
+    primary(ed, [24, 23, 30, 29])
+    check_golden("shapes", ed)
+}
+
+task bucket_fill_contiguous_and_global() -> void {
+    pilot ed = editor()
+    -- Two frames and a diagonal that cuts the big one in half.
+    tool(ed, "rectangle")
+    primary(ed, [2, 2, 20, 20])
+    primary(ed, [23, 23, 30, 30])
+    tool(ed, "line")
+    primary(ed, [2, 2, 20, 20])
+    tool(ed, "bucket")
+    secondary(ed, [15, 5])
+    ed_set_primary(ed, YELLOW)
+    primary(ed, [26, 26])
+    -- Every red pixel, wherever it is, becomes yellow.
+    opt_set_flag(ed_options(ed), OPT_FILL_CONTIGUOUS, false)
+    primary(ed, [2, 2])
+    check_golden("bucket", ed)
+}
+
+task gradients_inside_selections() -> void {
+    pilot ed = editor()
+    -- Left half: dithered, left to right.
+    tool(ed, "select_rectangle")
+    primary(ed, [0, 0, 15, 31])
+    tool(ed, "gradient")
+    primary(ed, [0, 0, 15, 0])
+    -- Right half: smooth, top to bottom, the colours the other way round.
+    tool(ed, "select_rectangle")
+    primary(ed, [16, 0, 31, 31])
+    tool(ed, "gradient")
+    opt_set_flag(ed_options(ed), OPT_GRADIENT_DITHER, false)
+    secondary(ed, [16, 0, 16, 31])
+    check_golden("gradient", ed)
+}
+
+task drawing_and_moving_inside_a_lasso_selection() -> void {
+    pilot ed = editor()
+    tool(ed, "lasso")
+    primary(ed, [16, 2, 29, 16, 16, 29, 3, 16])
+    -- A fat scribble across everything only lands inside the diamond.
+    tool(ed, "pencil")
+    brush(ed, BRUSH_ROUND, 9)
+    primary(ed, [0, 6, 31, 12, 0, 20, 31, 26])
+    ed_set_primary(ed, YELLOW)
+    brush(ed, BRUSH_SQUARE, 3)
+    primary(ed, [0, 16, 31, 16])
+    -- Cut a square out of the middle and drag it to the corner.
+    tool(ed, "select_rectangle")
+    primary(ed, [12, 12, 19, 19])
+    tool(ed, "move")
+    primary(ed, [15, 15, 26, 26])
+    check_golden("selection", ed)
+}
+
+-- A hand-drawn wobble: short runs with a step at every joint, the way a mouse moves.
+pilot WOBBLE: List<int> = [2, 2, 3, 2, 3, 3, 5, 3, 5, 4, 6, 4, 6, 6, 9, 6, 9, 7, 10, 7, 10, 9, 14, 9, 14, 10, 20, 12, 20, 13, 28, 13]
+
+task wobble(dx: int, dy: int) -> List<int> {
+    pilot mut out: List<int> = []
+    pilot mut k = 0
+    while k + 1 < WOBBLE.length() {
+        out.push(WOBBLE[k] + dx)
+        out.push(WOBBLE[k + 1] + dy)
+        k = k + 2
+    }
+    give back out
+}
+
+task select(ed: int, r: Rect) -> void {
+    pilot d = ed_document_mut(ed)
+    pilot s = doc_sprite(d)
+    doc_begin(d)
+    test_assert("select", doc_end(d, "Select", tx_set_selection(d, mask_from_rect(sprite_width(s), sprite_height(s), r))) >= 0)
+}
+
+task deselect(ed: int) -> void {
+    pilot d = ed_document_mut(ed)
+    doc_begin(d)
+    test_assert("deselect", doc_end(d, "Deselect", tx_set_selection(d, mask_none())) >= 0)
+}
+
+task set_symmetry(ed: int, kind: int, count: int) -> void {
+    doc_set_symmetry(ed_document_mut(ed), kind, count)
+}
+
+task pixel_perfect_removes_the_corners_of_a_freehand_line() -> void {
+    pilot ed = editor()
+    -- The same line twice: as drawn above, filtered below.
+    primary(ed, wobble(0, 0))
+    opt_set_flag(ed_options(ed), OPT_PIXEL_PERFECT, true)
+    secondary(ed, wobble(0, 15))
+    check_golden("pixel_perfect", ed)
+}
+
+task symmetry_case(name: word, kind: int, count: int) -> void {
+    pilot ed = editor()
+    set_symmetry(ed, kind, count)
+    -- A freehand curve, a thick dot, and a shape.
+    primary(ed, [3, 4, 8, 3, 12, 6, 13, 11])
+    brush(ed, BRUSH_ROUND, 3)
+    secondary(ed, [5, 10])
+    brush(ed, BRUSH_ROUND, 1)
+    tool(ed, "rectangle")
+    secondary(ed, [9, 12, 12, 14])
+    check_golden(name, ed)
+}
+
+task symmetry_modes() -> void {
+    symmetry_case("symmetry_horizontal", SYM_HORIZONTAL, 2)
+    symmetry_case("symmetry_vertical", SYM_VERTICAL, 2)
+    symmetry_case("symmetry_both", SYM_BOTH, 2)
+    symmetry_case("symmetry_radial_4", SYM_RADIAL, 4)
+    symmetry_case("symmetry_radial_6", SYM_RADIAL, 6)
+}
+
+task brush_from_selection(ed: int) -> void {
+    select(ed, rect(1, 1, 5, 5))
+    pilot b = edit_brush_from_selection(doc_sprite(ed_document(ed)), 1, 0)
+    test_assert("a brush", b.kind >= 0)
+    ed_set_brush(ed, b)
+    deselect(ed)
+}
+
+task custom_brush_made_from_the_selection() -> void {
+    pilot ed = editor()
+    pilot o = ed_options(ed)
+    -- A little flower to pick up.
+    primary(ed, [3, 2])
+    primary(ed, [2, 3, 4, 3])
+    primary(ed, [3, 4])
+    ed_set_primary(ed, YELLOW)
+    primary(ed, [3, 3])
+    brush_from_selection(ed)
+    -- Single stamps keep the flower's own colours, whatever the pencil's colour is.
+    ed_set_primary(ed, BLUE)
+    pilot xs = [10, 15, 20, 25]
+    for each i in 0..4 { primary(ed, [xs[i], 4]) }
+    -- Dragged, it smears; with the dither ink only its shape is used.
+    primary(ed, [4, 12, 26, 14])
+    opt_set(o, OPT_INK, INK_KIND_DITHER)
+    opt_set_pattern(o, pattern_of(PATTERN_CHECKER))
+    ed_set_secondary(ed, YELLOW)
+    primary(ed, [4, 21, 26, 19])
+    ed_set_secondary(ed, BLUE)
+    -- And the eraser cuts its shape out of what is there.
+    opt_set(o, OPT_INK, INK_KIND_SIMPLE)
+    brush(ed, BRUSH_SQUARE, 6)
+    primary(ed, [4, 27, 27, 27])
+    brush_from_selection(ed)
+    tool(ed, "eraser")
+    pilot ex = [6, 13, 20, 27]
+    for each i in 0..4 { primary(ed, [ex[i], 27]) }
+    check_golden("custom_brush", ed)
+}
+
+task dither_ink_patterns_and_densities() -> void {
+    pilot ed = editor()
+    pilot o = ed_options(ed)
+    opt_set(o, OPT_INK, INK_KIND_DITHER)
+    brush(ed, BRUSH_SQUARE, 4)
+    -- One row per Bayer matrix, the density rising from left to right.
+    pilot patterns = [PATTERN_BAYER2, PATTERN_BAYER4, PATTERN_BAYER8]
+    pilot ys = [2, 7, 12]
+    pilot densities = [0, 13, 25, 38, 50, 63, 75, 100]
+    for each row in 0..3 {
+        opt_set_pattern(o, pattern_of(patterns[row]))
+        for each step in 0..8 {
+            opt_set(o, OPT_DENSITY, densities[step])
+            primary(ed, [2 + 4 * step, ys[row]])
+        }
+    }
+    opt_set(o, OPT_DENSITY, 50)
+    opt_set_pattern(o, pattern_of(PATTERN_CHECKER))
+    primary(ed, [2, 17, 14, 17])
+    -- The other button swaps the two colours.
+    secondary(ed, [18, 17, 30, 17])
+    -- A custom pattern: a 3×3 tile with a diagonal, picked up from the canvas.
+    opt_set(o, OPT_INK, INK_KIND_SIMPLE)
+    brush(ed, BRUSH_ROUND, 1)
+    primary(ed, [0, 29, 2, 31])
+    select(ed, rect(0, 29, 3, 3))
+    pilot p = edit_pattern_from_selection(doc_sprite(ed_document(ed)), 1, 0)
+    test_assert("a pattern", p.kind >= 0)
+    opt_set_pattern(o, p)
+    deselect(ed)
+    opt_set(o, OPT_INK, INK_KIND_DITHER)
+    brush(ed, BRUSH_SQUARE, 6)
+    primary(ed, [8, 24, 28, 24])
+    -- A filled shape takes the pattern too.
+    opt_set_pattern(o, pattern_of(PATTERN_BAYER4))
+    opt_set(o, OPT_DENSITY, 25)
+    opt_set_flag(o, OPT_SHAPE_FILLED, true)
+    brush(ed, BRUSH_ROUND, 1)
+    tool(ed, "ellipse")
+    primary(ed, [8, 28, 28, 31])
+    check_golden("dither_ink", ed)
+}
+
+task shade_ink_steps_along_a_ramp() -> void {
+    pilot ed = editor()
+    pilot ramp = ramp_between(rgb(40, 20, 60), rgb(250, 230, 160), 6)
+    pilot d = ed_document_mut(ed)
+    pilot with_ramp = pal_with_ramp(sprite_palette(doc_sprite(d)), ramp)
+    test_assert("six different colours make a ramp", with_ramp > 0)
+    doc_begin(d)
+    test_assert("palette", doc_end(d, "Palette", tx_set_palette(d, with_ramp)) >= 0)
+    -- Five bands in the ramp's colours, and one in a colour that is in no ramp.
+    brush(ed, BRUSH_SQUARE, 4)
+    for each band in 0..5 {
+        ed_set_primary(ed, hp_get(ramp, band))
+        pilot y = 2 + 5 * band
+        primary(ed, [2, y, 29, y])
+    }
+    ed_set_primary(ed, BLUE)
+    primary(ed, [2, 28, 29, 28])
+    -- Shading down the left lightens every band by one step, down the right darkens it; in
+    -- the middle a stroke that crosses itself still only moves each pixel once.
+    opt_set(ed_options(ed), OPT_INK, INK_KIND_SHADE)
+    brush(ed, BRUSH_ROUND, 5)
+    primary(ed, [6, 0, 6, 31])
+    secondary(ed, [26, 0, 26, 31])
+    brush(ed, BRUSH_ROUND, 3)
+    primary(ed, [13, 1, 19, 30, 19, 1, 13, 30])
+    check_golden("shade_ink", ed)
+}
+
+task tiled_strokes_wrap_around() -> void {
+    pilot ed = editor()
+    opt_set_flag(ed_options(ed), OPT_TILED, true)
+    brush(ed, BRUSH_ROUND, 5)
+    -- Off the right edge and back in on the left; a blob on a corner; a shape over the top.
+    primary(ed, [24, 8, 40, 14])
+    secondary(ed, [0, 0])
+    brush(ed, BRUSH_ROUND, 1)
+    tool(ed, "ellipse")
+    primary(ed, [10, 26, 22, 38])
+    tool(ed, "line")
+    ed_set_primary(ed, YELLOW)
+    primary(ed, [-6, 20, 12, 22])
+    check_golden("tiled", ed)
+}
+
+-- The "done when" of Phase 4, as a picture.
+task symmetry_pixel_perfect_and_dither_in_one_stroke() -> void {
+    pilot ed = editor()
+    pilot o = ed_options(ed)
+    set_symmetry(ed, SYM_BOTH, 2)
+    opt_set_flag(o, OPT_PIXEL_PERFECT, true)
+    opt_set(o, OPT_INK, INK_KIND_DITHER)
+    opt_set_pattern(o, pattern_of(PATTERN_CHECKER))
+    pilot all = wobble(0, 0)
+    pilot mut path: List<int> = []
+    pilot mut k = 0
+    while k + 1 < all.length() {
+        if all[k] < 15 and all[k + 1] < 15 {
+            path.push(all[k])
+            path.push(all[k + 1])
+        }
+        k = k + 2
+    }
+    primary(ed, path)
+    pilot d = ed_document(ed)
+    test_assert_int("one step", doc_history_len(d), 1)
+    test_assert_word("a pencil step", doc_history_name(d, 0), "Pencil")
+    check_golden("symmetry_pixel_perfect_dither", ed)
+}
+
+task tile_stamp_and_auto_mode() -> void {
+    pilot ed = editor()
+    pilot d = ed_document_mut(ed)
+    doc_begin(d)
+    pilot mut r = tx_add_tileset(d, "Tiles", 8, 8)
+    if r >= 0 { r = tx_add_tilemap_layer(d, slot(0, 1), "Map", r) }
+    pilot map = doc_end(d, "Tilemap", r)
+    test_assert("a tilemap", map > 0)
+    doc_set_active_layer(d, map)
+    -- Auto mode: a cross drawn in the first cell becomes tile 1.
+    brush(ed, BRUSH_ROUND, 2)
+    primary(ed, [1, 1, 6, 6])
+    secondary(ed, [1, 6, 6, 1])
+    -- The stamp places it along two drags.
+    tool(ed, "tile_stamp")
+    opt_set(ed_options(ed), OPT_TILE, 1)
+    primary(ed, [12, 4, 28, 4])
+    primary(ed, [4, 20, 28, 28])
+    -- A dot drawn on one of them shows on all of them.
+    tool(ed, "pencil")
+    ed_set_primary(ed, YELLOW)
+    primary(ed, [19, 27])
+    -- The other button of the stamp takes a tile away.
+    tool(ed, "tile_stamp")
+    secondary(ed, [12, 4])
+    check_golden("tiles", ed)
+}
+
+task main() {
+    pencil_one_pixel_line_through_far_apart_samples()
+    pencil_brush_shapes_and_sizes()
+    pencil_replaces_pixels_and_strokes_run_off_the_canvas()
+    eraser_cuts_through_a_filled_canvas()
+    eyedropper_picks_the_colours_later_strokes_use()
+    compositing_each_blend_mode()
+    compositing_opacity_groups_and_hidden_layers()
+    merging_down_and_flattening_do_not_change_the_picture()
+    line_rectangle_and_ellipse()
+    bucket_fill_contiguous_and_global()
+    gradients_inside_selections()
+    drawing_and_moving_inside_a_lasso_selection()
+    pixel_perfect_removes_the_corners_of_a_freehand_line()
+    symmetry_modes()
+    custom_brush_made_from_the_selection()
+    dither_ink_patterns_and_densities()
+    shade_ink_steps_along_a_ramp()
+    tiled_strokes_wrap_around()
+    symmetry_pixel_perfect_and_dither_in_one_stroke()
+    tile_stamp_and_auto_mode()
+}
