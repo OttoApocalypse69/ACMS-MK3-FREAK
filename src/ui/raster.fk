@@ -1,0 +1,306 @@
+-- acms::raster: paints the tessellated primitives into a frame, pixel for pixel as the Rust
+-- build shows them.
+--
+-- The model was checked against the Rust app under Xvfb (tools/rust-harness): egui-wgpu's
+-- fs_main_gamma_framebuffer (vertex colour times texture, plus interleaved-gradient-noise
+-- dithering), the top-left fill rule of Vulkan rasterizers, pixel-centre sampling, and
+-- llvmpipe blending, which works on 8-bit values:
+--   q(x) = floor(x * 255 + 0.5),  rgb = s + mul(d, 255 - sa),  a = mul(s, 255 - d) + d,
+--   mul(a, b) = (t + (t >> 8)) >> 8 with t = a * b + 128.
+-- Frames and textures hold packed 0xRRGGBBAA ints (premultiplied).
+use std::math
+use self::fmath::{f32r, fround}
+use self::mesh::{ms_x, ms_y, ms_u, ms_v, ms_c, ms_i, pr_count, pr_x0, pr_y0, pr_x1, pr_y1, pr_tex, pr_v0, pr_i0, pr_index_end}
+
+-- Textures: id, size, filter and where their pixels start in rt_px.
+pilot mut rt_id: List<int> = [0]
+pilot mut rt_w: List<int> = [0]
+pilot mut rt_h: List<int> = [0]
+pilot mut rt_linear: List<bool> = [false]
+pilot mut rt_off: List<int> = [0]
+pilot mut rt_px: List<int> = [0]
+pilot mut rt_ready = false
+
+-- The frame.
+pilot mut fb_w = 0
+pilot mut fb_h = 0
+pilot mut fb: List<int> = [0]
+
+task rt_init() -> void {
+    if rt_ready { give back }
+    rt_id.clear()
+    rt_w.clear()
+    rt_h.clear()
+    rt_linear.clear()
+    rt_off.clear()
+    rt_px.clear()
+    rt_ready = true
+}
+
+task rt_find(id: int) -> int {
+    rt_init()
+    for each k in 0..rt_id.length() {
+        if rt_id[k] == id { give back k }
+    }
+    give back -1
+}
+
+-- Creates (or replaces) texture `id`, filled with transparent pixels; returns its slot.
+task rt_texture(id: int, w: int, h: int, linear: bool) -> int {
+    rt_init()
+    pilot mut k = rt_find(id)
+    if k < 0 {
+        rt_id.push(id)
+        rt_w.push(0)
+        rt_h.push(0)
+        rt_linear.push(linear)
+        rt_off.push(0)
+        k = rt_id.length() - 1
+    }
+    rt_w[k] = w
+    rt_h[k] = h
+    rt_linear[k] = linear
+    rt_off[k] = rt_px.length()
+    for each i in 0..w * h { rt_px.push(0) }
+    give back k
+}
+
+task rt_set(k: int, x: int, y: int, c: int) -> void {
+    rt_px[rt_off[k] + y * rt_w[k] + x] = c
+}
+
+task fb_clear(w: int, h: int, c: int) -> void {
+    fb_w = w
+    fb_h = h
+    fb.clear()
+    for each i in 0..w * h { fb.push(c) }
+}
+
+task fb_get(x: int, y: int) -> int {
+    give back fb[y * fb_w + x]
+}
+
+-- Sampled texel channels, 0..1 (no tuples in V3.5).
+pilot mut sr = 0.0
+pilot mut sg = 0.0
+pilot mut sb = 0.0
+pilot mut sa = 0.0
+
+task texel(k: int, x0: int, y0: int) -> int {
+    pilot w = rt_w[k]
+    pilot h = rt_h[k]
+    pilot mut x = x0
+    pilot mut y = y0
+    if x < 0 { x = 0 }
+    if y < 0 { y = 0 }
+    if x > w - 1 { x = w - 1 }
+    if y > h - 1 { y = h - 1 }
+    give back rt_px[rt_off[k] + y * w + x]
+}
+
+task sample(k: int, u: num, v: num) -> void {
+    pilot w = rt_w[k]
+    pilot h = rt_h[k]
+    if not rt_linear[k] {
+        pilot c = texel(k, math::floor(u * w.to_num()).to_int(), math::floor(v * h.to_num()).to_int())
+        sr = ((c >> 24) & 255).to_num() / 255.0
+        sg = ((c >> 16) & 255).to_num() / 255.0
+        sb = ((c >> 8) & 255).to_num() / 255.0
+        sa = (c & 255).to_num() / 255.0
+        give back
+    }
+    pilot px = u * w.to_num() - 0.5
+    pilot py = v * h.to_num() - 0.5
+    pilot flx = math::floor(px)
+    pilot fly = math::floor(py)
+    pilot fx = px - flx
+    pilot fy = py - fly
+    pilot x0 = flx.to_int()
+    pilot y0 = fly.to_int()
+    pilot a = texel(k, x0, y0)
+    pilot b = texel(k, x0 + 1, y0)
+    pilot c = texel(k, x0, y0 + 1)
+    pilot d = texel(k, x0 + 1, y0 + 1)
+    if a == b and a == c and a == d {
+        sr = ((a >> 24) & 255).to_num() / 255.0
+        sg = ((a >> 16) & 255).to_num() / 255.0
+        sb = ((a >> 8) & 255).to_num() / 255.0
+        sa = (a & 255).to_num() / 255.0
+        give back
+    }
+    sr = bilerp((a >> 24) & 255, (b >> 24) & 255, (c >> 24) & 255, (d >> 24) & 255, fx, fy)
+    sg = bilerp((a >> 16) & 255, (b >> 16) & 255, (c >> 16) & 255, (d >> 16) & 255, fx, fy)
+    sb = bilerp((a >> 8) & 255, (b >> 8) & 255, (c >> 8) & 255, (d >> 8) & 255, fx, fy)
+    sa = bilerp(a & 255, b & 255, c & 255, d & 255, fx, fy)
+}
+
+task bilerp(a: int, b: int, c: int, d: int, fx: num, fy: num) -> num {
+    pilot fa = a.to_num() / 255.0
+    pilot fb_ = b.to_num() / 255.0
+    pilot fc = c.to_num() / 255.0
+    pilot fd = d.to_num() / 255.0
+    pilot top = fa + (fb_ - fa) * fx
+    pilot bottom = fc + (fd - fc) * fx
+    give back top + (bottom - top) * fy
+}
+
+-- egui's interleaved_gradient_noise at a pixel centre.
+-- The shader works in f32, so the constants are f32 too.
+task ign(x: num, y: num) -> num {
+    pilot f = f32r(f32r(f32r(0.06711056) * x) + f32r(f32r(0.00583715) * y))
+    pilot g = f32r(f32r(52.9829189) * (f - math::floor(f)))
+    give back g - math::floor(g)
+}
+
+task q8(x: num) -> int {
+    if x <= 0.0 { give back 0 }
+    if x >= 1.0 { give back 255 }
+    give back math::floor(x * 255.0 + 0.5).to_int()
+}
+
+task mul8(a: int, b: int) -> int {
+    pilot t = a * b + 128
+    give back (t + (t >> 8)) >> 8
+}
+
+-- Top-left rule: an edge's pixels on the edge itself belong to the triangle when the
+-- inside lies to its right (gx > 0) or, for a flat edge, below it.
+task edge_owns(w: num, gx: num, gy: num) -> bool {
+    if w > 0.0 { give back true }
+    if w < 0.0 { give back false }
+    give back gx > 0.0 or (gx == 0.0 and gy > 0.0)
+}
+
+-- Paints every primitive into fb (ppp = physical pixels per point).
+task rasterize(ppp: num) -> void {
+    for each p in 0..pr_count {
+        pilot k = rt_find(pr_tex[p])
+        if k >= 0 {
+            raster_primitive(p, k, ppp)
+        }
+    }
+}
+
+task clamp_int(v: int, lo: int, hi: int) -> int {
+    if v < lo { give back lo }
+    if v > hi { give back hi }
+    give back v
+}
+
+task raster_primitive(p: int, k: int, ppp: num) -> void {
+    pilot cx0 = clamp_int(fround(f32r(pr_x0[p] * ppp)).to_int(), 0, fb_w)
+    pilot cy0 = clamp_int(fround(f32r(pr_y0[p] * ppp)).to_int(), 0, fb_h)
+    pilot cx1 = clamp_int(fround(f32r(pr_x1[p] * ppp)).to_int(), cx0, fb_w)
+    pilot cy1 = clamp_int(fround(f32r(pr_y1[p] * ppp)).to_int(), cy0, fb_h)
+    if cx0 >= cx1 or cy0 >= cy1 { give back }
+    pilot v0 = pr_v0[p]
+    pilot i_end = pr_index_end(p)
+    pilot mut t = pr_i0[p]
+    while t + 2 < i_end {
+        raster_triangle(v0 + ms_i[t], v0 + ms_i[t + 1], v0 + ms_i[t + 2], k, ppp, cx0, cy0, cx1, cy1)
+        t = t + 3
+    }
+}
+
+task raster_triangle(a: int, b: int, c: int, k: int, ppp: num, cx0: int, cy0: int, cx1: int, cy1: int) -> void {
+    pilot ax = f32r(ms_x[a] * ppp)
+    pilot ay = f32r(ms_y[a] * ppp)
+    pilot bx = f32r(ms_x[b] * ppp)
+    pilot by = f32r(ms_y[b] * ppp)
+    pilot qx = f32r(ms_x[c] * ppp)
+    pilot qy = f32r(ms_y[c] * ppp)
+    pilot area = (bx - ax) * (qy - ay) - (by - ay) * (qx - ax)
+    if area == 0.0 { give back }
+    pilot mut sgn = 1.0
+    if area < 0.0 { sgn = -1.0 }
+    pilot mut minx = math::floor(fmin3(ax, bx, qx)).to_int()
+    pilot mut maxx = math::ceil(fmax3(ax, bx, qx)).to_int()
+    pilot mut miny = math::floor(fmin3(ay, by, qy)).to_int()
+    pilot mut maxy = math::ceil(fmax3(ay, by, qy)).to_int()
+    if minx < cx0 { minx = cx0 }
+    if maxx > cx1 { maxx = cx1 }
+    if miny < cy0 { miny = cy0 }
+    if maxy > cy1 { maxy = cy1 }
+    if minx >= maxx or miny >= maxy { give back }
+
+    pilot ca = ms_c[a]
+    pilot cb = ms_c[b]
+    pilot cc = ms_c[c]
+    pilot ar = ((ca >> 24) & 255).to_num() / 255.0
+    pilot ag = ((ca >> 16) & 255).to_num() / 255.0
+    pilot ab = ((ca >> 8) & 255).to_num() / 255.0
+    pilot aa = (ca & 255).to_num() / 255.0
+    pilot br = ((cb >> 24) & 255).to_num() / 255.0
+    pilot bg = ((cb >> 16) & 255).to_num() / 255.0
+    pilot bb = ((cb >> 8) & 255).to_num() / 255.0
+    pilot ba = (cb & 255).to_num() / 255.0
+    pilot cr = ((cc >> 24) & 255).to_num() / 255.0
+    pilot cg = ((cc >> 16) & 255).to_num() / 255.0
+    pilot cbb = ((cc >> 8) & 255).to_num() / 255.0
+    pilot cca = (cc & 255).to_num() / 255.0
+    pilot au = ms_u[a]
+    pilot av = ms_v[a]
+    pilot bu = ms_u[b]
+    pilot bv = ms_v[b]
+    pilot cu = ms_u[c]
+    pilot cv = ms_v[c]
+    pilot same_uv = au == bu and au == cu and av == bv and av == cv
+
+    -- Edge gradients (d w / d x, d w / d y), signed so the inside is positive.
+    pilot g0x = sgn * (0.0 - (qy - by))
+    pilot g0y = sgn * (qx - bx)
+    pilot g1x = sgn * (0.0 - (ay - qy))
+    pilot g1y = sgn * (ax - qx)
+    pilot g2x = sgn * (0.0 - (by - ay))
+    pilot g2y = sgn * (bx - ax)
+
+    for each py in miny..maxy {
+        pilot sy = py.to_num() + 0.5
+        for each px in minx..maxx {
+            pilot sx = px.to_num() + 0.5
+            pilot w0 = sgn * ((qx - bx) * (sy - by) - (qy - by) * (sx - bx))
+            pilot w1 = sgn * ((ax - qx) * (sy - qy) - (ay - qy) * (sx - qx))
+            pilot w2 = sgn * ((bx - ax) * (sy - ay) - (by - ay) * (sx - ax))
+            if edge_owns(w0, g0x, g0y) and edge_owns(w1, g1x, g1y) and edge_owns(w2, g2x, g2y) {
+                pilot s = w0 + w1 + w2
+                pilot l0 = w0 / s
+                pilot l1 = w1 / s
+                pilot l2 = w2 / s
+                if same_uv { sample(k, au, av) } else { sample(k, l0 * au + l1 * bu + l2 * cu, l0 * av + l1 * bv + l2 * cv) }
+                pilot n = (ign(sx, sy) - 0.5) * 0.95 / 255.0
+                pilot rr = (l0 * ar + l1 * br + l2 * cr) * sr + n
+                pilot gg = (l0 * ag + l1 * bg + l2 * cg) * sg + n
+                pilot bbv = (l0 * ab + l1 * bb + l2 * cbb) * sb + n
+                pilot alpha = (l0 * aa + l1 * ba + l2 * cca) * sa
+                pilot s_a = q8(alpha)
+                pilot at = py * fb_w + px
+                pilot d = fb[at]
+                pilot inv = 255 - s_a
+                pilot mut o_r = q8(rr) + mul8((d >> 24) & 255, inv)
+                pilot mut og = q8(gg) + mul8((d >> 16) & 255, inv)
+                pilot mut ob = q8(bbv) + mul8((d >> 8) & 255, inv)
+                pilot da = d & 255
+                pilot mut oa = mul8(s_a, 255 - da) + da
+                if o_r > 255 { o_r = 255 }
+                if og > 255 { og = 255 }
+                if ob > 255 { ob = 255 }
+                if oa > 255 { oa = 255 }
+                fb[at] = (o_r << 24) | (og << 16) | (ob << 8) | oa
+            }
+        }
+    }
+}
+
+task fmin3(a: num, b: num, c: num) -> num {
+    pilot mut m = a
+    if b < m { m = b }
+    if c < m { m = c }
+    give back m
+}
+
+task fmax3(a: num, b: num, c: num) -> num {
+    pilot mut m = a
+    if b > m { m = b }
+    if c > m { m = c }
+    give back m
+}
