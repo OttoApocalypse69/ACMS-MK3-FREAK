@@ -1,0 +1,1076 @@
+-- acms::ui: egui's Ui, Layout, Placer and Painter (egui 0.36.2 ui.rs, layout.rs, placer.rs,
+-- painter.rs), without closures.
+--
+-- Where egui takes `|ui| { ... }`, the FREAK port has a begin call that gives back the child
+-- Ui and an end call that finishes it in its parent:
+--
+--     pilot h = ui_horizontal_begin(ui)
+--     ... widgets on h ...
+--     ui_scope_end(ui, h)
+--
+-- Uis are shapes, so they are references: a child holds its own Layout, rects and Painter
+-- values, and shares its parent's Style until it changes it (ui_style_mut copies first).
+-- The ancestors of the Ui being built sit in ui_stk (a Ui's `depth` is its place there), so
+-- code that walks egui's UiStack walks ui_stk.
+use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fround, gamma_multiply}
+use self::emath::{ERect, ALIGN_MIN, ALIGN_CENTER, ALIGN_MAX, rect, rect_from_min_size, rect_nothing, rect_copy, width, height, midpoint, rect_from_center_size, expand, expand2, shrink, translate, intersects, contains, union, intersect, extend_with_x, extend_with_y, is_negative, round_ui, rect_round_ui, align_size_within_rect, emax, emin, inf, is_nan, at_least, at_most}
+use self::style::{Style, WV, style_clone, style_egui_default, TS_BODY, TS_BUTTON, WRAP_EXTEND, WRAP_WRAP, WRAP_TRUNCATE, ts_size, ts_family, text_color, PLACEHOLDER, TRANSPARENT}
+use self::context::{id_new, id_with, id_with_word, layer, layer_background, en_add, en_set, wr_insert, screen_rect, in_ppp, in_has_pointer, in_px, in_py, in_down, ix_top_layer, ix_has_hover_click, ix_hover_click, ix_has_active, ix_active, ix_has_clicked, ix_clicked, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG}
+use self::shapes::{sh_d, sh_begin, sh_num, sh_int, sh_end, sh_rect, sh_seg, sh_circle, SH_TEXT, SH_PATH, SH_MESH, SK_INSIDE, SK_MIDDLE, SK_OUTSIDE}
+use self::text::{gl_rows, gl_row, rw_get, gl_get, R_X, R_Y, R_MB, R_GVR0, R_GVR1, R_MV0, R_MNV, R_MI0, R_MNI, L_RECT, L_ISX, L_ISY}
+
+-- Direction.
+pilot DIR_LEFT_TO_RIGHT = 0
+pilot DIR_RIGHT_TO_LEFT = 1
+pilot DIR_TOP_DOWN = 2
+pilot DIR_BOTTOM_UP = 3
+
+-- UiKind (the ones the port asks about).
+pilot UK_NONE = 0
+pilot UK_ROOT = 1
+pilot UK_FRAME = 2
+pilot UK_TOP_PANEL = 3
+pilot UK_BOTTOM_PANEL = 4
+pilot UK_LEFT_PANEL = 5
+pilot UK_RIGHT_PANEL = 6
+pilot UK_CENTRAL_PANEL = 7
+pilot UK_MENU = 8
+pilot UK_POPUP = 9
+pilot UK_TOOLTIP = 10
+pilot UK_SCROLL_AREA = 11
+pilot UK_WINDOW = 12
+pilot UK_MODAL = 13
+pilot UK_GRID = 14
+
+-- MenuConfig tag on a stack entry: none, a menu bar, a menu.
+pilot MENU_TAG_NONE = 0
+pilot MENU_TAG_BAR = 1
+pilot MENU_TAG_MENU = 2
+
+shape Layout {
+    main_dir: int
+    main_wrap: bool
+    main_align: int
+    main_justify: bool
+    cross_align: int
+    cross_justify: bool
+}
+
+task layout_left_to_right(valign: int) -> Layout {
+    give back Layout { main_dir: DIR_LEFT_TO_RIGHT, main_wrap: false, main_align: ALIGN_CENTER, main_justify: false, cross_align: valign, cross_justify: false }
+}
+
+task layout_right_to_left(valign: int) -> Layout {
+    give back Layout { main_dir: DIR_RIGHT_TO_LEFT, main_wrap: false, main_align: ALIGN_CENTER, main_justify: false, cross_align: valign, cross_justify: false }
+}
+
+task layout_top_down(halign: int) -> Layout {
+    give back Layout { main_dir: DIR_TOP_DOWN, main_wrap: false, main_align: ALIGN_CENTER, main_justify: false, cross_align: halign, cross_justify: false }
+}
+
+task layout_top_down_justified(halign: int) -> Layout {
+    give back Layout { main_dir: DIR_TOP_DOWN, main_wrap: false, main_align: ALIGN_CENTER, main_justify: false, cross_align: halign, cross_justify: true }
+}
+
+task layout_bottom_up(halign: int) -> Layout {
+    give back Layout { main_dir: DIR_BOTTOM_UP, main_wrap: false, main_align: ALIGN_CENTER, main_justify: false, cross_align: halign, cross_justify: false }
+}
+
+task layout_centered_and_justified(dir: int) -> Layout {
+    give back Layout { main_dir: dir, main_wrap: false, main_align: ALIGN_CENTER, main_justify: true, cross_align: ALIGN_CENTER, cross_justify: true }
+}
+
+task layout_copy(l: Layout) -> Layout {
+    give back Layout { main_dir: l.main_dir, main_wrap: l.main_wrap, main_align: l.main_align, main_justify: l.main_justify, cross_align: l.cross_align, cross_justify: l.cross_justify }
+}
+
+task layout_with_main_wrap(l: Layout, v: bool) -> Layout {
+    pilot c = layout_copy(l)
+    c.main_wrap = v
+    give back c
+}
+
+task layout_with_cross_align(l: Layout, v: int) -> Layout {
+    pilot c = layout_copy(l)
+    c.cross_align = v
+    give back c
+}
+
+task layout_with_cross_justify(l: Layout, v: bool) -> Layout {
+    pilot c = layout_copy(l)
+    c.cross_justify = v
+    give back c
+}
+
+task layout_with_main_align(l: Layout, v: int) -> Layout {
+    pilot c = layout_copy(l)
+    c.main_align = v
+    give back c
+}
+
+task layout_with_main_justify(l: Layout, v: bool) -> Layout {
+    pilot c = layout_copy(l)
+    c.main_justify = v
+    give back c
+}
+
+task is_horizontal(l: Layout) -> bool {
+    give back l.main_dir == DIR_LEFT_TO_RIGHT or l.main_dir == DIR_RIGHT_TO_LEFT
+}
+
+task is_vertical(l: Layout) -> bool {
+    give back not is_horizontal(l)
+}
+
+task prefer_right_to_left(l: Layout) -> bool {
+    give back l.main_dir == DIR_RIGHT_TO_LEFT or (is_vertical(l) and l.cross_align == ALIGN_MAX)
+}
+
+task horizontal_placement(l: Layout) -> int {
+    if l.main_dir == DIR_LEFT_TO_RIGHT { give back ALIGN_MIN }
+    if l.main_dir == DIR_RIGHT_TO_LEFT { give back ALIGN_MAX }
+    give back l.cross_align
+}
+
+task horizontal_align(l: Layout) -> int {
+    if is_horizontal(l) { give back l.main_align }
+    give back l.cross_align
+}
+
+task vertical_align(l: Layout) -> int {
+    if is_vertical(l) { give back l.main_align }
+    give back l.cross_align
+}
+
+task horizontal_justify(l: Layout) -> bool {
+    if is_horizontal(l) { give back l.main_justify }
+    give back l.cross_justify
+}
+
+task vertical_justify(l: Layout) -> bool {
+    if is_vertical(l) { give back l.main_justify }
+    give back l.cross_justify
+}
+
+-- Layout::align_size_within_rect.
+task layout_align_size(l: Layout, w: num, h: num, outer: ERect) -> ERect {
+    give back rect_round_ui(align_size_within_rect(horizontal_align(l), vertical_align(l), w, h, outer))
+}
+
+-- ---------------------------------------------------------------------------
+-- Painter.
+
+shape Painter {
+    layer: int
+    clip: ERect
+    opacity: num
+    invisible: bool
+}
+
+task painter_with_clip(p: Painter, clip: ERect) -> Painter {
+    give back Painter { layer: p.layer, clip: clip, opacity: p.opacity, invisible: p.invisible }
+}
+
+task painter_copy(p: Painter) -> Painter {
+    give back Painter { layer: p.layer, clip: p.clip, opacity: p.opacity, invisible: p.invisible }
+}
+
+task painter_is_visible(p: Painter) -> bool {
+    give back not p.invisible
+}
+
+-- Colours go through the painter's opacity (epaint::multiply_opacity).
+task pc(p: Painter, c: int) -> int {
+    if p.opacity < 1.0 { give back gamma_multiply(c, p.opacity) }
+    give back c
+}
+
+task painter_skip(p: Painter) -> bool {
+    give back p.invisible or p.opacity == 0.0
+}
+
+-- Painter::add(Shape::Noop): a place to set a shape into later.
+task painter_noop(p: Painter) -> int {
+    give back en_add(p.layer, -1)
+}
+
+-- RectShape::new(rect, corner_radius, fill, stroke, kind); `at` = -1 adds, else sets.
+task painter_rect_at(p: Painter, at: int, r: ERect, nw: int, ne: int, sw: int, se: int, fill: int, sw_: num, sc: int, kind: int) -> int {
+    if painter_skip(p) {
+        if at >= 0 { give back at }
+        give back en_add(p.layer, -1)
+    }
+    pilot start = sh_d.length()
+    sh_rect(p.clip.x0, p.clip.y0, p.clip.x1, p.clip.y1, r.x0, r.y0, r.x1, r.y1, nw, ne, sw, se, pc(p, fill), sw_, pc(p, sc), kind)
+    if at >= 0 {
+        en_set(at, start)
+        give back at
+    }
+    give back en_add(p.layer, start)
+}
+
+task painter_rect(p: Painter, r: ERect, radius: int, fill: int, stroke_w: num, stroke_c: int, kind: int) -> int {
+    give back painter_rect_at(p, -1, r, radius, radius, radius, radius, fill, stroke_w, stroke_c, kind)
+}
+
+task painter_rect_filled(p: Painter, r: ERect, radius: int, fill: int) -> int {
+    give back painter_rect_at(p, -1, r, radius, radius, radius, radius, fill, 0.0, TRANSPARENT, SK_INSIDE)
+}
+
+task painter_rect_stroke(p: Painter, r: ERect, radius: int, stroke_w: num, stroke_c: int, kind: int) -> int {
+    give back painter_rect_at(p, -1, r, radius, radius, radius, radius, TRANSPARENT, stroke_w, stroke_c, kind)
+}
+
+task painter_line_segment(p: Painter, ax: num, ay: num, bx: num, by: num, w: num, c: int) -> int {
+    if painter_skip(p) { give back en_add(p.layer, -1) }
+    pilot start = sh_d.length()
+    sh_seg(p.clip.x0, p.clip.y0, p.clip.x1, p.clip.y1, ax, ay, bx, by, w, pc(p, c))
+    give back en_add(p.layer, start)
+}
+
+-- Shape::hline / vline.
+task painter_hline(p: Painter, x0: num, x1: num, y: num, w: num, c: int) -> int {
+    give back painter_line_segment(p, x0, y, x1, y, w, c)
+}
+
+task painter_vline(p: Painter, x: num, y0: num, y1: num, w: num, c: int) -> int {
+    give back painter_line_segment(p, x, y0, x, y1, w, c)
+}
+
+task painter_circle(p: Painter, x: num, y: num, r: num, fill: int, w: num, c: int) -> int {
+    if painter_skip(p) { give back en_add(p.layer, -1) }
+    pilot start = sh_d.length()
+    sh_circle(p.clip.x0, p.clip.y0, p.clip.x1, p.clip.y1, x, y, r, pc(p, fill), w, pc(p, c))
+    give back en_add(p.layer, start)
+}
+
+-- A path: the points are pairs in pts.
+task painter_path(p: Painter, pts: List<num>, closed: bool, fill: int, w: num, c: int, kind: int) -> int {
+    if painter_skip(p) { give back en_add(p.layer, -1) }
+    pilot start = sh_d.length()
+    sh_begin(SH_PATH, p.clip.x0, p.clip.y0, p.clip.x1, p.clip.y1)
+    if closed { sh_int(1) } else { sh_int(0) }
+    sh_int(pc(p, fill))
+    sh_num(w)
+    sh_int(pc(p, c))
+    sh_int(kind)
+    pilot n = pts.length() / 2
+    sh_int(n)
+    for each i in 0..pts.length() { sh_num(pts[i]) }
+    sh_end()
+    give back en_add(p.layer, start)
+}
+
+-- TextShape for galley g at (x, y); `at` = -1 adds, else sets. override = -1 for none.
+task painter_galley_at(p: Painter, at: int, x: num, y: num, g: int, fallback: int, override: int, uw: num, uc: int) -> int {
+    if painter_skip(p) {
+        if at >= 0 { give back at }
+        give back en_add(p.layer, -1)
+    }
+    pilot start = sh_d.length()
+    pilot nrows = gl_rows(g)
+    sh_begin(SH_TEXT, p.clip.x0, p.clip.y0, p.clip.x1, p.clip.y1)
+    sh_num(x)
+    sh_num(y)
+    sh_int(override)
+    sh_int(fallback)
+    sh_num(p.opacity)
+    sh_num(0.0)
+    sh_num(uw)
+    sh_int(uc)
+    sh_int(nrows)
+    for each k in 0..nrows {
+        pilot r = gl_row(g, k)
+        sh_num(rw_get(r, R_X))
+        sh_num(rw_get(r, R_Y))
+        sh_num(rw_get(r, R_MB))
+        sh_num(rw_get(r, R_MB + 1))
+        sh_num(rw_get(r, R_MB + 2))
+        sh_num(rw_get(r, R_MB + 3))
+        sh_num(rw_get(r, R_GVR0))
+        sh_num(rw_get(r, R_GVR1))
+        sh_num(rw_get(r, R_MV0))
+        sh_num(rw_get(r, R_MNV))
+        sh_num(rw_get(r, R_MI0))
+        sh_num(rw_get(r, R_MNI))
+    }
+    sh_end()
+    if at >= 0 {
+        en_set(at, start)
+        give back at
+    }
+    give back en_add(p.layer, start)
+}
+
+task painter_galley(p: Painter, x: num, y: num, g: int, fallback: int) -> int {
+    give back painter_galley_at(p, -1, x, y, g, fallback, -1, 0.0, TRANSPARENT)
+}
+
+-- Galley size (Galley::size = rect.size()).
+task galley_w(g: int) -> num {
+    give back fsub(gl_get(g, L_RECT + 2), gl_get(g, L_RECT))
+}
+
+task galley_h(g: int) -> num {
+    give back fsub(gl_get(g, L_RECT + 3), gl_get(g, L_RECT + 1))
+}
+
+-- ---------------------------------------------------------------------------
+-- Response.
+
+shape Response {
+    id: int
+    rect: ERect
+    interact_rect: ERect
+    sense: int
+    layer: int
+    enabled: bool
+    contains_pointer: bool
+    hovered: bool
+    highlighted: bool
+    clicked: bool
+    double_clicked: bool
+    pointer_down_on: bool
+    dragged: bool
+    drag_started: bool
+    drag_stopped: bool
+    has_focus: bool
+    changed: bool
+    intrinsic_w: num
+    intrinsic_h: num
+    close: bool
+}
+
+task sense_interactive(sense: int) -> bool {
+    give back (sense & 3) != 0
+}
+
+-- Context::get_response for a widget registered this pass.
+task get_response(id: int, r: ERect, ir: ERect, sense: int, l: int, enabled: bool) -> Response {
+    pilot mut contains_pointer = false
+    if in_has_pointer and l == ix_top_layer and contains(ir, in_px, in_py) { contains_pointer = true }
+    pilot mut hovered = false
+    if contains_pointer and enabled {
+        if sense_interactive(sense) {
+            hovered = ix_has_hover_click and ix_hover_click == id
+        } else {
+            hovered = not ix_has_active
+        }
+        if ix_has_active and ix_active != id { hovered = false }
+    }
+    pilot mut down_on = false
+    if enabled and ix_has_active and ix_active == id and in_down { down_on = true }
+    pilot mut clicked = false
+    if enabled and ix_has_clicked and ix_clicked == id and (sense & SENSE_CLICK) != 0 { clicked = true }
+    pilot mut dragged = false
+    if down_on and (sense & SENSE_DRAG) != 0 { dragged = true }
+    give back Response { id: id, rect: r, interact_rect: ir, sense: sense, layer: l, enabled: enabled, contains_pointer: contains_pointer, hovered: hovered, highlighted: false, clicked: clicked, double_clicked: false, pointer_down_on: down_on, dragged: dragged, drag_started: false, drag_stopped: false, has_focus: false, changed: false, intrinsic_w: -1.0, intrinsic_h: -1.0, close: false }
+}
+
+-- Response::widget_state (WidgetState: 0 noninteractive .. 3 active).
+task response_state(r: Response) -> int {
+    if not sense_interactive(r.sense) { give back 0 }
+    if r.pointer_down_on or r.has_focus or r.clicked { give back 3 }
+    if r.hovered or r.highlighted { give back 2 }
+    give back 1
+}
+
+-- Context::read_response: last pass's response of a widget, as the state for its looks.
+task read_response_state(id: int) -> int {
+    if ix_has_active and ix_active == id and in_down { give back 3 }
+    if ix_has_hover_click and ix_hover_click == id { give back 2 }
+    give back 1
+}
+
+-- ---------------------------------------------------------------------------
+-- Ui.
+
+shape Ui {
+    id: int
+    unique_id: int
+    next_auto: int
+    painter: Painter
+    style: Style
+    style_owned: bool
+    layout: Layout
+    min_rect: ERect
+    max_rect: ERect
+    cursor: ERect
+    grid: int
+    enabled: bool
+    sizing_pass: bool
+    sense: int
+    kind: int
+    menu_tag: int
+    depth: int
+    remembered: bool
+}
+
+pilot mut ui_stk: List<Ui> = []
+
+task ui_stk_set(u: Ui) -> void {
+    while ui_stk.length() > u.depth { ui_stk.pop() }
+    ui_stk.push(u)
+}
+
+-- The ancestor (or self) at a depth.
+task ui_at_depth(d: int) -> Ui {
+    give back ui_stk[d]
+}
+
+-- UiBuilder.
+shape UiBuilder {
+    has_id_salt: bool
+    id_salt: int
+    has_explicit_id: bool
+    explicit_id: int
+    layer: int
+    has_max_rect: bool
+    max_rect: ERect
+    has_layout: bool
+    layout: Layout
+    disabled: bool
+    invisible: bool
+    sizing_pass: bool
+    has_style: bool
+    style: Style
+    sense: int
+    kind: int
+    menu_tag: int
+}
+
+-- The Style slot of a UiBuilder without one (never read; shapes cannot be left empty).
+pilot mut ub_dummy_style: List<Style> = []
+
+task ub_style_placeholder() -> Style {
+    if ub_dummy_style.length() == 0 { ub_dummy_style.push(style_egui_default(true)) }
+    give back ub_dummy_style[0]
+}
+
+task ub_new() -> UiBuilder {
+    give back UiBuilder { has_id_salt: false, id_salt: 0, has_explicit_id: false, explicit_id: 0, layer: -1, has_max_rect: false, max_rect: rect(0.0, 0.0, 0.0, 0.0), has_layout: false, layout: layout_top_down(ALIGN_MIN), disabled: false, invisible: false, sizing_pass: false, has_style: false, style: ub_style_placeholder(), sense: SENSE_HOVER, kind: UK_NONE, menu_tag: MENU_TAG_NONE }
+}
+
+task ub_max_rect(b: UiBuilder, r: ERect) -> UiBuilder {
+    b.has_max_rect = true
+    b.max_rect = r
+    give back b
+}
+
+task ub_layout(b: UiBuilder, l: Layout) -> UiBuilder {
+    b.has_layout = true
+    b.layout = l
+    give back b
+}
+
+task ub_id_salt(b: UiBuilder, salt: int) -> UiBuilder {
+    b.has_id_salt = true
+    b.id_salt = salt
+    give back b
+}
+
+task ub_layer(b: UiBuilder, l: int) -> UiBuilder {
+    b.layer = l
+    give back b
+}
+
+task ub_kind(b: UiBuilder, k: int) -> UiBuilder {
+    b.kind = k
+    give back b
+}
+
+task ub_style(b: UiBuilder, s: Style) -> UiBuilder {
+    b.has_style = true
+    b.style = s
+    give back b
+}
+
+task ub_menu_tag(b: UiBuilder, t: int) -> UiBuilder {
+    b.menu_tag = t
+    give back b
+}
+
+task ub_sense(b: UiBuilder, sense: int) -> UiBuilder {
+    b.sense = sense
+    give back b
+}
+
+-- ---------------------------------------------------------------------------
+-- Region (layout.rs): a Ui's min_rect, max_rect and cursor.
+
+task initial_cursor(l: Layout, max_rect: ERect) -> ERect {
+    pilot i = inf()
+    if l.main_dir == DIR_LEFT_TO_RIGHT { give back rect(max_rect.x0, max_rect.y0, i, max_rect.y1) }
+    if l.main_dir == DIR_RIGHT_TO_LEFT { give back rect(0.0 - i, max_rect.y0, max_rect.x1, max_rect.y1) }
+    if l.main_dir == DIR_TOP_DOWN { give back rect(max_rect.x0, max_rect.y0, max_rect.x1, i) }
+    give back rect(max_rect.x0, 0.0 - i, max_rect.x1, max_rect.y1)
+}
+
+task available_from_cursor_max_rect(l: Layout, cursor: ERect, max_rect: ERect) -> ERect {
+    pilot mut x0 = max_rect.x0
+    pilot mut y0 = max_rect.y0
+    pilot mut x1 = max_rect.x1
+    pilot mut y1 = max_rect.y1
+    if l.main_dir == DIR_LEFT_TO_RIGHT {
+        x0 = cursor.x0
+        x1 = emax(x1, cursor.x0)
+        x1 = emax(x1, x0)
+        y1 = emax(y1, y0)
+    } else if l.main_dir == DIR_RIGHT_TO_LEFT {
+        x1 = cursor.x1
+        x0 = emin(x0, cursor.x1)
+        x0 = emin(x0, x1)
+        y1 = emax(y1, y0)
+    } else if l.main_dir == DIR_TOP_DOWN {
+        y0 = cursor.y0
+        y1 = emax(y1, cursor.y0)
+        x1 = emax(x1, x0)
+        y1 = emax(y1, y0)
+    } else {
+        y1 = cursor.y1
+        y0 = emin(y0, cursor.y1)
+        x1 = emax(x1, x0)
+        y0 = emin(y0, y1)
+    }
+    pilot a = intersect(rect(x0, y0, x1, y1), cursor)
+    pilot mut ax0 = a.x0
+    pilot mut ax1 = a.x1
+    pilot mut ay0 = a.y0
+    pilot mut ay1 = a.y1
+    if ax1 < ax0 {
+        pilot x = midpoint(ax0, ax1)
+        ax0 = x
+        ax1 = x
+    }
+    if ay1 < ay0 {
+        pilot y = midpoint(ay0, ay1)
+        ay0 = y
+        ay1 = y
+    }
+    give back rect(ax0, ay0, ax1, ay1)
+}
+
+task next_frame_ignore_wrap(l: Layout, cursor: ERect, max_rect: ERect, w: num, h: num) -> ERect {
+    pilot avail = available_from_cursor_max_rect(l, cursor, max_rect)
+    pilot mut fw = w
+    pilot mut fh = h
+    if (is_vertical(l) and horizontal_align(l) == ALIGN_CENTER) or horizontal_justify(l) {
+        pilot mut wd = width(avail)
+        if l.main_wrap { wd = width(cursor) }
+        fw = emax(fw, wd)
+    }
+    if (is_horizontal(l) and vertical_align(l) == ALIGN_CENTER) or vertical_justify(l) {
+        pilot mut ht = height(avail)
+        if l.main_wrap { ht = height(cursor) }
+        fh = emax(fh, ht)
+    }
+    pilot mut ax = horizontal_align(l)
+    pilot mut ay = vertical_align(l)
+    if l.main_dir == DIR_LEFT_TO_RIGHT { ax = ALIGN_MIN }
+    if l.main_dir == DIR_RIGHT_TO_LEFT { ax = ALIGN_MAX }
+    if l.main_dir == DIR_TOP_DOWN { ay = ALIGN_MIN }
+    if l.main_dir == DIR_BOTTOM_UP { ay = ALIGN_MAX }
+    pilot mut fr = align_size_within_rect(ax, ay, fw, fh, avail)
+    if is_horizontal(l) and fr.y0 < cursor.y0 {
+        fr = translate(fr, 0.0, fsub(cursor.y0, fr.y0))
+    }
+    give back rect_round_ui(fr)
+}
+
+task next_widget_space_ignore_wrap_justify(l: Layout, cursor: ERect, max_rect: ERect, w: num, h: num) -> ERect {
+    pilot fr = next_frame_ignore_wrap(l, cursor, max_rect, w, h)
+    give back layout_align_size(l, w, h, fr)
+}
+
+-- Layout::next_frame (with main_wrap).
+task next_frame(l: Layout, u: Ui, w: num, h: num, sx: num, sy: num) -> ERect {
+    if not l.main_wrap { give back next_frame_ignore_wrap(l, u.cursor, u.max_rect, w, h) }
+    pilot avail = available_from_cursor_max_rect(l, u.cursor, u.max_rect)
+    pilot i = inf()
+    pilot mut cursor = u.cursor
+    pilot mut mr = u.max_rect
+    if l.main_dir == DIR_LEFT_TO_RIGHT {
+        if width(avail) < w and mr.x0 < cursor.x0 {
+            pilot rh = emax(height(cursor), h)
+            pilot top = fadd(u.min_rect.y1, sy)
+            cursor = rect(mr.x0, top, i, fadd(top, rh))
+            mr = rect(mr.x0, mr.y0, mr.x1, emax(mr.y1, cursor.y1))
+        }
+    } else if l.main_dir == DIR_RIGHT_TO_LEFT {
+        if width(avail) < w and cursor.x1 < mr.x1 {
+            pilot rh = emax(height(cursor), h)
+            pilot top = fadd(u.min_rect.y1, sy)
+            cursor = rect(0.0 - i, top, mr.x1, fadd(top, rh))
+            mr = rect(mr.x0, mr.y0, mr.x1, emax(mr.y1, cursor.y1))
+        }
+    } else if l.main_dir == DIR_TOP_DOWN {
+        if height(avail) < h and mr.y0 < cursor.y0 {
+            pilot cw = emax(width(cursor), w)
+            pilot left = fadd(cursor.x1, sx)
+            cursor = rect(left, mr.y0, fadd(left, cw), i)
+            mr = rect(mr.x0, mr.y0, emax(mr.x1, cursor.x1), mr.y1)
+        }
+    } else {
+        if height(avail) < h and cursor.y1 < mr.y1 {
+            pilot cw = emax(width(cursor), w)
+            pilot left = fadd(cursor.x1, sx)
+            cursor = rect(left, 0.0 - i, fadd(left, cw), mr.y1)
+            mr = rect(mr.x0, mr.y0, emax(mr.x1, cursor.x1), mr.y1)
+        }
+    }
+    give back next_frame_ignore_wrap(l, cursor, mr, w, h)
+}
+
+task justify_and_align(l: Layout, fr: ERect, w0: num, h0: num) -> ERect {
+    pilot mut w = w0
+    pilot mut h = h0
+    if horizontal_justify(l) { w = at_least(w, width(fr)) }
+    if vertical_justify(l) { h = at_least(h, height(fr)) }
+    give back layout_align_size(l, w, h, fr)
+}
+
+-- Layout::advance_after_rects: the new cursor.
+task advance_after_rects(l: Layout, cursor: ERect, fr: ERect, wr: ERect, sx: num, sy: num) -> ERect {
+    pilot i = inf()
+    pilot zero = 0.0
+    pilot nan = zero / zero
+    pilot mut c = cursor
+    if l.main_wrap {
+        if intersects(c, shrink(fr, 1.0)) {
+            c = union(c, fr)
+        } else if l.main_dir == DIR_LEFT_TO_RIGHT {
+            c = rect(nan, fr.y0, i, fr.y1)
+        } else if l.main_dir == DIR_RIGHT_TO_LEFT {
+            c = rect(0.0 - i, fr.y0, nan, fr.y1)
+        } else if l.main_dir == DIR_TOP_DOWN {
+            c = rect(fr.x0, nan, fr.x1, i)
+        } else {
+            c = rect(fr.x0, 0.0 - i, fr.x1, nan)
+        }
+    } else {
+        if is_horizontal(l) {
+            c = rect(c.x0, emin(c.y0, fr.y0), c.x1, emax(c.y1, fr.y1))
+        } else {
+            c = rect(emin(c.x0, fr.x0), c.y0, emax(c.x1, fr.x1), c.y1)
+        }
+    }
+    if l.main_dir == DIR_LEFT_TO_RIGHT { give back rect(fadd(wr.x1, sx), c.y0, c.x1, c.y1) }
+    if l.main_dir == DIR_RIGHT_TO_LEFT { give back rect(c.x0, c.y0, fsub(wr.x0, sx), c.y1) }
+    if l.main_dir == DIR_TOP_DOWN { give back rect(c.x0, fadd(wr.y1, sy), c.x1, c.y1) }
+    give back rect(c.x0, c.y0, c.x1, fsub(wr.y0, sy))
+}
+
+-- ---------------------------------------------------------------------------
+-- Ui basics.
+
+task ui_clip(u: Ui) -> ERect {
+    give back u.painter.clip
+}
+
+task ui_layer(u: Ui) -> int {
+    give back u.painter.layer
+}
+
+task ui_is_visible(u: Ui) -> bool {
+    give back not u.painter.invisible
+}
+
+task ui_is_rect_visible(u: Ui, r: ERect) -> bool {
+    give back ui_is_visible(u) and intersects(r, ui_clip(u))
+}
+
+task ui_set_clip_rect(u: Ui, r: ERect) -> void {
+    u.painter = painter_with_clip(u.painter, r)
+}
+
+task ui_shrink_clip_rect(u: Ui, r: ERect) -> void {
+    u.painter = painter_with_clip(u.painter, intersect(u.painter.clip, r))
+}
+
+-- Ui::style_mut: the Ui's own copy of its style.
+task ui_style_mut(u: Ui) -> Style {
+    if not u.style_owned {
+        u.style = style_clone(u.style)
+        u.style_owned = true
+    }
+    give back u.style
+}
+
+task ui_set_style(u: Ui, s: Style) -> void {
+    u.style = s
+    u.style_owned = false
+}
+
+task ui_disable(u: Ui) -> void {
+    u.enabled = false
+    if ui_is_visible(u) {
+        u.painter = Painter { layer: u.painter.layer, clip: u.painter.clip, opacity: fmul(u.painter.opacity, u.style.disabled_alpha), invisible: u.painter.invisible }
+    }
+}
+
+task ui_set_invisible(u: Ui) -> void {
+    u.painter = Painter { layer: u.painter.layer, clip: u.painter.clip, opacity: u.painter.opacity, invisible: true }
+    ui_disable(u)
+}
+
+task ui_multiply_opacity(u: Ui, o: num) -> void {
+    u.painter = Painter { layer: u.painter.layer, clip: u.painter.clip, opacity: fmul(u.painter.opacity, o), invisible: u.painter.invisible }
+}
+
+-- Ui::wrap_mode.
+task ui_wrap_mode(u: Ui) -> int {
+    if u.style.wrap_mode != -1 { give back u.style.wrap_mode }
+    if u.grid >= 0 { give back grid_wrap_mode(u.grid) }
+    if is_vertical(u.layout) or (is_horizontal(u.layout) and u.layout.main_wrap) { give back WRAP_WRAP }
+    give back WRAP_EXTEND
+}
+
+-- Grids keep their own wrap choice (set by acms::grid).
+pilot mut grid_wrap: List<int> = []
+
+task grid_wrap_mode(g: int) -> int {
+    if g < grid_wrap.length() { give back grid_wrap[g] }
+    give back WRAP_EXTEND
+}
+
+task ui_text_valign(u: Ui) -> int {
+    if u.style.override_text_valign != -1 { give back u.style.override_text_valign }
+    give back vertical_align(u.layout)
+}
+
+task ui_next_auto_id(u: Ui) -> int {
+    give back id_new(u.next_auto)
+}
+
+task ui_make_persistent_id(u: Ui, salt: int) -> int {
+    give back id_with(u.id, salt)
+}
+
+-- Placer::available_rect_before_wrap (grids come later).
+task ui_available_rect_before_wrap(u: Ui) -> ERect {
+    give back rect_round_ui(available_from_cursor_max_rect(u.layout, u.cursor, u.max_rect))
+}
+
+-- Placer::available_size: the width (au_w) and height (au_h).
+pilot mut au_w = 0.0
+pilot mut au_h = 0.0
+
+task ui_available_size(u: Ui) -> void {
+    if u.layout.main_wrap {
+        if is_horizontal(u.layout) {
+            au_w = width(u.max_rect)
+            au_h = height(u.cursor)
+        } else {
+            au_w = width(u.cursor)
+            au_h = height(u.max_rect)
+        }
+        give back
+    }
+    pilot a = available_from_cursor_max_rect(u.layout, u.cursor, u.max_rect)
+    au_w = width(a)
+    au_h = height(a)
+}
+
+task ui_available_width(u: Ui) -> num {
+    ui_available_size(u)
+    give back au_w
+}
+
+task ui_available_height(u: Ui) -> num {
+    ui_available_size(u)
+    give back au_h
+}
+
+task ui_expand_to_include_rect(u: Ui, r: ERect) -> void {
+    u.min_rect = union(u.min_rect, r)
+    u.max_rect = union(u.max_rect, r)
+}
+
+task ui_expand_to_include_x(u: Ui, x: num) -> void {
+    u.min_rect = extend_with_x(u.min_rect, x)
+    u.max_rect = extend_with_x(u.max_rect, x)
+    u.cursor = extend_with_x(u.cursor, x)
+}
+
+task ui_expand_to_include_y(u: Ui, y: num) -> void {
+    u.min_rect = extend_with_y(u.min_rect, y)
+    u.max_rect = extend_with_y(u.max_rect, y)
+    u.cursor = extend_with_y(u.cursor, y)
+}
+
+task ui_set_min_width(u: Ui, w: num) -> void {
+    if w <= 0.0 { give back }
+    pilot r = next_widget_space_ignore_wrap_justify(u.layout, u.cursor, u.max_rect, w, 0.0)
+    ui_expand_to_include_x(u, r.x0)
+    ui_expand_to_include_x(u, r.x1)
+}
+
+task ui_set_min_height(u: Ui, h: num) -> void {
+    if h <= 0.0 { give back }
+    pilot r = next_widget_space_ignore_wrap_justify(u.layout, u.cursor, u.max_rect, 0.0, h)
+    ui_expand_to_include_y(u, r.y0)
+    ui_expand_to_include_y(u, r.y1)
+}
+
+task ui_set_min_size(u: Ui, w: num, h: num) -> void {
+    ui_set_min_width(u, w)
+    ui_set_min_height(u, h)
+}
+
+task ui_set_max_width(u: Ui, w: num) -> void {
+    pilot r = next_widget_space_ignore_wrap_justify(u.layout, u.cursor, u.max_rect, w, 0.0)
+    pilot mr = union(rect(r.x0, u.max_rect.y0, r.x1, u.max_rect.y1), u.min_rect)
+    u.max_rect = mr
+    u.cursor = rect(mr.x0, u.cursor.y0, mr.x1, u.cursor.y1)
+}
+
+task ui_set_max_height(u: Ui, h: num) -> void {
+    pilot r = next_widget_space_ignore_wrap_justify(u.layout, u.cursor, u.max_rect, 0.0, h)
+    pilot mr = union(rect(u.max_rect.x0, r.y0, u.max_rect.x1, r.y1), u.min_rect)
+    u.max_rect = mr
+    u.cursor = rect(u.cursor.x0, mr.y0, u.cursor.x1, mr.y1)
+}
+
+task ui_set_width(u: Ui, w: num) -> void {
+    ui_set_min_width(u, w)
+    ui_set_max_width(u, w)
+}
+
+task ui_set_height(u: Ui, h: num) -> void {
+    ui_set_min_height(u, h)
+    ui_set_max_height(u, h)
+}
+
+task ui_take_available_space(u: Ui) -> void {
+    ui_available_size(u)
+    ui_set_min_size(u, au_w, au_h)
+}
+
+task ui_take_available_width(u: Ui) -> void {
+    ui_set_min_width(u, ui_available_width(u))
+}
+
+task ui_set_cursor(u: Ui, c: ERect) -> void {
+    u.cursor = c
+}
+
+-- Layout::advance_cursor (Ui::add_space).
+task ui_add_space(u: Ui, amount0: num) -> void {
+    pilot amount = round_ui(amount0)
+    pilot l = u.layout
+    if l.main_dir == DIR_LEFT_TO_RIGHT {
+        u.cursor = rect(fadd(u.cursor.x0, amount), u.cursor.y0, u.cursor.x1, u.cursor.y1)
+        ui_expand_to_include_x(u, u.cursor.x0)
+    } else if l.main_dir == DIR_RIGHT_TO_LEFT {
+        u.cursor = rect(u.cursor.x0, u.cursor.y0, fsub(u.cursor.x1, amount), u.cursor.y1)
+        ui_expand_to_include_x(u, u.cursor.x1)
+    } else if l.main_dir == DIR_TOP_DOWN {
+        u.cursor = rect(u.cursor.x0, fadd(u.cursor.y0, amount), u.cursor.x1, u.cursor.y1)
+        ui_expand_to_include_y(u, u.cursor.y0)
+    } else {
+        u.cursor = rect(u.cursor.x0, u.cursor.y0, u.cursor.x1, fsub(u.cursor.y1, amount))
+        ui_expand_to_include_y(u, u.cursor.y1)
+    }
+}
+
+-- Layout::end_row / set_row_height (grids come later).
+task ui_end_row(u: Ui) -> void {
+    if not u.layout.main_wrap { give back }
+    pilot i = inf()
+    pilot top = fadd(u.cursor.y1, u.style.item_y)
+    if u.layout.main_dir == DIR_LEFT_TO_RIGHT { u.cursor = rect(u.max_rect.x0, top, i, top) }
+    if u.layout.main_dir == DIR_RIGHT_TO_LEFT { u.cursor = rect(0.0 - i, top, u.max_rect.x1, top) }
+}
+
+task ui_set_row_height(u: Ui, h: num) -> void {
+    if u.layout.main_wrap and is_horizontal(u.layout) {
+        u.cursor = rect(u.cursor.x0, u.cursor.y0, u.cursor.x1, fadd(u.cursor.y0, h))
+    }
+}
+
+-- ---------------------------------------------------------------------------
+-- Making Uis.
+
+-- Ui::new for the root of a pass, over the screen.
+task ui_new_root(id: int, s: Style) -> Ui {
+    pilot max_rect = screen_rect()
+    pilot l = layout_top_down(ALIGN_MIN)
+    pilot c = initial_cursor(l, max_rect)
+    pilot seed = next_widget_space_ignore_wrap_justify(l, c, max_rect, 0.0, 0.0)
+    pilot p = Painter { layer: layer_background(), clip: max_rect, opacity: 1.0, invisible: false }
+    pilot u = Ui { id: id, unique_id: id, next_auto: id_with_word(id, "auto"), painter: p, style: s, style_owned: false, layout: l, min_rect: rect_from_center_size(center_of(seed), center_of_y(seed), 0.0, 0.0), max_rect: max_rect, cursor: c, grid: -1, enabled: true, sizing_pass: false, sense: SENSE_HOVER, kind: UK_ROOT, menu_tag: MENU_TAG_NONE, depth: 0, remembered: false }
+    ui_stk.clear()
+    ui_stk.push(u)
+    create_widget(u.unique_id, rect_nothing(), rect_nothing(), SENSE_HOVER, p.layer, true)
+    give back u
+}
+
+task center_of(r: ERect) -> num {
+    give back midpoint(r.x0, r.x1)
+}
+
+task center_of_y(r: ERect) -> num {
+    give back midpoint(r.y0, r.y1)
+}
+
+-- Context::create_widget.
+task create_widget(id: int, r: ERect, ir: ERect, sense: int, l: int, enabled: bool) -> Response {
+    wr_insert(id, l, r, ir, sense, enabled)
+    give back get_response(id, r, ir, sense, l, enabled)
+}
+
+pilot ID_SALT_CHILD = 0x6368696C64
+
+-- Ui::new_child.
+task ui_child(parent: Ui, b: UiBuilder) -> Ui {
+    pilot mut p = painter_copy(parent.painter)
+    pilot mut max_rect = b.max_rect
+    if not b.has_max_rect { max_rect = ui_available_rect_before_wrap(parent) }
+    pilot mut l = parent.layout
+    if b.has_layout { l = b.layout }
+    pilot enabled = parent.enabled and not b.disabled and not b.invisible
+    if b.layer >= 0 { p = Painter { layer: b.layer, clip: p.clip, opacity: p.opacity, invisible: p.invisible } }
+    if b.invisible { p = Painter { layer: p.layer, clip: p.clip, opacity: p.opacity, invisible: true } }
+    pilot sizing = parent.sizing_pass or b.sizing_pass
+    pilot mut s = parent.style
+    if b.has_style { s = b.style }
+    if sizing {
+        l = layout_copy(l)
+        l.cross_justify = false
+        if l.cross_align == ALIGN_CENTER { l.cross_align = ALIGN_MIN }
+    }
+    pilot mut stable = 0
+    pilot mut unique = 0
+    if b.has_explicit_id {
+        stable = b.explicit_id
+        unique = b.explicit_id
+    } else {
+        pilot mut salt = ID_SALT_CHILD
+        if b.has_id_salt { salt = b.id_salt }
+        stable = id_with(parent.id, salt)
+        unique = id_with(stable, parent.next_auto)
+    }
+    parent.next_auto = parent.next_auto.wrapping_add(1)
+    pilot c = initial_cursor(l, max_rect)
+    pilot seed = next_widget_space_ignore_wrap_justify(l, c, max_rect, 0.0, 0.0)
+    pilot u = Ui { id: stable, unique_id: unique, next_auto: unique.wrapping_add(1), painter: p, style: s, style_owned: false, layout: l, min_rect: rect_from_center_size(center_of(seed), center_of_y(seed), 0.0, 0.0), max_rect: max_rect, cursor: c, grid: -1, enabled: enabled, sizing_pass: sizing, sense: b.sense, kind: b.kind, menu_tag: b.menu_tag, depth: parent.depth + 1, remembered: false }
+    if b.disabled { ui_disable(u) }
+    ui_stk_set(u)
+    create_widget(u.unique_id, rect_nothing(), rect_nothing(), b.sense, p.layer, u.enabled)
+    give back u
+}
+
+-- Ui::remember_min_rect.
+task ui_remember_min_rect(u: Ui) -> Response {
+    u.remembered = true
+    give back create_widget(u.unique_id, u.min_rect, intersect(ui_clip(u), u.min_rect), u.sense, ui_layer(u), u.enabled)
+}
+
+-- Ui::scope_builder: the child; finish it with ui_scope_end.
+task ui_scope_begin(parent: Ui, b: UiBuilder) -> Ui {
+    pilot n = parent.next_auto
+    pilot child = ui_child(parent, b)
+    parent.next_auto = n
+    give back child
+}
+
+task ui_scope_end(parent: Ui, child: Ui) -> Response {
+    pilot r = ui_remember_min_rect(child)
+    ui_advance_cursor_after_rect(parent, child.min_rect)
+    ui_stk_set(parent)
+    give back r
+}
+
+-- Ends a child made with ui_child (Drop for Ui).
+task ui_end(u: Ui) -> void {
+    if not u.remembered { ui_remember_min_rect(u) }
+}
+
+task ui_scope(parent: Ui) -> Ui {
+    give back ui_scope_begin(parent, ub_new())
+}
+
+task ui_with_layout_begin(parent: Ui, l: Layout) -> Ui {
+    give back ui_scope_begin(parent, ub_layout(ub_new(), l))
+}
+
+task ui_vertical_begin(parent: Ui) -> Ui {
+    give back ui_with_layout_begin(parent, layout_top_down(ALIGN_MIN))
+}
+
+-- Ui::allocate_ui_with_layout: the child; finish it with ui_scope_end.
+task ui_allocate_ui_with_layout_begin(parent: Ui, w: num, h: num, l: Layout) -> Ui {
+    pilot fr = next_frame(parent.layout, parent, w, h, parent.style.item_x, parent.style.item_y)
+    pilot cr = justify_and_align(parent.layout, fr, w, h)
+    give back ui_scope_begin(parent, ub_layout(ub_max_rect(ub_new(), cr), l))
+}
+
+-- Ui::horizontal (and horizontal_wrapped).
+task ui_horizontal_with_wrap_begin(parent: Ui, wrap: bool) -> Ui {
+    pilot w = width(ui_available_rect_before_wrap(parent))
+    pilot h = parent.style.interact_y
+    pilot mut l = layout_left_to_right(ALIGN_CENTER)
+    if prefer_right_to_left(parent.layout) { l = layout_right_to_left(ALIGN_CENTER) }
+    give back ui_allocate_ui_with_layout_begin(parent, w, h, layout_with_main_wrap(l, wrap))
+}
+
+task ui_horizontal_begin(parent: Ui) -> Ui {
+    give back ui_horizontal_with_wrap_begin(parent, false)
+}
+
+task ui_horizontal_wrapped_begin(parent: Ui) -> Ui {
+    give back ui_horizontal_with_wrap_begin(parent, true)
+}
+
+-- ---------------------------------------------------------------------------
+-- Allocating space.
+
+-- The id the last allocation took.
+pilot mut al_id = 0
+
+-- Ui::allocate_space: the widget rect.
+task ui_allocate_space(u: Ui, w: num, h: num) -> ERect {
+    pilot fr = next_frame(u.layout, u, w, h, u.style.item_x, u.style.item_y)
+    pilot wr = justify_and_align(u.layout, fr, w, h)
+    u.cursor = advance_after_rects(u.layout, u.cursor, fr, wr, u.style.item_x, u.style.item_y)
+    ui_expand_to_include_rect(u, fr)
+    al_id = id_new(u.next_auto)
+    u.next_auto = u.next_auto.wrapping_add(1)
+    give back wr
+}
+
+task ui_interact(u: Ui, r: ERect, id: int, sense: int) -> Response {
+    give back create_widget(id, r, intersect(ui_clip(u), r), sense, ui_layer(u), u.enabled)
+}
+
+task ui_allocate_response(u: Ui, w: num, h: num, sense: int) -> Response {
+    pilot r = ui_allocate_space(u, w, h)
+    pilot resp = ui_interact(u, r, al_id, sense)
+    resp.intrinsic_w = w
+    resp.intrinsic_h = h
+    give back resp
+}
+
+-- Ui::allocate_exact_size: the response; the exact rect goes to ae_rect.
+pilot mut ae_rect = ERect { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+
+task ui_allocate_exact_size(u: Ui, w: num, h: num, sense: int) -> Response {
+    pilot resp = ui_allocate_response(u, w, h, sense)
+    ae_rect = layout_align_size(u.layout, w, h, resp.rect)
+    give back resp
+}
+
+task ui_advance_cursor_after_rect(u: Ui, r0: ERect) -> int {
+    pilot r = rect_round_ui(r0)
+    u.cursor = advance_after_rects(u.layout, u.cursor, r, r, u.style.item_x, u.style.item_y)
+    ui_expand_to_include_rect(u, r)
+    pilot id = id_new(u.next_auto)
+    u.next_auto = u.next_auto.wrapping_add(1)
+    give back id
+}
+
+task ui_allocate_rect(u: Ui, r0: ERect, sense: int) -> Response {
+    pilot r = rect_round_ui(r0)
+    pilot id = ui_advance_cursor_after_rect(u, r)
+    give back ui_interact(u, r, id, sense)
+}
