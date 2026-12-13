@@ -149,12 +149,15 @@ task sc_compare(dir: word) -> int {
         pilot l = lines[i]
         if l.byte_length() > 0 and not l.starts_with("row ") { kept.push(l) }
     }
+    -- A Shape::Vec is one clip line with all its shapes after it: each gets that clip.
     pilot mut rust: List<word> = []
+    pilot mut clip = "clip 0 0 0 0"
     for each i in 0..kept.length() {
         pilot l = kept[i]
         if l.starts_with("clip ") {
-            if i + 1 < kept.length() and not kept[i + 1].starts_with("clip ") { rust.push(l) }
+            clip = l
         } else {
+            rust.push(clip)
             rust.push(l)
         }
     }
