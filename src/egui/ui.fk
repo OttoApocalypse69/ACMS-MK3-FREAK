@@ -15,8 +15,8 @@
 use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fround, gamma_multiply}
 use self::emath::{ERect, ALIGN_MIN, ALIGN_CENTER, ALIGN_MAX, rect, rect_from_min_size, rect_nothing, rect_copy, width, height, midpoint, rect_from_center_size, expand, expand2, shrink, translate, intersects, contains, union, intersect, extend_with_x, extend_with_y, is_negative, round_ui, rect_round_ui, align_size_within_rect, emax, emin, inf, is_nan, at_least, at_most}
 use self::style::{Style, WV, style_clone, style_egui_default, TS_BODY, TS_BUTTON, WRAP_EXTEND, WRAP_WRAP, WRAP_TRUNCATE, ts_size, ts_family, text_color, PLACEHOLDER, TRANSPARENT}
-use self::input::{pe_kind, pe_clicks, PE_RELEASED, ps_has_interact, ps_interact_x, ps_interact_y, ps_any_down, ps_button_clicked_n}
-use self::context::{id_new, id_with, id_with_word, layer, layer_background, en_add, en_set, wr_insert, screen_rect, in_ppp, in_has_pointer, in_px, in_py, in_down, rect_contains_pointer, id_in, sn_contains, sn_hovered, sn_has_long_touched, sn_long_touched, sn_has_dragged, sn_dragged, sn_has_drag_started, sn_drag_started, sn_has_drag_stopped, sn_drag_stopped, sn_has_clicked, sn_clicked, it_has_click, it_click, it_has_drag, it_drag, wr_find, pw_find, wr_x0, wr_y0, wr_x1, wr_y1, wr_ix0, wr_iy0, wr_ix1, wr_iy1, wr_sense, wr_layer, wr_enabled, pw_x0, pw_y0, pw_x1, pw_y1, pw_ix0, pw_iy0, pw_ix1, pw_iy1, pw_sense, pw_layer, pw_enabled, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG}
+use self::input::{pe_kind, pe_clicks, PE_RELEASED, ps_has_interact, ps_interact_x, ps_interact_y, ps_any_down, ps_any_click, ps_button_clicked_n, key_pressed, is_focused, KEY_SPACE, KEY_ENTER}
+use self::context::{widget_focus, has_focus, surrender_focus, id_new, id_with, id_with_word, layer, layer_background, en_add, en_set, wr_insert, screen_rect, in_ppp, in_has_pointer, in_px, in_py, in_down, rect_contains_pointer, id_in, sn_contains, sn_hovered, sn_has_long_touched, sn_long_touched, sn_has_dragged, sn_dragged, sn_has_drag_started, sn_drag_started, sn_has_drag_stopped, sn_drag_stopped, sn_has_clicked, sn_clicked, it_has_click, it_click, it_has_drag, it_drag, wr_find, pw_find, wr_x0, wr_y0, wr_x1, wr_y1, wr_ix0, wr_iy0, wr_ix1, wr_iy1, wr_sense, wr_layer, wr_enabled, pw_x0, pw_y0, pw_x1, pw_y1, pw_ix0, pw_iy0, pw_ix1, pw_iy1, pw_sense, pw_layer, pw_enabled, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG}
 use self::mesh::{sm_vertex, sm_index, sm_vertex_count, sm_index_count}
 use self::shapes::{sh_d, sh_begin, sh_num, sh_int, sh_end, sh_rect, sh_seg, sh_circle, SH_TEXT, SH_PATH, SH_MESH, SK_INSIDE, SK_MIDDLE, SK_OUTSIDE}
 use self::text::{gl_rows, gl_row, rw_get, gl_get, R_X, R_Y, R_MB, R_GVR0, R_GVR1, R_MV0, R_MNV, R_MI0, R_MNI, L_RECT, L_ISX, L_ISY}
@@ -423,12 +423,17 @@ task get_response(id: int, r: ERect, ir: ERect, sense: int, l: int, enabled: boo
         ipy = ps_interact_y
     }
     if ps_any_down() and not interacted { hovered = false }
-    pilot clicked = clicked_flag and ps_button_clicked_n(0, 1)
+    -- Space/Enter work like a primary click on a focused widget (FAKE_PRIMARY_CLICKED).
+    pilot focused = has_focus(id)
+    pilot fake_click = enabled and senses_click and focused and (key_pressed(KEY_SPACE) or key_pressed(KEY_ENTER))
+    -- SurrenderFocusOn::Clicks: a click elsewhere takes the focus away.
+    if ps_any_click() and not hovered and focused { surrender_focus(id) }
+    pilot clicked = fake_click or (clicked_flag and ps_button_clicked_n(0, 1))
     pilot secondary = long_touched or (clicked_flag and ps_button_clicked_n(1, 1))
     pilot middle = clicked_flag and ps_button_clicked_n(2, 1)
     pilot double = clicked_flag and ps_button_clicked_n(0, 2)
     pilot triple = clicked_flag and ps_button_clicked_n(0, 3)
-    give back Response { id: id, rect: r, interact_rect: ir, sense: sense, layer: l, enabled: enabled, contains_pointer: contains_pointer, hovered: hovered, highlighted: false, clicked: clicked, secondary_clicked: secondary, middle_clicked: middle, double_clicked: double, triple_clicked: triple, long_touched: long_touched, pointer_down_on: down_on, dragged: dragged, drag_started: drag_started, drag_stopped: drag_stopped, has_ipos: has_ipos, ipx: ipx, ipy: ipy, has_focus: false, changed: false, intrinsic_w: -1.0, intrinsic_h: -1.0, close: false }
+    give back Response { id: id, rect: r, interact_rect: ir, sense: sense, layer: l, enabled: enabled, contains_pointer: contains_pointer, hovered: hovered, highlighted: false, clicked: clicked, secondary_clicked: secondary, middle_clicked: middle, double_clicked: double, triple_clicked: triple, long_touched: long_touched, pointer_down_on: down_on, dragged: dragged, drag_started: drag_started, drag_stopped: drag_stopped, has_ipos: has_ipos, ipx: ipx, ipy: ipy, has_focus: is_focused and has_focus(id), changed: false, intrinsic_w: -1.0, intrinsic_h: -1.0, close: false }
 }
 
 -- Context::read_response: the response of a widget from this pass's rects, else the last
@@ -1077,7 +1082,14 @@ task color_add(x: int, y: int) -> int {
 
 -- Context::create_widget.
 task create_widget(id: int, r: ERect, ir: ERect, sense: int, l: int, enabled: bool) -> Response {
+    give back create_widget_af(id, r, ir, sense, l, enabled, true)
+}
+
+-- Context::create_widget with allow_focus (false when a widget is registered again, as
+-- Ui::remember_min_rect does).
+task create_widget_af(id: int, r: ERect, ir: ERect, sense: int, l: int, enabled: bool, allow_focus: bool) -> Response {
     wr_insert(id, l, r, ir, sense, enabled)
+    widget_focus(id, r, sense, enabled, allow_focus)
     give back get_response(id, r, ir, sense, l, enabled)
 }
 
@@ -1125,7 +1137,7 @@ task ui_child(parent: Ui, b: UiBuilder) -> Ui {
 -- Ui::remember_min_rect.
 task ui_remember_min_rect(u: Ui) -> Response {
     u.remembered = true
-    give back create_widget(u.unique_id, u.min_rect, intersect(ui_clip(u), u.min_rect), u.sense, ui_layer(u), u.enabled)
+    give back create_widget_af(u.unique_id, u.min_rect, intersect(ui_clip(u), u.min_rect), u.sense, ui_layer(u), u.enabled, false)
 }
 
 -- Ui::scope_builder: the child; finish it with ui_scope_end.

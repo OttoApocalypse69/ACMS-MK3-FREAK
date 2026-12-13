@@ -21,7 +21,7 @@ use self::compositor::{frame_cache_new, frame_cache_invalidate, frame_cache_refr
 use self::document::{doc_sprite, doc_active_frame, doc_revision}
 use self::editor::{ed_brush, ed_cursor_hint, ed_draw_block, ed_pointer_down, ed_pointer_move, ed_pointer_up, ed_cancel_interaction, ed_is_interacting, ed_document, ed_document_count, ed_document_id_at, ed_active_document, ed_generation, ed_take_damage, ed_overlay}
 use self::style::{tokens, WHITE}
-use self::context::{SENSE_CLICK, SENSE_DRAG, in_ppp, in_dx, in_dy}
+use self::context::{SENSE_CLICK, SENSE_DRAG, in_ppp, in_dx, in_dy, SENSE_FOCUSABLE}
 use self::shapes::{SK_OUTSIDE, SK_INSIDE}
 use self::ui::{Ui, Response, ui_horizontal_wrapped_begin, ui_scope_end, ui_style_mut, ui_add_space, ui_available_rect_before_wrap, ui_allocate_rect, painter_with_clip, painter_rect_filled, painter_rect_stroke, painter_image, painter_hline, painter_vline}
 use self::widgets::{wt, button_new, button_small, button_ui}
@@ -154,7 +154,7 @@ task canvas(u: Ui, reg: int, ed: int, st: AppState, theme: int, cv: CanvasView, 
     pilot s = doc_sprite(d)
     pilot sw = sprite_width(s).to_num()
     pilot sh = sprite_height(s).to_num()
-    pilot response = ui_allocate_rect(u, viewport, SENSE_CLICK | SENSE_DRAG)
+    pilot response = ui_allocate_rect(u, viewport, SENSE_CLICK | SENSE_DRAG | SENSE_FOCUSABLE)
     if st.fit_pending {
         st.fit_pending = false
         cmd_run0(reg, st, "view.zoom_fit")

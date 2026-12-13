@@ -7,7 +7,7 @@
 use self::fmath::{fround, f32r, fadd, fsub, fmul, fdiv, to_u8, c32, c32_r, c32_g, c32_b, c32_a}
 use self::emath::{ERect, rect, rect_from_min_size, width, height, shrink, is_positive, center_x, center_y, remap_clamp, lerp, round_ui}
 use self::style::{Style, WV, style_wv}
-use self::context::{en_add, in_px, in_py, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG}
+use self::context::{en_add, in_px, in_py, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, SENSE_FOCUSABLE}
 use self::shapes::{sh_d, sh_begin, sh_int, sh_end, SH_MESH, SK_INSIDE, SK_MIDDLE}
 use self::mesh::{TEX_FONT, sm_vertex, sm_index, sm_vertex_count, sm_index_count}
 use self::ui::{Ui, Painter, Response, response_state, ui_allocate_response, ui_is_rect_visible, ui_horizontal_begin, ui_vertical_begin, ui_scope_end, painter_rect_filled, painter_rect_stroke, painter_circle, painter_path, painter_skip, pc}
@@ -133,7 +133,7 @@ pilot mut sl_value = 0.0
 
 task color_slider_1d(u: Ui, value: num, kind: int, g: Hsva) -> Response {
     sl_value = value
-    pilot resp = ui_allocate_response(u, u.style.slider_width, u.style.interact_y, SENSE_CLICK | SENSE_DRAG)
+    pilot resp = ui_allocate_response(u, u.style.slider_width, u.style.interact_y, SENSE_CLICK | SENSE_DRAG | SENSE_FOCUSABLE)
     pilot r = resp.rect
     if resp.pointer_down_on { sl_value = remap_clamp(in_px, r.x0, r.x1, 0.0, 1.0) }
     if ui_is_rect_visible(u, r) {
@@ -181,7 +181,7 @@ task color_slider_2d(u: Ui, g: Hsva) -> Response {
     sl_x = g.s
     sl_y = g.v
     pilot side = u.style.slider_width
-    pilot resp = ui_allocate_response(u, side, side, SENSE_CLICK | SENSE_DRAG)
+    pilot resp = ui_allocate_response(u, side, side, SENSE_CLICK | SENSE_DRAG | SENSE_FOCUSABLE)
     pilot r = resp.rect
     if resp.pointer_down_on {
         sl_x = remap_clamp(in_px, r.x0, r.x1, 0.0, 1.0)

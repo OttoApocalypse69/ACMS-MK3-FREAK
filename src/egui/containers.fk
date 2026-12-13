@@ -10,7 +10,7 @@
 use self::fmath::{fadd, fsub, fmul, ffloor}
 use self::emath::{ERect, ALIGN_MIN, ALIGN_CENTER, rect, expand, translate, width, height, inf, intersect, at_least, at_most, eclamp, emax, round_ui, rect_round_ui, sub_margin, add_margin, size_along}
 use self::style::{Style, TRANSPARENT, style_clone, apply_menu_style}
-use self::context::{en_set_n, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, id_with, id_with_word, id_word, mem_find, mem_get_or_insert, md_d, in_down, in_released, in_px, in_py}
+use self::context::{en_set_n, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, id_with, id_with_word, id_word, mem_find, mem_get_or_insert, md_d, in_down, in_released, in_px, in_py, SENSE_FOCUSABLE}
 use self::shapes::{sh_d, sh_rect, SH_HEAD, SK_INSIDE, SK_OUTSIDE}
 use self::ui::{Ui, Painter, pc, painter_skip, Response, UK_FRAME, UK_TOP_PANEL, UK_BOTTOM_PANEL, UK_LEFT_PANEL, UK_RIGHT_PANEL, UK_CENTRAL_PANEL, UK_MENU, MENU_TAG_NONE, MENU_TAG_BAR, MENU_TAG_MENU, ui_stk, ui_stk_set, ui_child, ui_end, ui_scope_begin, ui_scope_end, ui_horizontal_begin, ub_new, ub_max_rect, ub_layout, ub_id_salt, ub_kind, ub_menu_tag, ub_frame_fill, layout_top_down, layout_left_to_right, ui_available_rect_before_wrap, ui_available_width, ui_expand_to_include_rect, ui_set_clip_rect, ui_set_min_width, ui_set_min_height, ui_set_min_size, ui_set_cursor, ui_allocate_rect, ui_advance_cursor_after_rect, ui_interact, ui_is_rect_visible, ui_style_mut, read_response, rr_found, painter_noop, painter_rect_at, painter_hline, painter_vline}
 use self::widgets::{WText, wt, button_new, button_ui}
@@ -435,7 +435,7 @@ task panel_end(parent: Ui, pp: PanelPrep) -> Response {
         pilot g = parent.style.resize_grab_radius_side
         pilot mut rr = rect(fsub(outer.x0, 0.0), fsub(rp, g), outer.x1, fadd(rp, g))
         if axis == 0 { rr = rect(fsub(rp, g), outer.y0, fadd(rp, g), outer.y1) }
-        pilot r = ui_interact(parent, rr, panel_resize_id(pn.id), SENSE_CLICK | SENSE_DRAG)
+        pilot r = ui_interact(parent, rr, panel_resize_id(pn.id), SENSE_CLICK | SENSE_DRAG | SENSE_FOCUSABLE)
         hover = r.hovered
         resizing = r.dragged
     }

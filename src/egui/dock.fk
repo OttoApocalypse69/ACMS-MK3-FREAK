@@ -20,7 +20,7 @@
 use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fround, ffloor, fceil}
 use self::emath::{ERect, ALIGN_MIN, ALIGN_CENTER, rect, rect_from_min_size, rect_from_center_size, width, height, center_x, center_y, expand, expand2, shrink, shrink2, intersect, contains, emax, emin, inf, remap_clamp, lerp}
 use self::style::{Style, TRANSPARENT, Tokens, tokens, text_color, strong_text_color, TS_BUTTON}
-use self::context::{id_new, id_with, id_word, id_with_word, in_ppp, in_has_pointer, in_px, in_py, in_released, in_scroll_x, in_scroll_y, in_dx, in_dy, layer_id_at, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG}
+use self::context::{id_new, id_with, id_word, id_with_word, in_ppp, in_has_pointer, in_px, in_py, in_released, in_scroll_x, in_scroll_y, in_dx, in_dy, layer_id_at, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, SENSE_FOCUSABLE}
 use self::input::{ps_any_released, ps_any_click, ps_has_latest, ps_latest_x, ps_latest_y}
 use self::shapes::{SK_INSIDE, SK_OUTSIDE}
 use self::heap::{hp_new, hp_len, hp_get, hp_push, hp_with_capacity}
@@ -658,7 +658,7 @@ task tab_title(u: Ui, id: int, title: word, focused: bool, active: bool, preferr
     pilot mut tab_width = min_width
     if preferred > tab_width { tab_width = preferred }
     pilot tr = ui_allocate_space(u, tab_width, ui_available_height(u))
-    pilot resp = ui_interact(u, tr, id, SENSE_CLICK | SENSE_DRAG)
+    pilot resp = ui_interact(u, tr, id, SENSE_CLICK | SENSE_DRAG | SENSE_FOCUSABLE)
     pilot mut ts = s.inactive
     if focused {
         ts = s.focused
@@ -680,7 +680,7 @@ task tab_title(u: Ui, id: int, title: word, focused: bool, active: bool, preferr
     if show_close {
         pilot cb0 = rect(text_r.x1, tr.y0, tr.x1, tr.y1)
         pilot cb = rect_from_center_size(center_x(cb0), center_y(cb0), close_size, close_size)
-        pilot cresp = ui_interact(u, cb, id_with_word(id, "close-button"), SENSE_CLICK)
+        pilot cresp = ui_interact(u, cb, id_with_word(id, "close-button"), SENSE_CLICK | SENSE_FOCUSABLE)
         pilot mut color = s.close_color
         if cresp.hovered {
             color = s.close_active
@@ -702,14 +702,14 @@ task tab_bar_scroll(leaf: Ui, i: int, actual: num, avail: num, bar_w: num, bar_h
     if overflow > 1.0 {
         if s.bar_scroll_on_overflow {
             pilot bar_h = 7.5
-            ui_allocate_exact_size(leaf, bar_w, bar_h, SENSE_CLICK | SENSE_DRAG)
+            ui_allocate_exact_size(leaf, bar_w, bar_h, SENSE_CLICK | SENSE_DRAG | SENSE_FOCUSABLE)
             pilot br = ae_rect
             pilot ratio = fdiv(actual, avail)
             pilot scroll_ratio = fdiv(0.0 - dk_scroll[i], overflow)
             pilot hsize = fmul(fdiv(1.0, ratio), width(br))
             pilot hstart = lerp(br.x0, fsub(br.x1, hsize), scroll_ratio)
             pilot hr = rect_from_min_size(hstart, br.y0, hsize, bar_h)
-            pilot hresp = ui_interact(leaf, hr, id_with_word(da_id, "bar"), SENSE_DRAG)
+            pilot hresp = ui_interact(leaf, hr, id_with_word(da_id, "bar"), SENSE_DRAG | SENSE_FOCUSABLE)
             pilot coeff = fdiv(overflow, fsub(width(br), hsize))
             dk_scroll[i] = fsub(dk_scroll[i], fmul(in_dx_if(hresp.dragged), coeff))
             if in_has_pointer and contains(br, in_px, in_py) {
@@ -814,7 +814,7 @@ task show_separator(u: Ui, i: int) -> void {
         interact = expand2(sep, 0.0, fdiv(s.sep_extra_interact, 2.0))
         range = fsub(r.y1, r.y0)
     }
-    pilot resp = ui_allocate_rect(u, interact, SENSE_CLICK | SENSE_DRAG)
+    pilot resp = ui_allocate_rect(u, interact, SENSE_CLICK | SENSE_DRAG | SENSE_FOCUSABLE)
     if horizontal {
         sep = rect(map_to_pixel_round(fsub(mid, half)), sep.y0, map_to_pixel_round(fadd(mid, half)), sep.y1)
     } else {

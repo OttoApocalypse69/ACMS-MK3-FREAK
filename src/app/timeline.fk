@@ -14,7 +14,7 @@ use self::editor::{ed_document}
 use self::emath::{ERect, ALIGN_MIN, ALIGN_CENTER, rect_from_min_size, union, shrink, shrink2, intersect, center_x, center_y}
 use self::fmath::{fadd, fsub, fmul, fdiv}
 use self::style::{TS_SMALL, TS_BODY, WHITE, text_color, weak_text_color}
-use self::context::{SENSE_CLICK, SENSE_DRAG, id_word}
+use self::context::{SENSE_CLICK, SENSE_DRAG, id_word, SENSE_FOCUSABLE}
 use self::shapes::{SK_INSIDE}
 use self::ui::{Ui, ui_horizontal_wrapped_begin, ui_scope_end, ui_style_mut, ui_add_space, ui_allocate_exact_size, ae_rect, painter_with_clip, painter_rect_filled, painter_rect_stroke, painter_circle, painter_hline, painter_galley, galley_h}
 use self::widgets::{rich, wt, wt_weak, label, button_new, button_small, button_enabled, checkbox, ui_separator, layout_no_wrap, painter_text}
@@ -132,7 +132,7 @@ task grid(u: Ui, ed: int, st: AppState) -> void {
     pilot rows = walk_len(walk)
     pilot w = fadd(NAMES, fmul(frames.to_num(), CELL))
     pilot hgt = fmul((rows + HEADER_ROWS).to_num(), CELL)
-    ui_allocate_exact_size(u, w, hgt, SENSE_CLICK | SENSE_DRAG)
+    ui_allocate_exact_size(u, w, hgt, SENSE_CLICK | SENSE_DRAG | SENSE_FOCUSABLE)
     pilot area = ae_rect
     pilot ox = area.x0
     pilot oy = area.y0

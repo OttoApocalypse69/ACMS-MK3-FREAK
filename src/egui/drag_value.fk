@@ -8,7 +8,7 @@
 -- arrow keys, suffixes, custom formatters, shift for slow speed.
 use std::math
 use self::fmath::{f32r, fadd, fsub, fmul, fdiv, ffloor, fceil, fabs}
-use self::context::{id_with, mem_get_or_insert, mem_find, mem_remove, md_d, in_ppp, in_dx, in_dy, in_pressed, in_released, SENSE_CLICK, SENSE_DRAG}
+use self::context::{id_with, mem_get_or_insert, mem_find, mem_remove, md_d, in_ppp, in_dx, in_dy, in_pressed, in_released, SENSE_CLICK, SENSE_DRAG, SENSE_FOCUSABLE}
 use self::style::{WRAP_EXTEND}
 use self::ui::{Ui, Response, ui_next_auto_id}
 use self::widgets::{WText, wt, rich, wt_text_style, Button, button_new, button_prefix, button_suffix, button_gap, button_wrap, button_sense, button_min_size, button_ui}
@@ -314,7 +314,7 @@ task dv_show(u: Ui, d: DragValue) -> Response {
     if d.has_prefix { b = button_prefix(b, wt(d.prefix)) }
     if d.has_suffix { b = button_suffix(b, wt(d.suffix)) }
     b = button_wrap(button_gap(b, 0.0), WRAP_EXTEND)
-    b = button_sense(b, SENSE_CLICK | SENSE_DRAG)
+    b = button_sense(b, SENSE_CLICK | SENSE_DRAG | SENSE_FOCUSABLE)
     b = button_min_size(b, u.style.interact_x, u.style.interact_y)
     pilot resp = button_ui(u, b)
     pilot key = dv_precise_key(id)

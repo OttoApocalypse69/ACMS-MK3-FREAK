@@ -7,7 +7,7 @@ use std::math
 use self::fmath::{f32r, fadd, fsub, fmul, fdiv}
 use self::emath::{ERect, rect, rect_from_center_size, width, height, center_x, center_y, at_least, remap_clamp, lerp}
 use self::style::{Style, WV, style_wv, WS_INACTIVE, TS_BODY}
-use self::context::{in_px, in_ppp, SENSE_DRAG}
+use self::context::{in_px, in_ppp, SENSE_DRAG, SENSE_FOCUSABLE}
 use self::ui::{Ui, Response, response_state, ui_allocate_response, ui_is_rect_visible, ui_horizontal_begin, ui_scope_end, painter_rect, painter_rect_filled, painter_circle}
 use self::shapes::{SK_INSIDE}
 use self::widgets::{font_resolve, fr_row_height}
@@ -153,7 +153,7 @@ task sl_show(u: Ui, sl: Slider) -> Response {
     if sl.clamping == CLAMP_ALWAYS { sl_set_value(sl, old) }
     font_resolve(h.style, TS_BODY, TS_BODY)
     pilot thickness = at_least(fr_row_height(), h.style.interact_y)
-    pilot resp = ui_allocate_response(h, h.style.slider_width, thickness, SENSE_DRAG)
+    pilot resp = ui_allocate_response(h, h.style.slider_width, thickness, SENSE_DRAG | SENSE_FOCUSABLE)
     slider_paint(h, sl, resp)
     if sl.value != old { resp.changed = true }
     if sl.show_value {

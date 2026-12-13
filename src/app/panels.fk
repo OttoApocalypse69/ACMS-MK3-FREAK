@@ -12,7 +12,7 @@ use self::editor::{ed_primary, ed_secondary, ed_set_primary, ed_set_secondary, e
 use self::emath::{ERect, height, intersect, ALIGN_MIN, ALIGN_CENTER}
 use self::fmath::{fadd, fmul, fsub, fclamp}
 use self::style::{Style, TS_MONOSPACE, WRAP_TRUNCATE, tokens, strong_text_color}
-use self::context::{SENSE_CLICK, SENSE_DRAG, id_word}
+use self::context::{SENSE_CLICK, SENSE_DRAG, id_word, SENSE_FOCUSABLE}
 use self::shapes::{SK_INSIDE, SK_MIDDLE}
 use self::ui::{Ui, Response, ui_horizontal_begin, ui_scope_begin, ui_scope_end, ui_style_mut, ui_available_width, ui_available_rect_before_wrap, ui_allocate_exact_size, ae_rect, painter_with_clip, painter_rect_filled, painter_rect_stroke, ub_new, ub_max_rect, ui_with_layout_begin, layout_top_down, layout_top_down_justified, ui_add_space, ui_horizontal_wrapped_begin, painter_path}
 use self::widgets::{WText, rich, wt_weak, label, ui_label, checkbox, ui_button, ui_heading, button_new, button_selected, button_frame, button_ui, button_small, button_enabled, wt, Button}
@@ -217,7 +217,7 @@ task color32(c: int) -> int {
 }
 
 task swatch(u: Ui, color: int, w: num, h: num, ring: bool) -> Response {
-    pilot resp = ui_allocate_exact_size(u, w, h, SENSE_CLICK | SENSE_DRAG)
+    pilot resp = ui_allocate_exact_size(u, w, h, SENSE_CLICK | SENSE_DRAG | SENSE_FOCUSABLE)
     pilot r = ae_rect
     show_color_at(u.painter, color32(color), r)
     if ring {

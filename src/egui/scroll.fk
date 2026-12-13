@@ -10,7 +10,7 @@
 use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fceil, round_to_pixels, gamma_multiply}
 use self::emath::{ERect, rect, rect_from_min_size, width, height, intersect, contains, is_positive, emin, emax, remap_clamp, lerp, round_ui}
 use self::style::{Style, WV, TRANSPARENT, style_wv, WS_INACTIVE, WS_HOVERED, WS_ACTIVE}
-use self::context::{id_with, id_with_word, mem_find, mem_get_or_insert, md_d, in_has_pointer, in_px, in_py, in_ppp, in_scroll_x, in_scroll_y, in_clear_scroll, rect_contains_pointer, sn_has_dragged, animate_bool_eased, EASE_CUBIC_OUT, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG}
+use self::context::{id_with, id_with_word, mem_find, mem_get_or_insert, md_d, in_has_pointer, in_px, in_py, in_ppp, in_scroll_x, in_scroll_y, in_clear_scroll, rect_contains_pointer, sn_has_dragged, animate_bool_eased, EASE_CUBIC_OUT, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, SENSE_FOCUSABLE}
 use self::shapes::{sh_d, sh_begin, sh_int, sh_end, SH_MESH}
 use self::mesh::{TEX_FONT, sm_vertex, sm_index, sm_vertex_count, sm_index_count}
 use self::ui::{Ui, Painter, Response, UK_SCROLL_AREA, ui_child, ui_end, ui_stk_set, ub_new, ub_max_rect, ub_kind, ui_available_rect_before_wrap, ui_set_clip_rect, ui_clip, ui_layer, ui_interact, ui_is_rect_visible, ui_advance_cursor_after_rect, ui_make_persistent_id, ui_bg_color, painter_rect_at, painter_skip, pc, global_style}
@@ -466,7 +466,7 @@ task scroll_bar(u: Ui, sp: ScrollPrep, d: int, inner: ERect, outer: ERect, conte
     pilot mut max_bar = rect(fsub(max_cross, full_width), outer.y0, outer.x1, outer.y1)
     if d == 0 { max_bar = rect(outer.x0, fsub(max_cross, full_width), outer.x1, outer.y1) }
     pilot mut sense = SENSE_HOVER
-    if sa.source_bar and u.enabled { sense = SENSE_CLICK | SENSE_DRAG }
+    if sa.source_bar and u.enabled { sense = SENSE_CLICK | SENSE_DRAG | SENSE_FOCUSABLE }
     pilot resp = ui_interact(u, max_bar, interact_id, sense)
     pilot mut was_inter = sp.inter_x
     if d == 1 { was_inter = sp.inter_y }

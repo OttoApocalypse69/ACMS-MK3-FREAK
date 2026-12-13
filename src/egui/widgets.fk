@@ -8,7 +8,7 @@
 use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fround, ffloor}
 use self::emath::{ERect, floor_ui, ALIGN_MIN, ALIGN_CENTER, ALIGN_MAX, rect, width, height, inf, is_finite, at_least, at_most, emax, sub_margin, add_margin, align_size_within_rect, anchor_size, midpoint, rect_from_center_size, center_x, center_y}
 use self::style::{Style, WV, TS_SMALL, TS_BODY, TS_MONOSPACE, TS_BUTTON, TS_HEADING, FAM_PROPORTIONAL, FAM_MONOSPACE, WRAP_EXTEND, WRAP_WRAP, WRAP_TRUNCATE, WS_INACTIVE, PLACEHOLDER, TRANSPARENT, style_wv, text_color, weak_text_color, strong_text_color, ts_size, ts_family}
-use self::context::{SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, in_ppp}
+use self::context::{SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, in_ppp, SENSE_FOCUSABLE}
 use self::shapes::{SK_INSIDE, SK_MIDDLE}
 use self::font::{fn_family_metrics, fm_row_height}
 use self::text::{ELLIPSIS, NO_ROW_LIMIT, job_new, job_wrap, job_layout_options, job_section, section_format, section_lines, layout_job, job_set_align, job_set_first_row_min_height, job_first_section, section_set_leading, gl_get, L_ISX, L_ISY}
@@ -366,7 +366,7 @@ shape Button {
 
 -- Button::new (frame -1 = the style's button_frame, selected -1 = not selectable).
 task button_new(w: WText) -> Button {
-    give back Button { text: w, shortcut: wt(""), has_shortcut: false, fill: -1, stroke_w: -1.0, stroke_c: 0, small: false, frame: -1, frame_when_inactive: true, min_w: 0.0, min_h: 0.0, radius: -1, selected: -1, enabled: true, sense: SENSE_CLICK, prefix: wt(""), has_prefix: false, suffix: wt(""), has_suffix: false, gap: -1.0, wrap: -1 }
+    give back Button { text: w, shortcut: wt(""), has_shortcut: false, fill: -1, stroke_w: -1.0, stroke_c: 0, small: false, frame: -1, frame_when_inactive: true, min_w: 0.0, min_h: 0.0, radius: -1, selected: -1, enabled: true, sense: SENSE_CLICK | SENSE_FOCUSABLE, prefix: wt(""), has_prefix: false, suffix: wt(""), has_suffix: false, gap: -1.0, wrap: -1 }
 }
 
 -- Button::shortcut_text: a grow atom, then the text made weak.
@@ -682,7 +682,7 @@ task checkbox(u: Ui, checked: bool, text: word) -> Response {
     pilot outer_w = at_least(inner_w, s.interact_y)
     pilot outer_h = at_least(cross, min_side)
     pilot r = ui_allocate_space(u, outer_w, outer_h)
-    pilot resp = ui_interact(u, r, id, SENSE_CLICK)
+    pilot resp = ui_interact(u, r, id, SENSE_CLICK | SENSE_FOCUSABLE)
     resp.intrinsic_w = outer_w
     resp.intrinsic_h = outer_h
     if resp.clicked { resp.changed = true }

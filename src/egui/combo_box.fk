@@ -7,7 +7,7 @@
 use self::fmath::{fadd, fsub, fmul}
 use self::emath::{ERect, ALIGN_MIN, ALIGN_MAX, ALIGN_CENTER, rect_from_center_size, center_x, center_y, width, height, at_least, emax, shrink2, expand, expand2, align_size_within_rect}
 use self::style::{TS_BUTTON, WRAP_EXTEND, TRANSPARENT, style_wv}
-use self::context::{SENSE_CLICK}
+use self::context::{SENSE_CLICK, SENSE_FOCUSABLE}
 use self::shapes::{SK_INSIDE, SK_MIDDLE}
 use self::ui::{Ui, Response, ui_horizontal_begin, ui_scope_end, ui_make_persistent_id, ui_child, ui_end, ui_stk_set, ub_new, ub_max_rect, ui_available_rect_before_wrap, ui_available_width, ui_allocate_space, ui_interact, ui_is_rect_visible, ui_advance_cursor_after_rect, ui_wrap_mode, painter_noop, painter_rect_at, painter_path, painter_galley, galley_w, galley_h, response_state}
 use self::widgets::{WText, wt_galley}
@@ -49,7 +49,7 @@ task combo_button(u: Ui, button_id: int, text: WText, min_width: num) -> Respons
     pilot actual_w = at_least(fadd(fadd(galley_w(g), spacing), icon_w), minimum)
     pilot actual_h = emax(galley_h(g), icon_w)
     pilot r = ui_allocate_space(content, actual_w, actual_h)
-    pilot inner_resp = ui_interact(content, expand2(content.min_rect, mx, my), button_id, SENSE_CLICK)
+    pilot inner_resp = ui_interact(content, expand2(content.min_rect, mx, my), button_id, SENSE_CLICK | SENSE_FOCUSABLE)
     if ui_is_rect_visible(content, r) {
         pilot v = style_wv(content.style, response_state(inner_resp))
         pilot icon = align_size_within_rect(ALIGN_MAX, ALIGN_CENTER, icon_w, icon_w, r)
@@ -60,7 +60,7 @@ task combo_button(u: Ui, button_id: int, text: WText, min_width: num) -> Respons
     -- The frame.
     pilot m = expand2(content.min_rect, mx, my)
     pilot outer = ERect { x0: m.x0, y0: m.y0, x1: m.x1, y1: fadd(m.y0, at_least(height(m), s.interact_y)) }
-    pilot resp = ui_interact(u, outer, button_id, SENSE_CLICK)
+    pilot resp = ui_interact(u, outer, button_id, SENSE_CLICK | SENSE_FOCUSABLE)
     if ui_is_rect_visible(u, outer) {
         pilot v = style_wv(s, response_state(resp))
         painter_rect_at(u.painter, bg, expand(outer, v.expansion), v.cr_nw, v.cr_ne, v.cr_sw, v.cr_se, v.weak_bg_fill, v.bg_stroke_w, v.bg_stroke_c, SK_INSIDE)

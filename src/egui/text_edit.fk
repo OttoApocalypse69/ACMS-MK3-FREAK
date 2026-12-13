@@ -8,7 +8,7 @@
 use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fround}
 use self::emath::{ERect, ALIGN_MIN, ALIGN_MAX, rect, rect_from_min_size, width, height, at_least, at_most, emax, emin, expand, intersect, sub_margin, add_margin, align_size_within_rect, floor_ui}
 use self::style::{Style, WV, TS_MONOSPACE, TS_BODY, TRANSPARENT, style_wv, text_edit_bg_color}
-use self::context::{id_with, mem_find, mem_get_or_insert, md_d, in_ppp, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG}
+use self::context::{id_with, mem_find, mem_get_or_insert, md_d, in_ppp, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, SENSE_FOCUSABLE}
 use self::shapes::{SK_INSIDE}
 use self::text::{ELLIPSIS, NO_ROW_LIMIT, job_wrap, job_new, job_section, section_format, job_layout_options, layout_job, gl_get, L_RECT}
 use self::ui::{Ui, Response, Painter, ui_available_size, au_w, au_h, ui_allocate_space, ui_interact, ui_next_auto_id, ui_make_persistent_id, ui_is_rect_visible, response_state, painter_rect_at, painter_galley, painter_with_clip, galley_w, galley_h}
@@ -105,7 +105,7 @@ task te_show(u: Ui, te: TextEdit) -> Response {
         u.next_auto = u.next_auto.wrapping_add(1)
     }
     pilot mut sense = SENSE_HOVER
-    if te.interactive { sense = SENSE_CLICK | SENSE_DRAG }
+    if te.interactive { sense = SENSE_CLICK | SENSE_DRAG | SENSE_FOCUSABLE }
     -- AtomLayout::measure with Frame::new().inner_margin(margin).
     pilot mx = te.margin_x
     pilot my = te.margin_y

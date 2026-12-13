@@ -16,7 +16,7 @@ use self::fmath::{f32r, fadd, fsub, fmul, fdiv, round_to_pixels}
 use self::emath::{ERect, ALIGN_MIN, ALIGN_CENTER, ALIGN_MAX, rect, rect_from_min_size, rect_round_ui, width, height, contains, contains_rect, union, intersect, at_least, at_most, round_ui, anchor_size, align_sign, remap_clamp, inf}
 use self::style::{Style}
 use self::input::{ps_has_latest, ps_latest_x, ps_latest_y, ps_last_click_time, ps_last_move_time, ps_velocity_x, ps_velocity_y, ps_moved_too_much, ps_any_down, ps_any_pressed, ps_has_interact, ps_interact_x, ps_interact_y, ws_last_event, ws_is_scrolling}
-use self::context::{ORDER_MIDDLE, ORDER_FOREGROUND, ORDER_TOOLTIP, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, id_with, id_with_word, layer, layer_find, layer_move_to_top, layer_id_at, area_set, area_visible_last_frame, rect_contains_pointer, screen_rect, in_time, in_ppp, pw_id, pw_layer, pw_sense, pw_enabled, pl_set_tooltip, pl_add_popup, ppl_tooltip_of, ppl_popups_of, wtt_find, wtt_x0, wtt_y0, wtt_x1, wtt_y1, wtt_count, wtt_set}
+use self::context::{ORDER_MIDDLE, ORDER_FOREGROUND, ORDER_TOOLTIP, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, id_with, id_with_word, layer, layer_find, layer_move_to_top, layer_id_at, area_set, area_visible_last_frame, rect_contains_pointer, screen_rect, in_time, in_ppp, pw_id, pw_layer, pw_sense, pw_enabled, pl_set_tooltip, pl_add_popup, ppl_tooltip_of, ppl_popups_of, wtt_find, wtt_x0, wtt_y0, wtt_x1, wtt_y1, wtt_count, wtt_set, SENSE_FOCUSABLE}
 use self::ui::{Ui, Layout, Response, UK_POPUP, UK_TOOLTIP, UK_MENU, layout_top_down, ui_new, ui_end, ui_stk_set, ui_set_clip_rect, ui_multiply_opacity, ui_style_mut, ui_set_max_width, ub_new, ub_layer, ub_max_rect, ub_layout, ub_kind, create_widget, read_response, rr_found, sense_interactive, global_style}
 use self::containers::{FramePrep, frame_popup, frame_begin, frame_end}
 use self::widgets::{wt, label}
@@ -302,8 +302,8 @@ task area_begin(host: Ui, a: AreaOpts) -> AreaPrep {
     pilot mut sense = a.sense
     if sense < 0 {
         sense = SENSE_HOVER
-        if a.interactable { sense = SENSE_CLICK }
-        if a.movable { sense = SENSE_DRAG }
+        if a.interactable { sense = SENSE_CLICK | SENSE_FOCUSABLE }
+        if a.movable { sense = SENSE_DRAG | SENSE_FOCUSABLE }
     }
     pilot r0 = state_rect(pivot, px, py, w, h)
     pilot mr = create_widget(id_with_word(a.id, "move"), r0, intersect(r0, cr), sense, l, a.enabled)
@@ -406,7 +406,7 @@ shape PopupOpts {
 
 -- Popup::from_response: below the widget, by its interact rect.
 task popup_from_response(resp: Response) -> PopupOpts {
-    give back PopupOpts { id: id_with_word(resp.id, "popup"), anchor_kind: ANCHOR_RECT, anchor: resp.interact_rect, rect_align: RA_BOTTOM_START, kind: PK_POPUP, layer: resp.layer, gap: 0.0, width: -1.0, sense: SENSE_CLICK, interactable: true, layout: layout_top_down(ALIGN_MIN) }
+    give back PopupOpts { id: id_with_word(resp.id, "popup"), anchor_kind: ANCHOR_RECT, anchor: resp.interact_rect, rect_align: RA_BOTTOM_START, kind: PK_POPUP, layer: resp.layer, gap: 0.0, width: -1.0, sense: SENSE_CLICK | SENSE_FOCUSABLE, interactable: true, layout: layout_top_down(ALIGN_MIN) }
 }
 
 -- PopupAnchor::rect; pa_found says whether there is one.

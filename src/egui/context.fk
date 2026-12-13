@@ -11,10 +11,10 @@
 --     in paint order (GraphicLayers::drain).
 --   * widgets: the WidgetRects of this pass and the last one, for interaction.
 --   * input: the RawInput of this pass.
-use self::fmath::{f32r, fadd, fsub, fmul, fdiv}
-use self::emath::{ERect, rect, inf}
+use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fsqrt}
+use self::emath::{ERect, rect, inf, emin, emax}
 use self::shapes::{sh_d, sh_reset}
-use self::input::{input_begin_pass, ps_has_latest, ps_latest_x, ps_latest_y, ps_has_interact, ps_interact_x, ps_interact_y, ps_press_x, ps_press_y, ps_delta_x, ps_delta_y, ps_button_down, ps_button_pressed, ps_button_released, ps_any_down, ps_is_decidedly_dragging, ps_could_any_button_be_click, is_scroll_x, is_scroll_y, key_pressed, KEY_ESCAPE, pe_kind, pe_clicks, PE_PRESSED, PE_RELEASED}
+use self::input::{input_begin_pass, ps_has_latest, ps_latest_x, ps_latest_y, ps_has_interact, ps_interact_x, ps_interact_y, ps_press_x, ps_press_y, ps_delta_x, ps_delta_y, ps_button_down, ps_button_pressed, ps_button_released, ps_any_down, ps_is_decidedly_dragging, ps_could_any_button_be_click, is_scroll_x, is_scroll_y, key_pressed, KEY_ESCAPE, KEY_TAB, KEY_ARROW_UP, KEY_ARROW_DOWN, KEY_ARROW_LEFT, KEY_ARROW_RIGHT, MOD_SHIFT, MOD_ALT, MOD_COMMAND, ke_key, ke_pressed, ke_mods, pe_kind, pe_clicks, PE_PRESSED, PE_RELEASED}
 
 -- Order.
 pilot ORDER_BACKGROUND = 0
@@ -953,6 +953,7 @@ task ctx_begin_pass(w: num, h: num, time: num) -> void {
     in_screen_h = h
     in_time = time
     input_begin_pass(time, in_stable_dt, h)
+    focus_begin_pass()
     -- The pointer as the widgets of this port read it.
     in_has_pointer = ps_has_latest
     in_px = ps_latest_x
@@ -986,6 +987,7 @@ task ctx_begin_pass(w: num, h: num, time: num) -> void {
 
 task ctx_end_pass() -> void {
     drain_layers()
+    focus_end_pass()
     -- Swap this pass's widget lists in as last pass's (lists are references), then
     -- empty the old ones for the next pass.
     pilot t_id = pw_id
@@ -1121,4 +1123,305 @@ task remap_clamp_f(x: num, a0: num, a1: num, b0: num, b1: num) -> num {
 -- used it does so no parent scrolls too.
 task in_clear_scroll(axis: int) -> void {
     if axis == 0 { in_scroll_x = 0.0 } else { in_scroll_y = 0.0 }
+}
+
+
+-- ---------------------------------------------------------------------------------------
+-- Keyboard focus (egui memory::Focus, one viewport).
+--
+-- fo_* is the focused widget and its EventFilter (FF_* bits: the keys it wants to see
+-- itself instead of moving focus). Like egui, focus moves on Tab / Shift+Tab (to the next
+-- / previous widget interested in focus) and on the arrow keys (to the closest widget in
+-- that direction), and Escape drops it.
+
+pilot FF_TAB = 1
+pilot FF_HORIZONTAL = 2
+pilot FF_VERTICAL = 4
+pilot FF_ESCAPE = 8
+
+pilot FD_NONE = 0
+pilot FD_NEXT = 1
+pilot FD_PREVIOUS = 2
+pilot FD_UP = 3
+pilot FD_RIGHT = 4
+pilot FD_DOWN = 5
+pilot FD_LEFT = 6
+
+pilot mut fo_has = false
+pilot mut fo_id = 0
+pilot mut fo_filter = 0
+pilot mut fo_has_prev = false
+pilot mut fo_prev = 0
+pilot mut fo_has_two = false
+pilot mut fo_two = 0
+pilot mut fo_has_next = false
+pilot mut fo_next = 0
+pilot mut fo_dir = 0
+pilot mut fo_give_to_next = false
+pilot mut fo_has_last = false
+pilot mut fo_last = 0
+-- focus_widgets_cache: widgets that wanted focus, with their last known rects.
+pilot mut fc_id: List<int> = []
+pilot mut fc_x0: List<num> = []
+pilot mut fc_y0: List<num> = []
+pilot mut fc_x1: List<num> = []
+pilot mut fc_y1: List<num> = []
+-- PassState::used_ids: the interactive or focusable widgets of this pass and their rects.
+pilot mut fu_id: List<int> = []
+pilot mut fu_x0: List<num> = []
+pilot mut fu_y0: List<num> = []
+pilot mut fu_x1: List<num> = []
+pilot mut fu_y1: List<num> = []
+
+task focus_set(id: int) -> void {
+    fo_has = true
+    fo_id = id
+    fo_filter = 0
+}
+
+task focus_clear() -> void {
+    fo_has = false
+    fo_filter = 0
+}
+
+-- EventFilter::matches for a key event.
+task filter_matches(filter: int, key: int) -> bool {
+    if key == KEY_TAB { give back (filter & FF_TAB) != 0 }
+    if key == KEY_ARROW_UP or key == KEY_ARROW_DOWN { give back (filter & FF_VERTICAL) != 0 }
+    if key == KEY_ARROW_LEFT or key == KEY_ARROW_RIGHT { give back (filter & FF_HORIZONTAL) != 0 }
+    if key == KEY_ESCAPE { give back (filter & FF_ESCAPE) != 0 }
+    give back true
+}
+
+-- Focus::begin_pass, after input_begin_pass.
+task focus_begin_pass() -> void {
+    fo_has_two = fo_has_prev
+    fo_two = fo_prev
+    fo_has_prev = fo_has
+    fo_prev = fo_id
+    if fo_has_next {
+        focus_set(fo_next)
+        fo_has_next = false
+    }
+    pilot mut filter = 0
+    if fo_has { filter = fo_filter }
+    fo_dir = FD_NONE
+    for each i in 0..ke_key.length() {
+        pilot key = ke_key[i]
+        if ke_pressed[i] and not filter_matches(filter, key) {
+            pilot m = ke_mods[i]
+            pilot mut d = -1
+            if m == 0 {
+                if key == KEY_ARROW_UP { d = FD_UP }
+                if key == KEY_ARROW_RIGHT { d = FD_RIGHT }
+                if key == KEY_ARROW_DOWN { d = FD_DOWN }
+                if key == KEY_ARROW_LEFT { d = FD_LEFT }
+                if key == KEY_TAB { d = FD_NEXT }
+                if key == KEY_ESCAPE {
+                    focus_clear()
+                    d = FD_NONE
+                }
+            }
+            -- Modifiers::shift_only: shift without alt or command.
+            if key == KEY_TAB and (m & MOD_SHIFT) != 0 and (m & (MOD_ALT | MOD_COMMAND)) == 0 { d = FD_PREVIOUS }
+            if d >= 0 { fo_dir = d }
+        }
+    }
+}
+
+task fu_find(id: int) -> int {
+    pilot mut i = fu_id.length() - 1
+    while i >= 0 {
+        if fu_id[i] == id { give back i }
+        i = i - 1
+    }
+    give back -1
+}
+
+-- PassState::used_ids.insert (Context::check_for_id_clash).
+task focus_note_used(id: int, r: ERect) -> void {
+    pilot at = fu_find(id)
+    if at >= 0 {
+        fu_x0[at] = r.x0
+        fu_y0[at] = r.y0
+        fu_x1[at] = r.x1
+        fu_y1[at] = r.y1
+        give back
+    }
+    fu_id.push(id)
+    fu_x0.push(r.x0)
+    fu_y0.push(r.y0)
+    fu_x1.push(r.x1)
+    fu_y1.push(r.y1)
+}
+
+-- Focus::end_pass with this pass's used ids.
+task focus_end_pass() -> void {
+    if fo_dir >= FD_UP {
+        pilot found = find_widget_in_direction()
+        if found_has { focus_set(found) }
+    }
+    if fo_has {
+        pilot recently_gained = not (fo_has_prev and fo_prev == fo_id)
+        -- Dead man's switch: the focused widget is gone.
+        if not recently_gained and fu_find(fo_id) < 0 { focus_clear() }
+    }
+    fu_id.clear()
+    fu_x0.clear()
+    fu_y0.clear()
+    fu_x1.clear()
+    fu_y1.clear()
+}
+
+task had_focus_last_frame(id: int) -> bool {
+    give back fo_has_prev and fo_prev == id
+}
+
+task has_focus(id: int) -> bool {
+    give back fo_has and fo_id == id
+}
+
+task lost_focus(id: int) -> bool {
+    pilot recent = (fo_has_prev and fo_prev == id) or (fo_has_two and fo_two == id)
+    give back recent and not has_focus(id)
+}
+
+task gained_focus(id: int) -> bool {
+    give back not had_focus_last_frame(id) and has_focus(id)
+}
+
+task request_focus(id: int) -> void {
+    focus_set(id)
+}
+
+task surrender_focus(id: int) -> void {
+    if fo_has and fo_id == id { focus_clear() }
+}
+
+-- Memory::set_focus_lock_filter.
+task set_focus_lock_filter(id: int, filter: int) -> void {
+    if had_focus_last_frame(id) and has_focus(id) { fo_filter = filter }
+}
+
+task fc_find(id: int) -> int {
+    for each i in 0..fc_id.length() {
+        if fc_id[i] == id { give back i }
+    }
+    give back -1
+}
+
+-- Focus::interested_in_focus.
+task interested_in_focus(id: int) -> void {
+    if fc_find(id) < 0 {
+        fc_id.push(id)
+        fc_x0.push(0.0 - inf())
+        fc_y0.push(0.0 - inf())
+        fc_x1.push(inf())
+        fc_y1.push(inf())
+    }
+    if fo_give_to_next and not had_focus_last_frame(id) {
+        focus_set(id)
+        fo_give_to_next = false
+    } else {
+        if has_focus(id) {
+            if fo_dir == FD_NEXT {
+                focus_clear()
+                fo_give_to_next = true
+                fo_dir = FD_NONE
+            } else {
+                if fo_dir == FD_PREVIOUS {
+                    fo_has_next = fo_has_last
+                    fo_next = fo_last
+                    fo_dir = FD_NONE
+                }
+            }
+        } else {
+            if fo_dir == FD_NEXT and not fo_has and not fo_give_to_next {
+                focus_set(id)
+                fo_dir = FD_NONE
+            } else {
+                if fo_dir == FD_PREVIOUS and not fo_has and not fo_give_to_next {
+                    if fo_has_last { focus_set(fo_last) } else { focus_clear() }
+                    fo_dir = FD_NONE
+                }
+            }
+        }
+    }
+    fo_has_last = true
+    fo_last = id
+}
+
+-- Context::create_widget's focus part: widgets that can take focus say so, the others
+-- give it up.
+task widget_focus(id: int, r: ERect, sense: int, enabled: bool, allow_focus: bool) -> void {
+    pilot focusable = (sense & SENSE_FOCUSABLE) != 0
+    if allow_focus {
+        if enabled and focusable { interested_in_focus(id) } else { surrender_focus(id) }
+    }
+    if (sense & 3) != 0 or focusable { focus_note_used(id, r) }
+}
+
+task range_diff(a0: num, a1: num, b0: num, b1: num) -> num {
+    pilot span = fsub(emin(a1, b1), emax(a0, b0))
+    pilot overlap = emax(span, 0.0)
+    if overlap >= fmul(0.5, emin(fsub(b1, b0), fsub(a1, a0))) { give back 0.0 }
+    give back fsub(fmul(0.5, fadd(a0, a1)), fmul(0.5, fadd(b0, b1)))
+}
+
+pilot mut found_has = false
+
+-- Focus::find_widget_in_direction.
+task find_widget_in_direction() -> int {
+    found_has = false
+    if not fo_has { give back 0 }
+    pilot mut sx = 0.0
+    pilot mut sy = 0.0
+    if fo_dir == FD_UP { sy = -1.0 }
+    if fo_dir == FD_RIGHT { sx = 1.0 }
+    if fo_dir == FD_DOWN { sy = 1.0 }
+    if fo_dir == FD_LEFT { sx = -1.0 }
+    -- Keep the cached widgets used this pass, with their new rects.
+    pilot mut k_id: List<int> = []
+    pilot mut k_x0: List<num> = []
+    pilot mut k_y0: List<num> = []
+    pilot mut k_x1: List<num> = []
+    pilot mut k_y1: List<num> = []
+    for each i in 0..fc_id.length() {
+        pilot u = fu_find(fc_id[i])
+        if u >= 0 {
+            k_id.push(fc_id[i])
+            k_x0.push(fu_x0[u])
+            k_y0.push(fu_y0[u])
+            k_x1.push(fu_x1[u])
+            k_y1.push(fu_y1[u])
+        }
+    }
+    fc_id = k_id
+    fc_x0 = k_x0
+    fc_y0 = k_y0
+    fc_x1 = k_x1
+    fc_y1 = k_y1
+    pilot cur = fc_find(fo_id)
+    if cur < 0 { give back 0 }
+    pilot mut best_score = inf()
+    pilot mut best = 0
+    pilot cone = f32r(0.7071067811865476)
+    for each i in 0..fc_id.length() {
+        if fc_id[i] != fo_id {
+            pilot dx = f32r(range_diff(fc_x0[i], fc_x1[i], fc_x0[cur], fc_x1[cur]))
+            pilot dy = f32r(range_diff(fc_y0[i], fc_y1[i], fc_y0[cur], fc_y1[cur]))
+            pilot len = fsqrt(fadd(fmul(dx, dx), fmul(dy, dy)))
+            pilot mut acos = 0.0
+            if len > 0.0 { acos = f32r(fadd(fmul(fdiv(dx, len), sx), fmul(fdiv(dy, len), sy))) }
+            if cone <= acos {
+                pilot score = fdiv(len, fmul(acos, acos))
+                if score < best_score {
+                    best_score = score
+                    best = fc_id[i]
+                    found_has = true
+                }
+            }
+        }
+    }
+    give back best
 }
