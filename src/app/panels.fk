@@ -3,16 +3,19 @@
 -- Each panel draws into the Ui egui_dock gives its tab. The editor is the core's (ed_*).
 -- Until the app's command registry is ported, panels change the editor directly where
 -- panels.rs runs a command (app_* seams below).
-use self::heap::{hp_get}
+use self::heap::{hp_get, hp_set, hp_len, hp_free}
+use self::stroke::{Brush, BRUSH_ROUND, BRUSH_SQUARE, MAX_BRUSH_SIZE, brush_new, brush_is_custom}
+use self::tool::{OPT_INK, OPT_PIXEL_PERFECT, OPT_SHAPE_FILLED, OPT_FILL_CONTIGUOUS, OPT_TOLERANCE, OPT_GRADIENT_DITHER, OPT_TILE, OPT_TILE_AUTO, OPTION_BRUSH, OPTION_INK, OPTION_PIXEL_PERFECT, OPTION_SHAPE_FILL, OPTION_SIMILARITY, OPTION_GRADIENT, OPTION_TILES, OPTION_SLICES, OPTION_SELECTION_MODE, INK_KIND_COUNT, INK_KIND_SHADE, ink_kind_name}
+use self::slider::{Slider, sl_int, sl_show}
 use self::color::{color_to_hex, color_from_hex}
-use self::editor::{ed_primary, ed_secondary, ed_set_primary, ed_set_secondary, ed_swap_colors, ed_tool_count, ed_tool_id, ed_tool_name, ed_active_tool, ed_document}
+use self::editor::{ed_primary, ed_secondary, ed_set_primary, ed_set_secondary, ed_swap_colors, ed_tool_count, ed_tool_id, ed_tool_name, ed_active_tool, ed_document, ed_tool_options, ed_options, ed_brush, ed_set_brush}
 use self::emath::{ERect, height, intersect, ALIGN_MIN, ALIGN_CENTER}
-use self::fmath::{fmul, fclamp}
+use self::fmath::{fmul, fsub, fclamp}
 use self::style::{Style, TS_MONOSPACE, WRAP_TRUNCATE, tokens}
 use self::context::{SENSE_CLICK, SENSE_DRAG}
 use self::shapes::{SK_INSIDE}
-use self::ui::{Ui, Response, ui_horizontal_begin, ui_scope_begin, ui_scope_end, ui_style_mut, ui_available_width, ui_available_rect_before_wrap, ui_allocate_exact_size, ae_rect, painter_with_clip, painter_rect_filled, painter_rect_stroke, ub_new, ub_max_rect, ui_with_layout_begin, layout_top_down, layout_top_down_justified, ui_add_space}
-use self::widgets::{WText, rich, wt_weak, label, ui_button, ui_heading, button_new, button_selected, button_frame, button_ui, Button}
+use self::ui::{Ui, Response, ui_horizontal_begin, ui_scope_begin, ui_scope_end, ui_style_mut, ui_available_width, ui_available_rect_before_wrap, ui_allocate_exact_size, ae_rect, painter_with_clip, painter_rect_filled, painter_rect_stroke, ub_new, ub_max_rect, ui_with_layout_begin, layout_top_down, layout_top_down_justified, ui_add_space, ui_horizontal_wrapped_begin}
+use self::widgets::{WText, rich, wt_weak, label, ui_label, checkbox, ui_button, ui_heading, button_new, button_selected, button_frame, button_ui, Button}
 use self::text_edit::{te_singleline, te_font, te_desired_width, te_show}
 use self::ecolor::{Hsva, hsva_from_srgba_unmultiplied, hsva_to_srgba_unmultiplied}
 use self::color_picker::{color_picker_hsva_2d, ALPHA_ONLY_BLEND}
@@ -50,6 +53,107 @@ task tools(u: Ui, ed: int) -> void {
         if selectable_label(l, active == id, ed_tool_name(ed, i)).clicked { tools_clicked = id }
     }
     ui_scope_end(u, l)
+}
+
+-- ---------------------------------------------------------------------------
+-- Tool options.
+
+-- A checkbox that changes an OPT_* flag (panels.rs toggle; the app runs a command).
+task toggle(u: Ui, ed: int, slot: int, text: word) -> void {
+    pilot opts = ed_options(ed)
+    pilot on = hp_get(opts, slot) != 0
+    if checkbox(u, on, text).changed {
+        if on { hp_set(opts, slot, 0) } else { hp_set(opts, slot, 1) }
+    }
+}
+
+-- The slider takes the width the panel has, leaving room for the number.
+task options_slider_width(u: Ui) -> void {
+    pilot s = ui_style_mut(u)
+    pilot mut w = fsub(ui_available_width(u), 56.0)
+    if w < 40.0 { w = 40.0 }
+    s.slider_width = w
+}
+
+task weak_label(u: Ui, text: word) -> void {
+    label(u, wt_weak(rich(text)))
+}
+
+task tool_options(u: Ui, ed: int) -> void {
+    pilot kinds = ed_tool_options(ed)
+    if hp_len(kinds) == 0 {
+        hp_free(kinds)
+        weak_label(u, "This tool has no options.")
+        give back
+    }
+    pilot opts = ed_options(ed)
+    for each i in 0..hp_len(kinds) {
+        pilot kind = hp_get(kinds, i)
+        if kind == OPTION_BRUSH {
+            pilot brush = ed_brush(ed)
+            if brush_is_custom(brush) {
+                ui_label(u, "Custom brush, {brush.image.w} × {brush.image.h}")
+            } else {
+                ui_label(u, "Brush size")
+                options_slider_width(u)
+                pilot sl = sl_int(brush.size, 1, MAX_BRUSH_SIZE)
+                if sl_show(u, sl).changed { ed_set_brush(ed, brush_new(brush.kind, sl.value.to_int())) }
+                ui_label(u, "Brush shape")
+            }
+            pilot h = ui_horizontal_begin(u)
+            pilot custom = brush_is_custom(brush)
+            if selectable_label(h, not custom and brush.kind == BRUSH_ROUND, "Round").clicked { ed_set_brush(ed, brush_new(BRUSH_ROUND, brush.size)) }
+            if selectable_label(h, not custom and brush.kind == BRUSH_SQUARE, "Square").clicked { ed_set_brush(ed, brush_new(BRUSH_SQUARE, brush.size)) }
+            ui_scope_end(u, h)
+        }
+        if kind == OPTION_INK {
+            ui_label(u, "Ink")
+            pilot ink = hp_get(opts, OPT_INK)
+            pilot w = ui_horizontal_wrapped_begin(u)
+            for each k in 0..INK_KIND_COUNT {
+                if selectable_label(w, ink == k, ink_kind_name(k)).clicked { hp_set(opts, OPT_INK, k) }
+            }
+            ui_scope_end(u, w)
+            -- TODO: the dither pattern picker (pattern_picker).
+            if ink == INK_KIND_SHADE {
+                weak_label(u, "The palette has no ramps yet. Make one in the Palette panel.")
+            }
+        }
+        if kind == OPTION_PIXEL_PERFECT { toggle(u, ed, OPT_PIXEL_PERFECT, "Pixel-perfect") }
+        -- OPTION_SYMMETRY shows nothing without a document. TODO: the symmetry ComboBox.
+        if kind == OPTION_SHAPE_FILL {
+            toggle(u, ed, OPT_SHAPE_FILLED, "Filled")
+            weak_label(u, "Hold Shift for a square or circle.")
+        }
+        if kind == OPTION_SIMILARITY {
+            toggle(u, ed, OPT_FILL_CONTIGUOUS, "Contiguous")
+            ui_label(u, "Tolerance")
+            options_slider_width(u)
+            pilot sl = sl_int(hp_get(opts, OPT_TOLERANCE), 0, 255)
+            if sl_show(u, sl).changed { hp_set(opts, OPT_TOLERANCE, sl.value.to_int()) }
+        }
+        if kind == OPTION_GRADIENT {
+            toggle(u, ed, OPT_GRADIENT_DITHER, "Dithered")
+            weak_label(u, "From the primary to the secondary colour.")
+        }
+        if kind == OPTION_TILES {
+            toggle(u, ed, OPT_TILE_AUTO, "Auto mode")
+            pilot tile = hp_get(opts, OPT_TILE)
+            if tile == 0 {
+                weak_label(u, "Placing no tile: the stamp clears cells.")
+            } else {
+                weak_label(u, "Placing tile {tile}. Pick another in the Tileset panel.")
+            }
+            weak_label(u, "The right button clears a cell.")
+        }
+        if kind == OPTION_SLICES {
+            -- TODO: the selected slice's name and its Edit/Delete buttons.
+            weak_label(u, "No slice selected.")
+            weak_label(u, "Drag to make a slice. Click one to select it.")
+        }
+        if kind == OPTION_SELECTION_MODE { weak_label(u, "Shift adds, Alt subtracts, both intersect.") }
+    }
+    hp_free(kinds)
 }
 
 -- ---------------------------------------------------------------------------
