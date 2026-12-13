@@ -1,0 +1,235 @@
+-- acms::layers: the Layers panel (acms-app layers_panel.rs): the layer tree from top to
+-- bottom, with the selected layer's blend mode and opacity above it.
+--
+--     layers(u, ed, me)
+--
+-- Painted like the Rust panel. Clicking, renaming and dragging rows run layer.* commands,
+-- which come with the command registry and input: until then the panel only shows.
+use self::heap::{hp_len, hp_free}
+use self::fmath::{fadd, fsub, fmul, gamma_multiply}
+use self::emath::{ERect, ALIGN_MIN, ALIGN_CENTER, rect, rect_from_min_size, rect_from_center_size, center_x, center_y}
+use self::layer::{Slot, BLEND_NORMAL, walk_len, walk_layer, walk_depth, walk_shown, layer_id, layer_name, layer_visible, layer_is_group, layer_is_reference, layer_has_pixels, layer_collapsed, layer_child_count, layer_locked, layer_alpha_lock, layer_opacity, layer_blend, blend_name}
+use self::sprite::{sprite_layer, sprite_walk_top_down, sprite_slot_of, sprite_siblings}
+use self::document::{doc_sprite, doc_active_layer}
+use self::editor::{ed_document}
+use self::style::{TS_BODY, TRANSPARENT, text_color, weak_text_color}
+use self::context::{SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, id_with, id_word}
+use self::shapes::{SK_INSIDE, SK_MIDDLE}
+use self::ui::{Ui, ui_horizontal_wrapped_begin, ui_horizontal_begin, ui_scope, ui_scope_end, ui_style_mut, ui_disable, ui_available_width, ui_allocate_exact_size, ae_rect, ui_interact, ui_rect_contains_pointer, painter_rect_filled, painter_rect_stroke, painter_circle, painter_line_segment, painter_path}
+use self::widgets::{rich, wt, wt_weak, label, button_new, button_enabled, ui_separator, painter_text}
+use self::slider::{sl_int, sl_show}
+use self::combo_box::{combo_box}
+
+pilot ROW_HEIGHT = 26.0
+-- How far the contents of a group are shifted to the right.
+pilot INDENT = 14.0
+pilot FOLD_WIDTH = 16.0
+pilot ICON_WIDTH = 22.0
+
+-- What the panel keeps between frames. The rename field, the row being dragged and the
+-- opacity drag counter come with input.
+shape LayersUi {
+    opacity_drag: int
+}
+
+task layers_ui_new() -> LayersUi {
+    give back LayersUi { opacity_drag: 0 }
+}
+
+-- layer_commands.rs can_delete: the layer is inside a group or has siblings.
+task can_delete(s: int, active: int) -> bool {
+    if sprite_layer(s, active) == 0 { give back false }
+    pilot slot = sprite_slot_of(s, active)
+    if slot.parent != 0 { give back true }
+    give back hp_len(sprite_siblings(s, slot.parent)) > 1
+}
+
+task toolbar(u: Ui, s: int, active: int) -> void {
+    pilot h = ui_horizontal_wrapped_begin(u)
+    pilot hs = ui_style_mut(h)
+    hs.item_x = 4.0
+    hs.item_y = 4.0
+    button_enabled(h, button_new(wt("New")), true)
+    button_enabled(h, button_new(wt("Group")), true)
+    button_enabled(h, button_new(wt("Copy")), true)
+    button_enabled(h, button_new(wt("Delete")), can_delete(s, active))
+    ui_scope_end(u, h)
+}
+
+-- Blend mode and opacity of the selected layer. blends is false for a layer that has an
+-- opacity but no blend mode.
+task properties(u: Ui, me: LayersUi, opacity: int, blend: int, blends: bool) -> void {
+    pilot h = ui_horizontal_begin(u)
+    pilot b = ui_scope(h)
+    if not blends { ui_disable(b) }
+    combo_box(b, id_word("layer_blend"), wt(blend_name(blend)), 92.0)
+    ui_scope_end(h, b)
+    pilot percent = math::floor(opacity.to_num() / 255.0 * 100.0 + 0.5).to_int()
+    pilot hs = ui_style_mut(h)
+    pilot mut w = fsub(ui_available_width(h), 62.0)
+    if w < 40.0 { w = 40.0 }
+    hs.slider_width = w
+    pilot sl = sl_int(percent, 0, 100)
+    sl.suffix = "%"
+    sl_show(h, sl)
+    ui_scope_end(u, h)
+}
+
+-- A small triangle: pointing right when the group is folded, down when it is open.
+task paint_fold(u: Ui, cx: num, cy: num, collapsed: bool, color: int) -> void {
+    pilot mut pts: List<num> = []
+    if collapsed {
+        pts.push(fsub(cx, 2.5))
+        pts.push(fsub(cy, 4.0))
+        pts.push(fsub(cx, 2.5))
+        pts.push(fadd(cy, 4.0))
+        pts.push(fadd(cx, 3.5))
+        pts.push(cy)
+    } else {
+        pts.push(fsub(cx, 4.0))
+        pts.push(fsub(cy, 2.5))
+        pts.push(fadd(cx, 4.0))
+        pts.push(fsub(cy, 2.5))
+        pts.push(cx)
+        pts.push(fadd(cy, 3.5))
+    }
+    painter_path(u.painter, pts, true, color, 0.0, TRANSPARENT, SK_MIDDLE)
+}
+
+-- An eye when the layer is visible, a short dash when it is not.
+task paint_eye(u: Ui, cx: num, cy: num, visible: bool, color: int, weak: int) -> void {
+    if visible {
+        painter_circle(u.painter, cx, cy, 5.0, TRANSPARENT, 1.5, color)
+        painter_circle(u.painter, cx, cy, 2.0, color, 0.0, TRANSPARENT)
+    } else {
+        painter_line_segment(u.painter, fsub(cx, 4.0), cy, fadd(cx, 4.0), cy, 1.5, weak)
+    }
+}
+
+-- A padlock: solid when locked, a faint outline when not.
+task paint_lock(u: Ui, cx: num, cy: num, locked: bool, color: int, weak: int) -> void {
+    pilot body = rect_from_center_size(cx, fadd(cy, 2.5), 10.0, 7.0)
+    if locked {
+        painter_circle(u.painter, cx, fsub(cy, 2.0), 3.0, TRANSPARENT, 1.5, color)
+        painter_rect_filled(u.painter, body, 2, color)
+    } else {
+        painter_rect_stroke(u.painter, body, 2, 1.0, gamma_multiply(weak, 0.6), SK_INSIDE)
+    }
+}
+
+-- A little checkerboard, the usual picture for transparency: solid when the alpha is locked.
+task paint_alpha_lock(u: Ui, cx: num, cy: num, locked: bool, color: int, weak: int) -> void {
+    pilot frame = rect_from_center_size(cx, cy, 10.0, 10.0)
+    pilot mut ink = TRANSPARENT
+    pilot mut outline = gamma_multiply(weak, 0.6)
+    if locked {
+        ink = color
+        outline = color
+    }
+    painter_rect_filled(u.painter, rect_from_min_size(frame.x0, frame.y0, 5.0, 5.0), 0, ink)
+    painter_rect_filled(u.painter, rect_from_min_size(center_x(frame), center_y(frame), 5.0, 5.0), 0, ink)
+    painter_rect_stroke(u.painter, frame, 1, 1.0, outline, SK_INSIDE)
+}
+
+-- A small framed picture: a sun over a hill.
+task paint_reference(u: Ui, cx: num, cy: num, color: int) -> void {
+    pilot frame = rect_from_center_size(cx, cy, 12.0, 10.0)
+    painter_rect_stroke(u.painter, frame, 1, 1.0, color, SK_INSIDE)
+    painter_circle(u.painter, fadd(cx, 2.5), fsub(cy, 1.5), 1.2, color, 0.0, TRANSPARENT)
+    pilot mut pts: List<num> = []
+    pts.push(fsub(cx, 4.0))
+    pts.push(fadd(cy, 3.0))
+    pts.push(fsub(cx, 1.0))
+    pts.push(fsub(cy, 0.5))
+    pts.push(fadd(cx, 2.0))
+    pts.push(fadd(cy, 3.0))
+    painter_path(u.painter, pts, false, TRANSPARENT, 1.0, color, SK_MIDDLE)
+}
+
+task rows(u: Ui, s: int, active: int) -> void {
+    pilot style = u.style
+    pilot text = text_color(style)
+    pilot weak = weak_text_color(style)
+    -- Rows sit directly under one another.
+    pilot us = ui_style_mut(u)
+    us.item_y = 0.0
+    pilot walk = sprite_walk_top_down(s)
+    pilot mut folded_at = -1
+    for each i in 0..walk_len(walk) {
+        pilot l = walk_layer(walk, i)
+        pilot depth = walk_depth(walk, i)
+        -- Skip what is inside a folded group.
+        pilot inside_folded = folded_at >= 0 and depth > folded_at
+        if not inside_folded {
+            folded_at = -1
+            if layer_is_group(l) and layer_collapsed(l) { folded_at = depth }
+            row(u, l, depth, walk_shown(walk, i), active, text, weak)
+        }
+    }
+    hp_free(walk)
+}
+
+task row(u: Ui, l: int, depth: int, shown: bool, active: int, text: int, weak: int) -> void {
+    pilot id = layer_id(l)
+    ui_allocate_exact_size(u, ui_available_width(u), ROW_HEIGHT, SENSE_HOVER)
+    pilot r = ae_rect
+    pilot x0 = fadd(r.x0, fmul(depth.to_num(), INDENT))
+    pilot fold = rect_from_min_size(x0, r.y0, FOLD_WIDTH, ROW_HEIGHT)
+    pilot eye = rect_from_min_size(fold.x1, r.y0, ICON_WIDTH, ROW_HEIGHT)
+    pilot lock = rect_from_min_size(eye.x1, r.y0, ICON_WIDTH, ROW_HEIGHT)
+    pilot alpha = rect_from_min_size(lock.x1, r.y0, ICON_WIDTH, ROW_HEIGHT)
+    pilot name = rect(fadd(alpha.x1, 2.0), r.y0, r.x1, r.y1)
+    pilot rid = id_with(id_with(u.id, id_word("layer")), id)
+    if id == active {
+        painter_rect_filled(u.painter, r, 4, u.style.selection_bg)
+    } else {
+        if ui_rect_contains_pointer(u, r) { painter_rect_filled(u.painter, r, 4, u.style.w_inactive.weak_bg_fill) }
+    }
+    pilot mut color = weak
+    if shown { color = text }
+    if layer_is_group(l) {
+        ui_interact(u, fold, id_with(rid, id_word("fold")), SENSE_CLICK)
+        paint_fold(u, center_x(fold), center_y(fold), layer_collapsed(l), color)
+    }
+    ui_interact(u, eye, id_with(rid, id_word("eye")), SENSE_CLICK)
+    paint_eye(u, center_x(eye), center_y(eye), layer_visible(l), color, weak)
+    if layer_has_pixels(l) {
+        ui_interact(u, lock, id_with(rid, id_word("lock")), SENSE_CLICK)
+        paint_lock(u, center_x(lock), center_y(lock), layer_locked(l), color, weak)
+        ui_interact(u, alpha, id_with(rid, id_word("alpha")), SENSE_CLICK)
+        paint_alpha_lock(u, center_x(alpha), center_y(alpha), layer_alpha_lock(l), color, weak)
+    } else {
+        if layer_is_reference(l) {
+            ui_interact(u, lock, id_with(rid, id_word("reference")), SENSE_HOVER)
+            paint_reference(u, center_x(lock), center_y(lock), color)
+        }
+    }
+    ui_interact(u, name, id_with(rid, id_word("name")), SENSE_CLICK | SENSE_DRAG)
+    painter_text(u.painter, u.style, fadd(name.x0, 2.0), center_y(name), ALIGN_MIN, ALIGN_CENTER, layer_name(l), TS_BODY, color)
+}
+
+-- layers_panel.rs show.
+task layers(u: Ui, ed: int, me: LayersUi) -> void {
+    pilot d = ed_document(ed)
+    if d == 0 {
+        label(u, wt_weak(rich("No sprite open")))
+        give back
+    }
+    pilot s = doc_sprite(d)
+    pilot active = doc_active_layer(d)
+    pilot al = sprite_layer(s, active)
+    pilot is_image = al != 0 and layer_has_pixels(al)
+    pilot is_reference = al != 0 and layer_is_reference(al)
+    toolbar(u, s, active)
+    -- Shown greyed out for a group rather than hidden, so the rows below never jump.
+    pilot mut opacity = 255
+    pilot mut blend = BLEND_NORMAL
+    if is_image or is_reference { opacity = layer_opacity(al) }
+    if is_image { blend = layer_blend(al) }
+    pilot p = ui_scope(u)
+    if not (is_image or is_reference) { ui_disable(p) }
+    properties(p, me, opacity, blend, is_image)
+    ui_scope_end(u, p)
+    ui_separator(u)
+    rows(u, s, active)
+}

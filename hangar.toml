@@ -73,6 +73,7 @@ appstate = "src/app/appstate.fk"
 timeline = "src/app/timeline.fk"
 panels = "src/app/panels.fk"
 canvas = "src/app/canvas.fk"
+layers = "src/app/layers.fk"
 shapecmp = "src/app/shapecmp.fk"
 app = "src/app/app.fk"
 
