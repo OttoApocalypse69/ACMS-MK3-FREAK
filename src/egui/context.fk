@@ -213,6 +213,15 @@ task layer(order: int, id: int) -> int {
     give back ly_order.length() - 1
 }
 
+-- The layer index of LayerId (order, id) if there is one; -1 if not.
+task layer_find(order: int, id: int) -> int {
+    ly_init()
+    for each i in 0..ly_order.length() {
+        if ly_order[i] == order and ly_id[i] == id { give back i }
+    }
+    give back -1
+}
+
 pilot LAYER_BACKGROUND_ID = 0x0B4C6B9A
 
 task layer_background() -> int {
@@ -230,21 +239,32 @@ task layer_move_to_top(l: int) -> void {
 
 pilot mut en_layer: List<int> = [0]
 pilot mut en_rec: List<int> = [0]
+-- How many records in a row the entry holds (Shape::Vec holds more than one).
+pilot mut en_cnt: List<int> = [0]
 
 task en_reset() -> void {
     en_layer.clear()
     en_rec.clear()
+    en_cnt.clear()
 }
 
 -- Adds an entry for the record that starts at `start` in sh_d (-1 = Noop); its index.
 task en_add(l: int, start: int) -> int {
     en_layer.push(l)
     en_rec.push(start)
+    en_cnt.push(1)
     give back en_layer.length() - 1
 }
 
 task en_set(idx: int, start: int) -> void {
     en_rec[idx] = start
+    en_cnt[idx] = 1
+}
+
+-- Sets a Shape::Vec of n records written one after the other from `start`.
+task en_set_n(idx: int, start: int, n: int) -> void {
+    en_rec[idx] = start
+    en_cnt[idx] = n
 }
 
 -- GraphicLayers::drain: the records in paint order, back into sh_d.
@@ -268,9 +288,12 @@ task drain_layers() -> void {
                 done_layer[best] = true
                 for each e in 0..en_layer.length() {
                     if en_layer[e] == best and en_rec[e] >= 0 {
-                        pilot at = en_rec[e]
-                        pilot n = sh_d[at + 1].to_int()
-                        for each k in 0..n { out.push(sh_d[at + k]) }
+                        pilot mut at = en_rec[e]
+                        for each r in 0..en_cnt[e] {
+                            pilot n = sh_d[at + 1].to_int()
+                            for each k in 0..n { out.push(sh_d[at + k]) }
+                            at = at + n
+                        }
                     }
                 }
             }
@@ -422,8 +445,10 @@ pilot mut ar_y0: List<num> = []
 pilot mut ar_x1: List<num> = []
 pilot mut ar_y1: List<num> = []
 pilot mut ar_interactable: List<bool> = []
--- Pass number the area was last shown in (visible this pass or the last one).
+-- Pass number the area was last shown in (visible this pass or the last one), and the
+-- pass it was shown in before that.
 pilot mut ar_shown: List<int> = []
+pilot mut ar_prev: List<int> = []
 
 task area_set(l: int, r: ERect, interactable: bool) -> void {
     pilot mut at = -1
@@ -438,14 +463,27 @@ task area_set(l: int, r: ERect, interactable: bool) -> void {
         ar_y1.push(r.y1)
         ar_interactable.push(interactable)
         ar_shown.push(pass_nr)
+        ar_prev.push(-10)
         give back
     }
+    if ar_shown[at] != pass_nr { ar_prev[at] = ar_shown[at] }
     ar_x0[at] = r.x0
     ar_y0[at] = r.y0
     ar_x1[at] = r.x1
     ar_y1[at] = r.y1
     ar_interactable[at] = interactable
     ar_shown[at] = pass_nr
+}
+
+-- Areas::visible_last_frame: the area of layer l was shown in the last pass.
+task area_visible_last_frame(l: int) -> bool {
+    for each i in 0..ar_layer.length() {
+        if ar_layer[i] == l {
+            if ar_shown[i] == pass_nr { give back ar_prev[i] == pass_nr - 1 }
+            give back ar_shown[i] == pass_nr - 1
+        }
+    }
+    give back false
 }
 
 -- Memory::layer_id_at: the top visible, interactable area under (x, y); -1 if none.
@@ -812,6 +850,83 @@ task dragged_id_is(id: int) -> bool {
 pilot mut pass_nr = 0
 pilot mut ctx_ready = false
 
+-- PassState::layers (this pass, pl_*; the last pass, ppl_*): per layer, the widget showing a
+-- tooltip (-1 none; the first wins) and how many popups are open in it.
+pilot mut pl_layer: List<int> = []
+pilot mut pl_tooltip: List<int> = []
+pilot mut pl_popups: List<int> = []
+pilot mut ppl_layer: List<int> = []
+pilot mut ppl_tooltip: List<int> = []
+pilot mut ppl_popups: List<int> = []
+
+task pl_slot(l: int) -> int {
+    for each i in 0..pl_layer.length() {
+        if pl_layer[i] == l { give back i }
+    }
+    pl_layer.push(l)
+    pl_tooltip.push(-1)
+    pl_popups.push(0)
+    give back pl_layer.length() - 1
+}
+
+task pl_set_tooltip(l: int, widget: int) -> void {
+    pl_tooltip[pl_slot(l)] = widget
+}
+
+task pl_add_popup(l: int) -> void {
+    pilot i = pl_slot(l)
+    pl_popups[i] = pl_popups[i] + 1
+}
+
+-- The last pass's widget with a tooltip in layer l (-1 none).
+task ppl_tooltip_of(l: int) -> int {
+    for each i in 0..ppl_layer.length() {
+        if ppl_layer[i] == l { give back ppl_tooltip[i] }
+    }
+    give back -1
+}
+
+task ppl_popups_of(l: int) -> int {
+    for each i in 0..ppl_layer.length() {
+        if ppl_layer[i] == l { give back ppl_popups[i] }
+    }
+    give back 0
+}
+
+-- PassState::tooltips::widget_tooltips (this pass): per widget, the rect around it and its
+-- tooltips so far, and how many it has shown.
+pilot mut wtt_id: List<int> = []
+pilot mut wtt_x0: List<num> = []
+pilot mut wtt_y0: List<num> = []
+pilot mut wtt_x1: List<num> = []
+pilot mut wtt_y1: List<num> = []
+pilot mut wtt_count: List<int> = []
+
+task wtt_find(id: int) -> int {
+    for each i in 0..wtt_id.length() {
+        if wtt_id[i] == id { give back i }
+    }
+    give back -1
+}
+
+task wtt_set(id: int, r: ERect, count: int) -> void {
+    pilot mut i = wtt_find(id)
+    if i < 0 {
+        wtt_id.push(id)
+        wtt_x0.push(0.0)
+        wtt_y0.push(0.0)
+        wtt_x1.push(0.0)
+        wtt_y1.push(0.0)
+        wtt_count.push(0)
+        i = wtt_id.length() - 1
+    }
+    wtt_x0[i] = r.x0
+    wtt_y0[i] = r.y0
+    wtt_x1[i] = r.x1
+    wtt_y1[i] = r.y1
+    wtt_count[i] = count
+}
+
 -- Context::begin_pass with the given input.
 task ctx_begin_pass(w: num, h: num, time: num) -> void {
     if not ctx_ready {
@@ -923,6 +1038,25 @@ task ctx_end_pass() -> void {
     wr_enabled.clear()
     in_scroll_x = 0.0
     in_scroll_y = 0.0
+    -- This pass's PassState becomes the last pass's.
+    pilot t_pl = ppl_layer
+    ppl_layer = pl_layer
+    pl_layer = t_pl
+    pl_layer.clear()
+    pilot t_pt = ppl_tooltip
+    ppl_tooltip = pl_tooltip
+    pl_tooltip = t_pt
+    pl_tooltip.clear()
+    pilot t_pp = ppl_popups
+    ppl_popups = pl_popups
+    pl_popups = t_pp
+    pl_popups.clear()
+    wtt_id.clear()
+    wtt_x0.clear()
+    wtt_y0.clear()
+    wtt_x1.clear()
+    wtt_y1.clear()
+    wtt_count.clear()
     pass_nr = pass_nr + 1
 }
 
