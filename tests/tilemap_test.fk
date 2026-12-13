@@ -1,6 +1,6 @@
 -- Port of acms-core/src/tile_tests.rs: tilemap layers and slices as a whole, through the
 -- document, with undo. The two tests that drive the editor (the tile stamp and the slice
--- tool) come with the editor.
+-- tool) are in tile_tools_test.fk.
 use std::test::{test_assert, test_assert_int, test_assert_word}
 use self::heap::{hp_new, hp_get, hp_set, hp_len, hp_push, hp_free, hp_with_capacity}
 use self::geom::{Rect, rect, rect_text, rect_empty, rect_is_empty}
