@@ -28,6 +28,7 @@ edit = "src/core/edit.fk"
 tool = "src/core/tool.fk"
 tools = "src/core/tools.fk"
 editor = "src/core/editor.fk"
+command = "src/core/command.fk"
 
 [tests]
 heap = "tests/heap_test.fk"
@@ -48,3 +49,4 @@ stroke = "tests/stroke_test.fk"
 edit = "tests/edit_test.fk"
 tools = "tests/tools_test.fk"
 editor = "tests/editor_test.fk"
+command = "tests/command_test.fk"

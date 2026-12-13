@@ -1,0 +1,254 @@
+-- Port of the tests in acms-core/src/command.rs.
+--
+-- The Rust tests register closures over an i64 counter. Here the counter is `n`, and
+-- host_run / host_enabled are the host side that the action and enabled codes stand for.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::color::{COLOR_WHITE, rgb}
+use self::command::{CE_UNKNOWN, CE_DUPLICATE, CE_DISABLED, CE_BAD_PARAMS, CE_FAILED, PARAM_INT, PARAM_FLOAT, PARAM_COLOR, PARAM_NONE, ce_message, ce_failed, ce_disabled, params_new, params_free, params_is_empty, params_with_bool, params_with_int, params_with_float, params_with_text, params_with_color, params_kind, params_bool, params_int, params_float, params_text, params_color, cmd_new, cmd_param, cmd_optional_param, cmd_enabled_when, cmd_id, cmd_name, cmd_action, cmd_enabled_code, cmd_runs_without_params, reg_new, reg_free, reg_len, reg_at, reg_get, reg_register, reg_remove, reg_check}
+
+pilot A_INCREMENT = 1
+pilot A_RESET = 2
+pilot A_ADD = 3
+pilot A_FAIL = 4
+pilot A_PUSH = 5
+pilot A_NOTHING = 6
+pilot E_NONZERO = 1
+
+pilot mut n = 0
+-- What the push command saw: how many values, and the last ratio and tint.
+pilot mut seen = 0
+pilot mut seen_ratio = 0.0
+pilot mut seen_ratio_kind = -1
+pilot mut seen_tint = 0
+pilot mut seen_tint_kind = -1
+
+task host_enabled(code: int) -> bool {
+    if code == E_NONZERO { give back n != 0 }
+    give back true
+}
+
+task host_run(action: int, p: int) -> int {
+    if action == A_INCREMENT { n = n + 1 }
+    if action == A_RESET { n = 0 }
+    if action == A_ADD {
+        pilot amount = params_int(p, "amount", 0)
+        pilot repeats = params_int(p, "times", 1)
+        n = n + amount * repeats
+    }
+    if action == A_FAIL { give back ce_failed("it broke") }
+    if action == A_PUSH {
+        seen_ratio_kind = params_kind(p, "ratio")
+        if seen_ratio_kind != PARAM_NONE {
+            seen = seen + 1
+            seen_ratio = params_float(p, "ratio", -1.0)
+        }
+        seen_tint_kind = params_kind(p, "tint")
+        if seen_tint_kind != PARAM_NONE {
+            seen = seen + 1
+            seen_tint = params_color(p, "tint", 0)
+        }
+    }
+    give back 0
+}
+
+-- Runs a command the way an app does; frees `params`. 0, or -CE_* code.
+task run(r: int, id: word, params: int) -> int {
+    pilot checked = reg_check(r, id, params)
+    params_free(params)
+    if checked < 0 { give back checked }
+    pilot c = reg_get(r, id)
+    if not host_enabled(cmd_enabled_code(c)) {
+        params_free(checked)
+        give back ce_disabled(id)
+    }
+    pilot out = host_run(cmd_action(c), checked)
+    params_free(checked)
+    give back out
+}
+
+task registry() -> int {
+    pilot r = reg_new()
+    test_assert_int("register increment", 0, reg_register(r, cmd_new("count.increment", "Increment", A_INCREMENT)))
+    test_assert_int("register reset", 0, reg_register(r, cmd_enabled_when(cmd_new("count.reset", "Reset", A_RESET), E_NONZERO)))
+    pilot add = cmd_optional_param(cmd_param(cmd_new("count.add", "Add", A_ADD), "amount", PARAM_INT), "times", PARAM_INT)
+    test_assert_int("register add", 0, reg_register(r, add))
+    test_assert_int("register fail", 0, reg_register(r, cmd_new("count.fail", "Fail", A_FAIL)))
+    give back r
+}
+
+task check_err(label: word, code: int, message: word, actual: int) -> void {
+    test_assert_int(label, 0 - code, actual)
+    test_assert_word("{label} message", message, ce_message(actual))
+}
+
+task bad_params(label: word, reason: word, actual: int, command: word) -> void {
+    check_err(label, CE_BAD_PARAMS, "command `{command}`: {reason}", actual)
+}
+
+task runs_a_command_against_the_context() -> void {
+    pilot r = registry()
+    n = 0
+    test_assert_int("first", 0, run(r, "count.increment", params_new()))
+    test_assert_int("second", 0, run(r, "count.increment", params_new()))
+    test_assert_int("n", 2, n)
+    reg_free(r)
+}
+
+task disabled_command_does_not_run() -> void {
+    pilot r = registry()
+    n = 0
+    check_err("disabled", CE_DISABLED, "command `count.reset` is not available right now", run(r, "count.reset", params_new()))
+    n = 5
+    test_assert_int("enabled", 0, run(r, "count.reset", params_new()))
+    test_assert_int("n", 0, n)
+    reg_free(r)
+}
+
+task unknown_command_is_an_error() -> void {
+    pilot r = registry()
+    n = 0
+    check_err("unknown", CE_UNKNOWN, "unknown command `count.nope`", run(r, "count.nope", params_new()))
+    test_assert_int("n", 0, n)
+    reg_free(r)
+}
+
+task duplicate_ids_are_rejected() -> void {
+    pilot r = registry()
+    pilot again = reg_register(r, cmd_new("count.increment", "Again", A_NOTHING))
+    check_err("duplicate", CE_DUPLICATE, "command `count.increment` is already registered", again)
+    test_assert_int("len", 4, reg_len(r))
+    reg_free(r)
+}
+
+task a_command_can_be_removed_and_registered_again() -> void {
+    pilot r = registry()
+    pilot count = reg_len(r)
+    test_assert("removed", reg_remove(r, "count.reset"))
+    test_assert("not twice", not reg_remove(r, "count.reset"))
+    test_assert_int("len", count - 1, reg_len(r))
+    test_assert_int("gone", 0, reg_get(r, "count.reset"))
+    -- The others are still found under their own ids.
+    for each i in 0..reg_len(r) {
+        pilot c = reg_at(r, i)
+        test_assert_int("found {i}", c, reg_get(r, cmd_id(c)))
+    }
+    n = 0
+    test_assert_int("add", 0, run(r, "count.add", params_with_int(params_new(), "amount", 2)))
+    test_assert_int("n after add", 2, n)
+    test_assert_int("register again", 0, reg_register(r, cmd_new("count.reset", "Reset", A_RESET)))
+    test_assert_int("reset", 0, run(r, "count.reset", params_new()))
+    test_assert_int("n after reset", 0, n)
+    reg_free(r)
+}
+
+task iterates_in_registration_order() -> void {
+    pilot r = registry()
+    pilot ids = ["count.increment", "count.reset", "count.add", "count.fail"]
+    test_assert_int("len", ids.length(), reg_len(r))
+    for each i in 0..reg_len(r) {
+        test_assert_word("id {i}", ids[i], cmd_id(reg_at(r, i)))
+    }
+    test_assert_word("name", "Reset", cmd_name(reg_get(r, "count.reset")))
+    reg_free(r)
+}
+
+task parameters_reach_the_command() -> void {
+    pilot r = registry()
+    n = 0
+    test_assert_int("amount", 0, run(r, "count.add", params_with_int(params_new(), "amount", 5)))
+    test_assert_int("n 5", 5, n)
+    pilot both = params_with_int(params_with_int(params_new(), "amount", 2), "times", 10)
+    test_assert_int("amount and times", 0, run(r, "count.add", both))
+    test_assert_int("n 25", 25, n)
+    reg_free(r)
+}
+
+task wrong_parameters_are_rejected_before_the_command_runs() -> void {
+    pilot r = registry()
+    n = 0
+    bad_params("missing", "`amount` is missing", run(r, "count.add", params_new()), "count.add")
+    bad_params("wrong type", "`amount` must be a whole number", run(r, "count.add", params_with_text(params_new(), "amount", "five")), "count.add")
+    pilot extra = params_with_bool(params_with_int(params_new(), "amount", 1), "extra", true)
+    bad_params("extra", "there is no parameter `extra`", run(r, "count.add", extra), "count.add")
+    bad_params("none taken", "there is no parameter `x`", run(r, "count.increment", params_with_int(params_new(), "x", 1)), "count.increment")
+    test_assert_int("n", 0, n)
+    reg_free(r)
+}
+
+task values_convert_to_the_declared_type_where_that_is_safe() -> void {
+    pilot r = reg_new()
+    pilot push = cmd_optional_param(cmd_optional_param(cmd_new("push", "Push", A_PUSH), "ratio", PARAM_FLOAT), "tint", PARAM_COLOR)
+    test_assert_int("register", 0, reg_register(r, push))
+    seen = 0
+    pilot params = params_with_text(params_with_int(params_new(), "ratio", 2), "tint", "#FF8000")
+    test_assert_int("run", 0, run(r, "push", params))
+    test_assert_int("seen", 2, seen)
+    test_assert_int("ratio is a number", PARAM_FLOAT, seen_ratio_kind)
+    test_assert("ratio 2.0", seen_ratio == 2.0)
+    test_assert_int("tint is a colour", PARAM_COLOR, seen_tint_kind)
+    test_assert_int("tint", rgb(255, 128, 0), seen_tint)
+
+    -- A number is not a whole number, and not every text is a colour.
+    test_assert("reddish", run(r, "push", params_with_text(params_new(), "tint", "reddish")) < 0)
+    reg_free(r)
+    pilot ints = reg_new()
+    test_assert_int("register n", 0, reg_register(ints, cmd_param(cmd_new("n", "N", A_NOTHING), "n", PARAM_INT)))
+    test_assert("1.5", run(ints, "n", params_with_float(params_new(), "n", 1.5)) < 0)
+    reg_free(ints)
+}
+
+task a_failing_command_reports_its_reason() -> void {
+    pilot r = registry()
+    pilot out = run(r, "count.fail", params_new())
+    test_assert_int("failed", 0 - CE_FAILED, out)
+    test_assert_word("reason", "it broke", ce_message(out))
+    reg_free(r)
+}
+
+task only_commands_without_required_parameters_run_bare() -> void {
+    pilot r = registry()
+    pilot bare = ["count.increment", "count.reset", "count.fail"]
+    pilot mut k = 0
+    for each i in 0..reg_len(r) {
+        pilot c = reg_at(r, i)
+        if cmd_runs_without_params(c) {
+            test_assert("bare {k}", k < bare.length())
+            if k < bare.length() { test_assert_word("bare {k}", bare[k], cmd_id(c)) }
+            k = k + 1
+        }
+    }
+    test_assert_int("bare count", bare.length(), k)
+    reg_free(r)
+}
+
+task typed_getters_only_return_their_own_type() -> void {
+    pilot mut p = params_with_bool(params_new(), "flag", true)
+    p = params_with_int(p, "count", 3)
+    p = params_with_float(p, "ratio", 0.5)
+    p = params_with_text(p, "label", "hi")
+    p = params_with_color(p, "tint", COLOR_WHITE)
+    test_assert("flag", params_bool(p, "flag", false))
+    test_assert_int("count", 3, params_int(p, "count", -1))
+    test_assert("ratio", params_float(p, "ratio", -1.0) == 0.5)
+    test_assert_word("label", "hi", params_text(p, "label", "<none>"))
+    test_assert_int("tint", COLOR_WHITE, params_color(p, "tint", 0))
+    test_assert_int("int of flag", -1, params_int(p, "flag", -1))
+    test_assert_word("missing", "<none>", params_text(p, "missing", "<none>"))
+    test_assert("not empty", not params_is_empty(p))
+    params_free(p)
+}
+
+task main() {
+    runs_a_command_against_the_context()
+    disabled_command_does_not_run()
+    unknown_command_is_an_error()
+    duplicate_ids_are_rejected()
+    a_command_can_be_removed_and_registered_again()
+    iterates_in_registration_order()
+    parameters_reach_the_command()
+    wrong_parameters_are_rejected_before_the_command_runs()
+    values_convert_to_the_declared_type_where_that_is_safe()
+    a_failing_command_reports_its_reason()
+    only_commands_without_required_parameters_run_bare()
+    typed_getters_only_return_their_own_type()
+}
