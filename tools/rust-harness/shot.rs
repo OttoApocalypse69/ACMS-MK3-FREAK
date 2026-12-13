@@ -248,10 +248,18 @@ mod shot {
 
     #[test]
     fn dump_shot() {
-        let out = std::path::Path::new("/tmp/rust-shot");
+        // SHOT_SCENE picks what the app shows: "start" (default) or "doc" (a new 64 x 64
+        // sprite). SHOT_OUT is the output folder.
+        let out_dir = std::env::var("SHOT_OUT").unwrap_or_else(|_| "/tmp/rust-shot".to_owned());
+        let out = std::path::Path::new(&out_dir);
         std::fs::create_dir_all(out).unwrap();
         let ctx = egui::Context::default();
         let mut app = AcmsApp::new(&ctx, Paths::default()).unwrap();
+        let scene = std::env::var("SHOT_SCENE").unwrap_or_else(|_| "start".to_owned());
+        if scene == "doc" {
+            let params = Params::new().with("width", 64_u32).with("height", 64_u32);
+            commands::run(&app.registry, &mut app.state, "file.new", &params);
+        }
         let mut textures = HashMap::new();
         let input = |i: usize| RawInput {
             screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0))),

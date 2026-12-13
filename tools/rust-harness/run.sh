@@ -1,7 +1,8 @@
 #!/bin/sh
 # Runs shot.rs inside a checkout of the Rust ACMS mk3 (v0.4.2) and puts it back afterwards.
 #   tools/rust-harness/run.sh /path/to/acms-mk3
-# Output: /tmp/rust-shot/{shapes.txt,shapes.lines,galleys.lines,prims.lines,tex-*.png,soft.png,soft8.png}. soft8.png follows llvmpipe
+# SHOT_SCENE=start|doc picks the scene, SHOT_OUT the output folder (default /tmp/rust-shot).
+# Output: $SHOT_OUT/{shapes.txt,shapes.lines,galleys.lines,prims.lines,tex-*.png,soft.png,soft8.png}. soft8.png follows llvmpipe
 # (8-bit fixed-point blending), which is what the Rust app shows under Xvfb.
 set -e
 ref=${1:?usage: run.sh /path/to/acms-mk3}
