@@ -1,0 +1,172 @@
+-- acms::app: the app's frame (acms-app app.rs AcmsApp::frame) and the state it shows.
+--
+--     app_init()                    -- the editor, the default layout, the panels' state
+--     app_file_new(64, 64)          -- file.new with a size
+--     app_frame(time)               -- one egui pass: menu bar, status bar, the dock
+--
+-- The state is module globals (AppState): the core editor (app_ed), the colour panel's
+-- state and the theme. Not ported yet: the command registry and keymap, dialogs, the
+-- command palette, scripting, recovery, playback, drag and drop.
+use self::editor::{ed_new, ed_document, ed_active_document, ed_add_document, ed_set_active_document}
+use self::document::{doc_new, doc_sprite, doc_active_frame}
+use self::sprite::{sprite_new, sprite_width, sprite_height, sprite_frame_count}
+use self::fmath::{fmul}
+use self::style::{THEME_DARK, theme_style, tokens}
+use self::context::{ctx_begin_pass, ctx_end_pass, id_word}
+use self::mesh::{sm_reset}
+use self::text::{tl_reset}
+use self::emath::{ALIGN_CENTER}
+use self::ui::{Ui, ui_new_root, ui_horizontal_begin, ui_scope_end, ui_with_layout_begin, layout_right_to_left}
+use self::widgets::{rich, wt_weak, label, ui_label, ui_separator}
+use self::containers::{panel_top, panel_bottom, panel_begin, panel_end, central_begin, central_end, frame_new, frame_fill, menubar_begin, menubar_end, menu_button}
+use self::dock::{SPLIT_LEFT, SPLIT_RIGHT, SPLIT_BELOW, ds_a, ds_b, dock_new, dock_split, dock_tabs1, dock_tabs2, dock_tabs4, dock_tab_info, dock_tab_body_override, acms_dock_style, dock_begin, dock_next, dock_tab, dock_tab_ui, dock_leaf_end, dock_end}
+use self::panels::{ColourUi, colour_ui_new, no_sprite, tools, tool_options, colour, canvas_empty}
+
+-- The panels (acms-app Panel, in its order).
+pilot P_CANVAS = 0
+pilot P_TOOLS = 1
+pilot P_TOOL_OPTIONS = 2
+pilot P_COLOUR = 3
+pilot P_PALETTE = 4
+pilot P_LAYERS = 5
+pilot P_TIMELINE = 6
+pilot P_TILESET = 7
+pilot P_HISTORY = 8
+pilot P_PREVIEW = 9
+pilot P_SCRIPT_CONSOLE = 10
+pilot P_LOG = 11
+pilot TITLES: List<word> = ["Canvas", "Tools", "Tool Options", "Colour", "Palette", "Layers", "Timeline", "Tileset", "History", "Preview", "Script Console", "Log"]
+
+pilot MENUS: List<word> = ["File", "Edit", "Select", "Sprite", "Palette", "Layer", "Frame", "View", "Scripts"]
+
+-- AppState.
+pilot mut app_ed = 0
+pilot mut app_theme = THEME_DARK
+pilot mut app_colour = colour_ui_new()
+-- ViewState::zoom (1.0 = 100%).
+pilot mut app_zoom = 1.0
+pilot mut app_fit_pending = false
+
+-- panels.rs default_layout.
+task default_layout() -> void {
+    dock_new(dock_tabs1(P_CANVAS))
+    dock_split(0, SPLIT_RIGHT, 0.77, dock_tabs1(P_COLOUR))
+    pilot main = ds_a
+    pilot colour_node = ds_b
+    dock_split(colour_node, SPLIT_BELOW, 0.5, dock_tabs1(P_PALETTE))
+    pilot palette = ds_b
+    dock_split(palette, SPLIT_BELOW, 0.37, dock_tabs2(P_LAYERS, P_HISTORY))
+    dock_split(main, SPLIT_BELOW, 0.7, dock_tabs4(P_TIMELINE, P_TILESET, P_SCRIPT_CONSOLE, P_LOG))
+    pilot main2 = ds_a
+    dock_split(main2, SPLIT_LEFT, 0.17, dock_tabs1(P_TOOLS))
+    pilot tools_node = ds_b
+    dock_split(tools_node, SPLIT_BELOW, 0.76, dock_tabs2(P_TOOL_OPTIONS, P_PREVIEW))
+    for each t in 0..TITLES.length() {
+        pilot open = t != P_CANVAS and t != P_SCRIPT_CONSOLE
+        dock_tab_info(t, TITLES[t], t != P_CANVAS, open, open)
+    }
+    dock_tab_body_override(P_CANVAS, 0.0, tokens(THEME_DARK).surface)
+}
+
+task app_init() -> void {
+    app_ed = ed_new()
+    app_theme = THEME_DARK
+    app_colour = colour_ui_new()
+    app_zoom = 1.0
+    default_layout()
+}
+
+-- AppState::open_document.
+task app_open_document(d: int) -> void {
+    pilot id = ed_add_document(app_ed, d)
+    ed_set_active_document(app_ed, id)
+    app_fit_pending = true
+}
+
+-- file.new with a width and a height.
+task app_file_new(w: int, h: int) -> void {
+    app_open_document(doc_new(sprite_new(w, h)))
+}
+
+-- AppState::document_title.
+task document_title() -> word {
+    if ed_document(app_ed) == 0 { give back "Canvas" }
+    give back "Untitled"
+}
+
+-- status.rs zoom_text.
+task zoom_text(zoom: num) -> word {
+    pilot percent = zoom * 100.0
+    if percent == math_floor(percent) {
+        pilot whole = percent.to_int()
+        give back "{whole}%"
+    }
+    pilot tenths = math_floor(percent * 10.0 + 0.5).to_int()
+    pilot units = tenths / 10
+    pilot tenth = tenths % 10
+    give back "{units}.{tenth}%"
+}
+
+task math_floor(x: num) -> num {
+    pilot t = x.to_int().to_num()
+    if t > x { give back t - 1.0 }
+    give back t
+}
+
+-- status.rs show (the pointer's pixel and the draw block message: TODO).
+task status_bar(u: Ui) -> void {
+    pilot d = ed_document(app_ed)
+    if d == 0 {
+        label(u, wt_weak(rich("No sprite open")))
+        give back
+    }
+    pilot s = doc_sprite(d)
+    pilot h = ui_horizontal_begin(u)
+    label(h, wt_weak(rich("—")))
+    pilot r = ui_with_layout_begin(h, layout_right_to_left(ALIGN_CENTER))
+    pilot frame = doc_active_frame(d) + 1
+    pilot frames = sprite_frame_count(s)
+    ui_label(r, "Frame {frame} / {frames}")
+    ui_separator(r)
+    ui_label(r, zoom_text(app_zoom))
+    ui_separator(r)
+    pilot sw = sprite_width(s)
+    pilot sh = sprite_height(s)
+    ui_label(r, "{sw} × {sh} px")
+    ui_scope_end(h, r)
+    ui_scope_end(u, h)
+}
+
+-- AcmsApp::frame.
+task app_frame(time: num) -> void {
+    ctx_begin_pass(1280.0, 800.0, time)
+    tl_reset()
+    sm_reset()
+    pilot root = ui_new_root(id_word("root"), theme_style(app_theme))
+    pilot top = panel_begin(root, panel_top("menu_bar"))
+    pilot mb = menubar_begin(top.content)
+    for each i in 0..MENUS.length() { menu_button(mb.content, MENUS[i]) }
+    menubar_end(top.content, mb)
+    panel_end(root, top)
+    pilot bottom = panel_begin(root, panel_bottom("status_bar"))
+    status_bar(bottom.content)
+    panel_end(root, bottom)
+    pilot cp = central_begin(root, frame_fill(frame_new(), tokens(app_theme).surface))
+    pilot du = cp.content
+    dock_tab_info(P_CANVAS, document_title(), false, false, false)
+    dock_begin(du, acms_dock_style(du.style, app_theme))
+    pilot has_doc = ed_document(app_ed) != 0
+    while dock_next(du) {
+        pilot tab = dock_tab()
+        if tab == P_TIMELINE { no_sprite(dock_tab_ui()) }
+        if tab == P_COLOUR { colour(dock_tab_ui(), app_ed, app_colour) }
+        if tab == P_CANVAS { canvas_empty(dock_tab_ui(), app_theme) }
+        if tab == P_PALETTE or tab == P_LAYERS or tab == P_HISTORY { no_sprite(dock_tab_ui()) }
+        if tab == P_TOOLS { tools(dock_tab_ui(), app_ed) }
+        if tab == P_TOOL_OPTIONS { tool_options(dock_tab_ui(), app_ed) }
+        dock_leaf_end(du)
+    }
+    dock_end(du)
+    central_end(root, cp)
+    ctx_end_pass()
+}

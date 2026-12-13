@@ -68,6 +68,8 @@ ecolor = "src/egui/ecolor.fk"
 color_picker = "src/egui/color_picker.fk"
 slider = "src/egui/slider.fk"
 panels = "src/app/panels.fk"
+shapecmp = "src/app/shapecmp.fk"
+app = "src/app/app.fk"
 
 [tests]
 heap = "tests/heap_test.fk"

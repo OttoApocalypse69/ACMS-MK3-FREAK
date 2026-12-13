@@ -1,0 +1,157 @@
+-- acms::shapecmp: compares the shapes a FREAK frame painted (acms::shapes) with the ones
+-- tools/rust-harness dumped from the Rust app (shapes.lines), for the screen tests.
+--
+--     pilot n = sc_compare("tests/samples/screens/start/")
+--     sc_bad == 0 when every shape matches; sc_first_bad_record is the first one that does not.
+use self::iofile::{io_read_file}
+use self::mesh::{sm_x, sm_y, sm_c, sm_i}
+use self::shapes::{sh_d, SH_RECT, SH_SEG, SH_CIRCLE, SH_PATH, SH_MESH, SH_TEXT, SH_HEAD, sh_count}
+
+task hex_digit(c: int) -> int {
+    if c >= 48 and c <= 57 { give back c - 48 }
+    if c >= 97 and c <= 102 { give back c - 87 }
+    if c >= 65 and c <= 70 { give back c - 55 }
+    give back 0
+}
+
+task hex(w: word) -> int {
+    if w == "-" { give back -1 }
+    pilot mut v = 0
+    for each i in 0..w.byte_length() { v = v * 16 + hex_digit(w.byte_at(i)) }
+    give back v
+}
+
+task read_lines(path: word) -> List<word> {
+    pilot bytes = io_read_file(path)
+    pilot text = bytes.to_word()
+    bytes.release()
+    give back text.split("\n")
+}
+
+pilot mut sc_bad = 0
+pilot mut sc_first_bad = ""
+pilot mut sc_first_bad_record = -1
+pilot mut sc_rust_count = 0
+pilot mut cur_record = 0
+
+task note(what: word) -> void {
+    sc_bad = sc_bad + 1
+    if sc_first_bad_record < 0 { sc_first_bad_record = cur_record }
+    if sc_first_bad == "" { sc_first_bad = what }
+    if sc_bad <= 12 { say "  diff: {what}" }
+}
+
+task same(what: word, ours: num, rust: num) -> void {
+    if ours != rust { note("{what}: {ours}, Rust {rust}") }
+}
+
+task same_hex(what: word, ours: num, rust: word) -> void {
+    pilot r = hex(rust)
+    if ours.to_int() != r { note("{what}: {ours}, Rust {rust}") }
+}
+
+task compare_record(n: int, at: int, clip: List<word>, f: List<word>) -> void {
+    cur_record = n
+    pilot k = "shape {n}"
+    for each c in 0..4 { same(k + " clip", sh_d[at + 2 + c], clip[1 + c].to_num()) }
+    pilot kind = sh_d[at].to_int()
+    pilot d = at + SH_HEAD
+    if kind == SH_RECT {
+        if f[0] != "rect" { note(k + " is a rect, Rust has " + f[0]) } else {
+            for each c in 0..4 { same(k + " rect", sh_d[d + c], f[1 + c].to_num()) }
+            for each c in 0..4 { same(k + " corner", sh_d[d + 4 + c], f[5 + c].to_num()) }
+            same_hex(k + " fill", sh_d[d + 8], f[9])
+            same(k + " stroke width", sh_d[d + 9], f[10].to_num())
+            same_hex(k + " stroke colour", sh_d[d + 10], f[11])
+            same(k + " stroke kind", sh_d[d + 11], f[12].to_num())
+        }
+    } else if kind == SH_SEG {
+        if f[0] != "seg" { note(k + " is a seg, Rust has " + f[0]) } else {
+            for each c in 0..5 { same(k + " seg", sh_d[d + c], f[1 + c].to_num()) }
+            same_hex(k + " seg colour", sh_d[d + 5], f[6])
+        }
+    } else if kind == SH_TEXT {
+        if f[0] != "text" { note(k + " is a text, Rust has " + f[0]) } else {
+            same(k + " text x", sh_d[d], f[1].to_num())
+            same(k + " text y", sh_d[d + 1], f[2].to_num())
+            same_hex(k + " text override", sh_d[d + 2], f[3])
+            same_hex(k + " text fallback", sh_d[d + 3], f[4])
+            same(k + " text rows", sh_d[d + 8], f[9].to_num())
+        }
+    } else if kind == SH_CIRCLE {
+        if f[0] != "circle" { note(k + " is a circle, Rust has " + f[0]) } else {
+            for each c in 0..3 { same(k + " circle", sh_d[d + c], f[1 + c].to_num()) }
+            same_hex(k + " circle fill", sh_d[d + 3], f[4])
+            same(k + " circle stroke width", sh_d[d + 4], f[5].to_num())
+            same_hex(k + " circle stroke colour", sh_d[d + 5], f[6])
+        }
+    } else if kind == SH_PATH {
+        if f[0] != "path" { note(k + " is a path, Rust has " + f[0]) } else {
+            same(k + " path closed", sh_d[d], f[1].to_num())
+            same_hex(k + " path fill", sh_d[d + 1], f[2])
+            same(k + " path stroke width", sh_d[d + 2], f[3].to_num())
+            same_hex(k + " path stroke colour", sh_d[d + 3], f[4])
+            same(k + " path stroke kind", sh_d[d + 4], f[5].to_num())
+            pilot np = sh_d[d + 5].to_int()
+            same(k + " path points", np.to_num(), f[6].to_num())
+            if np.to_num() == f[6].to_num() {
+                for each c in 0..(2 * np) { same(k + " path point", sh_d[d + 6 + c], f[7 + c].to_num()) }
+            }
+        }
+    } else if kind == SH_MESH {
+        if f[0] != "mesh" { note(k + " is a mesh, Rust has " + f[0]) } else {
+            -- mesh <texture> <nv> then x y u v colour per vertex, then <ni> and the indices.
+            pilot v0 = sh_d[d + 1].to_int()
+            pilot nv = sh_d[d + 2].to_int()
+            pilot i0 = sh_d[d + 3].to_int()
+            pilot ni = sh_d[d + 4].to_int()
+            same(k + " mesh vertices", nv.to_num(), f[2].to_num())
+            if nv.to_num() == f[2].to_num() {
+                for each j in 0..nv {
+                    pilot o = 3 + 5 * j
+                    same(k + " mesh x", sm_x[v0 + j], f[o].to_num())
+                    same(k + " mesh y", sm_y[v0 + j], f[o + 1].to_num())
+                    same_hex(k + " mesh colour", sm_c[v0 + j].to_num(), f[o + 4])
+                }
+                pilot io = 3 + 5 * nv
+                same(k + " mesh indices", ni.to_num(), f[io].to_num())
+                if ni.to_num() == f[io].to_num() {
+                    for each j in 0..ni { same(k + " mesh index", sm_i[i0 + j].to_num(), f[io + 1 + j].to_num()) }
+                }
+            }
+        }
+    } else {
+        note(k + " has kind {kind}")
+    }
+}
+
+-- Compares this frame's shapes with <dir>shapes.lines. Gives back how many shapes match
+-- before the first difference (all of them when there is none); sc_rust_count is how many
+-- the Rust frame has.
+task sc_compare(dir: word) -> int {
+    sc_bad = 0
+    sc_first_bad = ""
+    sc_first_bad_record = -1
+    pilot lines = read_lines(dir + "shapes.lines")
+    pilot mut rust: List<word> = []
+    for each i in 0..lines.length() {
+        pilot l = lines[i]
+        if l.byte_length() > 0 and not l.starts_with("row ") { rust.push(l) }
+    }
+    sc_rust_count = rust.length() / 2
+    pilot n = sh_count()
+    say "FREAK shapes: {n}, Rust shapes: {sc_rust_count}"
+    pilot mut at = 0
+    for each i in 0..n {
+        if 2 * i + 1 < rust.length() {
+            compare_record(i, at, rust[2 * i].split(" "), rust[2 * i + 1].split(" "))
+        }
+        at = at + sh_d[at + 1].to_int()
+    }
+    if sc_bad != 0 { say "first difference (shape {sc_first_bad_record}): {sc_first_bad}" }
+    pilot mut matched = sc_first_bad_record
+    if matched < 0 { matched = n }
+    if matched > sc_rust_count { matched = sc_rust_count }
+    say "matching shapes: {matched}"
+    give back matched
+}
