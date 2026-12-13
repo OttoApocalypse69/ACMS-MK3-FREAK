@@ -1,0 +1,320 @@
+-- The painter (acms::tess + acms::atlas + acms::raster) against the Rust build.
+--
+-- tests/samples/screens/<name>/ holds what tools/rust-harness dumped from the Rust app:
+-- the frame's shapes (shapes.lines), the primitives epaint made from them (prims.lines),
+-- the font texture, and the frame as the harness paints it (soft8.png) and as Xvfb showed
+-- it (xvfb.png). The FREAK tessellator must give the same vertices, and the FREAK
+-- rasterizer the same pixels.
+use std::test::{test_assert, test_assert_int}
+use self::image::{Image, img_get}
+use self::iofile::{io_read_file}
+use self::png::{png_decode}
+use self::mesh::{TEX_FONT, TEX_USER, pr_count, pr_x0, pr_y0, pr_x1, pr_y1, pr_tex, pr_v0, pr_i0, pr_vertex_end, pr_index_end, ms_x, ms_y, ms_u, ms_v, ms_c, ms_i, sm_reset, sm_vertex, sm_index, sm_vertex_count, sm_index_count}
+use self::shapes::{SH_RECT, SH_SEG, SH_CIRCLE, SH_PATH, SH_MESH, SH_TEXT, sh_reset, sh_begin, sh_num, sh_int, sh_end, sh_count}
+use self::tess::{ts_begin, ts_add_disc, tessellate_shapes}
+use self::atlas::{TF_TWO_COVERAGE, at_new, at_w, at_h, at_get, at_disc_count, at_disc_r, at_disc_w, at_disc_u0, at_disc_v0, at_disc_u1, at_disc_v1}
+use self::raster::{rt_texture, rt_set, fb_clear, fb_get, rasterize}
+
+pilot START = "tests/samples/screens/start/"
+
+task hex_digit(c: int) -> int {
+    if c >= 48 and c <= 57 { give back c - 48 }
+    if c >= 97 and c <= 102 { give back c - 87 }
+    if c >= 65 and c <= 70 { give back c - 55 }
+    give back 0
+}
+
+task hex(w: word) -> int {
+    pilot mut v = 0
+    for each i in 0..w.byte_length() { v = v * 16 + hex_digit(w.byte_at(i)) }
+    give back v
+}
+
+task tex_id(w: word) -> int {
+    pilot n = w.substring(1, w.length()).to_num().to_int()
+    if w.starts_with("u") { give back TEX_USER + n }
+    give back TEX_FONT + n
+}
+
+task read_lines(path: word) -> List<word> {
+    pilot bytes = io_read_file(path)
+    pilot text = bytes.to_word()
+    bytes.release()
+    give back text.split("\n")
+}
+
+-- Pushes the mesh written from field `at` on (texture, n, vertices, n, indices) into the
+-- sub-mesh pool; sets lm_* to where it went. Returns the field after it.
+pilot mut lm_v0 = 0
+pilot mut lm_nv = 0
+pilot mut lm_i0 = 0
+pilot mut lm_ni = 0
+
+task load_mesh(f: List<word>, at: int) -> int {
+    lm_v0 = sm_vertex_count()
+    lm_i0 = sm_index_count()
+    lm_nv = f[at + 1].to_num().to_int()
+    pilot mut k = at + 2
+    for each j in 0..lm_nv {
+        sm_vertex(f[k].to_num(), f[k + 1].to_num(), f[k + 2].to_num(), f[k + 3].to_num(), hex(f[k + 4]))
+        k = k + 5
+    }
+    lm_ni = f[k].to_num().to_int()
+    k = k + 1
+    for each j in 0..lm_ni {
+        sm_index(f[k].to_num().to_int())
+        k = k + 1
+    }
+    give back k
+}
+
+task num_field(f: List<word>, i: int) -> void {
+    sh_num(f[i].to_num())
+}
+
+-- Reads shapes.lines into the shape list.
+task load_shapes(path: word) -> void {
+    sh_reset()
+    sm_reset()
+    pilot lines = read_lines(path)
+    pilot mut cx0 = 0.0
+    pilot mut cy0 = 0.0
+    pilot mut cx1 = 0.0
+    pilot mut cy1 = 0.0
+    pilot mut i = 0
+    while i < lines.length() {
+        pilot f = lines[i].split(" ")
+        pilot kind = f[0]
+        i = i + 1
+        if kind == "clip" {
+            cx0 = f[1].to_num()
+            cy0 = f[2].to_num()
+            cx1 = f[3].to_num()
+            cy1 = f[4].to_num()
+        }
+        if kind == "rect" {
+            sh_begin(SH_RECT, cx0, cy0, cx1, cy1)
+            for each k in 1..5 { num_field(f, k) }
+            for each k in 5..9 { num_field(f, k) }
+            sh_int(hex(f[9]))
+            num_field(f, 10)
+            sh_int(hex(f[11]))
+            num_field(f, 12)
+            num_field(f, 13)
+            num_field(f, 14)
+            if f[15] == "-" { sh_int(-1) } else { sh_int(tex_id(f[15])) }
+            for each k in 16..21 { num_field(f, k) }
+            sh_end()
+        }
+        if kind == "seg" {
+            sh_begin(SH_SEG, cx0, cy0, cx1, cy1)
+            for each k in 1..6 { num_field(f, k) }
+            sh_int(hex(f[6]))
+            sh_end()
+        }
+        if kind == "circle" {
+            sh_begin(SH_CIRCLE, cx0, cy0, cx1, cy1)
+            for each k in 1..4 { num_field(f, k) }
+            sh_int(hex(f[4]))
+            num_field(f, 5)
+            sh_int(hex(f[6]))
+            sh_end()
+        }
+        if kind == "path" {
+            sh_begin(SH_PATH, cx0, cy0, cx1, cy1)
+            num_field(f, 1)
+            sh_int(hex(f[2]))
+            num_field(f, 3)
+            sh_int(hex(f[4]))
+            num_field(f, 5)
+            pilot n = f[6].to_num().to_int()
+            num_field(f, 6)
+            for each k in 0..2 * n { num_field(f, 7 + k) }
+            sh_end()
+        }
+        if kind == "mesh" {
+            load_mesh(f, 1)
+            sh_begin(SH_MESH, cx0, cy0, cx1, cy1)
+            sh_int(tex_id(f[1]))
+            sh_int(lm_v0)
+            sh_int(lm_nv)
+            sh_int(lm_i0)
+            sh_int(lm_ni)
+            sh_end()
+        }
+        if kind == "text" {
+            pilot nrows = f[9].to_num().to_int()
+            -- Rows go to the sub-mesh pool first, then into the record.
+            pilot mut rows: List<num> = []
+            for each r in 0..nrows {
+                pilot g = lines[i].split(" ")
+                i = i + 1
+                load_mesh(g, 9)
+                for each k in 1..9 { rows.push(g[k].to_num()) }
+                rows.push(lm_v0.to_num())
+                rows.push(lm_nv.to_num())
+                rows.push(lm_i0.to_num())
+                rows.push(lm_ni.to_num())
+            }
+            sh_begin(SH_TEXT, cx0, cy0, cx1, cy1)
+            num_field(f, 1)
+            num_field(f, 2)
+            if f[3] == "-" { sh_int(-1) } else { sh_int(hex(f[3])) }
+            sh_int(hex(f[4]))
+            num_field(f, 5)
+            num_field(f, 6)
+            num_field(f, 7)
+            sh_int(hex(f[8]))
+            sh_int(nrows)
+            for each k in 0..rows.length() { sh_num(rows[k]) }
+            sh_end()
+        }
+    }
+}
+
+-- Font texture and tessellator setup from the atlas port.
+task begin_paint() -> void {
+    at_new(2048, 32, TF_TWO_COVERAGE)
+    ts_begin(1.0, at_w, at_h)
+    for each k in 0..at_disc_count() {
+        ts_add_disc(at_disc_r(k), at_disc_w(k), at_disc_u0(k), at_disc_v0(k), at_disc_u1(k), at_disc_v1(k))
+    }
+}
+
+pilot mut first_bad = ""
+
+task note(what: word) -> void {
+    if first_bad == "" { first_bad = what }
+}
+
+-- Compares the FREAK primitives with prims.lines; returns the number of differences.
+task compare_prims(path: word) -> int {
+    pilot lines = read_lines(path)
+    pilot mut bad = 0
+    pilot mut p = 0
+    for each li in 0..lines.length() {
+        pilot f = lines[li].split(" ")
+        if f[0] == "prim" {
+            -- epaint drops empty primitives; skip ours too.
+            while p < pr_count and pr_index_end(p) == pr_i0[p] { p = p + 1 }
+            if p >= pr_count {
+                bad = bad + 1
+                note("missing primitive {li}")
+            } else {
+                if pr_x0[p] != f[1].to_num() or pr_y0[p] != f[2].to_num() or pr_x1[p] != f[3].to_num() or pr_y1[p] != f[4].to_num() {
+                    bad = bad + 1
+                    note("clip of primitive {p}")
+                }
+                if pr_tex[p] != tex_id(f[5]) {
+                    bad = bad + 1
+                    note("texture of primitive {p}")
+                }
+                pilot nv = f[6].to_num().to_int()
+                pilot v0 = pr_v0[p]
+                pilot have = pr_vertex_end(p) - v0
+                if have != nv {
+                    bad = bad + 1
+                    note("primitive {p} has {have} vertices, Rust {nv}")
+                } else {
+                    pilot mut k = 7
+                    for each j in 0..nv {
+                        pilot q = v0 + j
+                        if ms_x[q] != f[k].to_num() or ms_y[q] != f[k + 1].to_num() or ms_u[q] != f[k + 2].to_num() or ms_v[q] != f[k + 3].to_num() or ms_c[q] != hex(f[k + 4]) {
+                            bad = bad + 1
+                            pilot fx = f[k]
+                            pilot fy = f[k + 1]
+                            pilot fc = f[k + 4]
+                            pilot mx = ms_x[q]
+                            pilot my = ms_y[q]
+                            note("primitive {p} vertex {j}: {mx} {my} vs Rust {fx} {fy} colour {fc}")
+                        }
+                        k = k + 5
+                    }
+                    pilot ni = f[k].to_num().to_int()
+                    k = k + 1
+                    pilot i0 = pr_i0[p]
+                    if pr_index_end(p) - i0 != ni {
+                        bad = bad + 1
+                        note("primitive {p} index count")
+                    } else {
+                        for each j in 0..ni {
+                            if ms_i[i0 + j] != f[k + j].to_num().to_int() {
+                                bad = bad + 1
+                                note("primitive {p} index {j}")
+                            }
+                        }
+                    }
+                }
+                p = p + 1
+            }
+        }
+    }
+    while p < pr_count and pr_index_end(p) == pr_i0[p] { p = p + 1 }
+    if p < pr_count {
+        bad = bad + 1
+        note("extra primitives from {p}")
+    }
+    give back bad
+}
+
+task frame_matches(path: word) -> int {
+    pilot img = png_decode(io_read_file(path))
+    pilot mut same = 0
+    for each y in 0..img.h {
+        for each x in 0..img.w {
+            pilot want = img_get(img, x, y) | 255
+            if (fb_get(x, y) | 255) == want { same = same + 1 }
+        }
+    }
+    give back same
+}
+
+task the_atlas_matches_the_rust_font_texture() -> void {
+    begin_paint()
+    pilot img = png_decode(io_read_file(START + "tex-m0-linear.png"))
+    test_assert_int("atlas width", at_w, img.w)
+    -- The discs and the white pixel come before any glyph; glyphs start after them.
+    pilot mut bad = 0
+    for each y in 0..at_h {
+        for each x in 0..120 {
+            if at_get(x, y) != img_get(img, x, y) and at_get(x, y) != 0 { bad = bad + 1 }
+        }
+    }
+    test_assert_int("disc pixels that differ", bad, 0)
+}
+
+task the_start_screen_tessellates_like_rust() -> void {
+    load_shapes(START + "shapes.lines")
+    test_assert_int("shapes", sh_count(), 244)
+    begin_paint()
+    tessellate_shapes()
+    first_bad = ""
+    pilot bad = compare_prims(START + "prims.lines")
+    if bad != 0 { say "first difference: {first_bad}" }
+    test_assert_int("vertex and index differences", bad, 0)
+}
+
+task the_start_screen_paints_like_rust() -> void {
+    load_shapes(START + "shapes.lines")
+    begin_paint()
+    tessellate_shapes()
+    pilot tex = png_decode(io_read_file(START + "tex-m0-linear.png"))
+    pilot k = rt_texture(TEX_FONT, tex.w, tex.h, true)
+    for each y in 0..tex.h {
+        for each x in 0..tex.w { rt_set(k, x, y, img_get(tex, x, y)) }
+    }
+    fb_clear(1280, 800, 0x000000FF)
+    rasterize(1.0)
+    pilot total = 1280 * 800
+    pilot soft = frame_matches(START + "soft8.png")
+    pilot xvfb = frame_matches(START + "xvfb.png")
+    say "same pixels: harness {soft} / {total}, Xvfb {xvfb} / {total}"
+    test_assert("at least 99.99% of the harness frame", soft * 10000 >= total * 9999)
+    test_assert("at least 99.9% of the Xvfb frame", xvfb * 1000 >= total * 999)
+}
+
+task main() {
+    the_atlas_matches_the_rust_font_texture()
+    the_start_screen_tessellates_like_rust()
+    the_start_screen_paints_like_rust()
+}
