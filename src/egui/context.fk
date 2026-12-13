@@ -11,6 +11,7 @@
 --     in paint order (GraphicLayers::drain).
 --   * widgets: the WidgetRects of this pass and the last one, for interaction.
 --   * input: the RawInput of this pass.
+use self::fmath::{fadd, fsub, fmul, fdiv}
 use self::emath::{ERect, rect, inf}
 use self::shapes::{sh_d, sh_reset}
 
@@ -557,4 +558,58 @@ task ctx_end_pass() -> void {
     in_scroll_x = 0.0
     in_scroll_y = 0.0
     pass_nr = pass_nr + 1
+}
+
+-- ---------------------------------------------------------------------------
+-- Animations (AnimationManager::animate_bool, Context::animate_bool_with_easing).
+
+pilot EASE_LINEAR = 0
+pilot EASE_CUBIC_OUT = 1
+
+task ease(kind: int, t: num) -> num {
+    if kind == EASE_CUBIC_OUT {
+        pilot u = fsub(1.0, t)
+        give back fsub(1.0, fmul(fmul(u, u), u))
+    }
+    give back t
+}
+
+-- 0..1 towards `value` over animation_time seconds (instant the first time it is asked).
+task animate_bool_eased(id: int, value: bool, animation_time: num, easing: int) -> num {
+    pilot mut target = 0.0
+    if value { target = 1.0 }
+    pilot key = id_with(id, 0x616E696D)
+    pilot at = mem_find(key)
+    pilot mut current = target
+    if at < 0 {
+        pilot n = mem_get_or_insert(key, 3)
+        md_d[n] = target
+        md_d[n + 1] = target
+        md_d[n + 2] = -1000000000.0
+    } else {
+        pilot since = fsub(in_time, md_d[at + 2])
+        current = remap_clamp_f(since, 0.0, animation_time, md_d[at], md_d[at + 1])
+        if md_d[at + 1] != target {
+            md_d[at] = current
+            md_d[at + 1] = target
+            md_d[at + 2] = in_time
+        }
+        if animation_time == 0.0 {
+            md_d[at] = target
+            md_d[at + 1] = target
+        }
+    }
+    if value { give back ease(easing, current) }
+    give back fsub(1.0, ease(easing, fsub(1.0, current)))
+}
+
+task remap_clamp_f(x: num, a0: num, a1: num, b0: num, b1: num) -> num {
+    if a1 <= a0 {
+        if x < a0 { give back b0 }
+        give back b1
+    }
+    pilot mut t = fdiv(fsub(x, a0), fsub(a1, a0))
+    if t < 0.0 { t = 0.0 }
+    if t > 1.0 { t = 1.0 }
+    give back fadd(b0, fmul(fsub(b1, b0), t))
 }
