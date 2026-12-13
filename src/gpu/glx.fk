@@ -1,0 +1,125 @@
+-- acms::glx: an X11 window with an OpenGL context, in FREAK (Linux).
+--
+-- Xlib and GLX are plain C exports, so this needs no C of its own: structs are blocks
+-- from ffi::alloc read and written at their x86_64 Linux offsets (noted at each use).
+--
+--     if gw_open(1280, 800, "ACMS") { ...draw with acms::gl...; gw_swap() }
+--     gw_close()
+use std::ffi
+
+extern [C, load="libX11.so.6", if target_os = "linux"] {
+    task XOpenDisplay(name: *const c_char) -> *mut c_void
+    task XCloseDisplay(dpy: *mut c_void) -> c_int
+    task XDefaultScreen(dpy: *mut c_void) -> c_int
+    task XRootWindow(dpy: *mut c_void, screen: c_int) -> c_ulong
+    task XCreateColormap(dpy: *mut c_void, w: c_ulong, visual: *mut c_void, alloc: c_int) -> c_ulong
+    task XFreeColormap(dpy: *mut c_void, map: c_ulong) -> c_int
+    task XCreateWindow(dpy: *mut c_void, parent: c_ulong, x: c_int, y: c_int, w: c_uint, h: c_uint, border: c_uint, depth: c_int, class: c_uint, visual: *mut c_void, mask: c_ulong, attrs: *mut c_void) -> c_ulong
+    task XDestroyWindow(dpy: *mut c_void, w: c_ulong) -> c_int
+    task XStoreName(dpy: *mut c_void, w: c_ulong, name: *const c_char) -> c_int
+    task XMapWindow(dpy: *mut c_void, w: c_ulong) -> c_int
+    task XSync(dpy: *mut c_void, discard: c_int) -> c_int
+    task XFree(data: *mut c_void) -> c_int
+}
+
+extern [C, load="libGL.so.1", if target_os = "linux"] {
+    task glXChooseVisual(dpy: *mut c_void, screen: c_int, attribs: *mut c_int) -> *mut c_void
+    task glXCreateContext(dpy: *mut c_void, vis: *mut c_void, share: *mut c_void, direct: c_int) -> *mut c_void
+    task glXDestroyContext(dpy: *mut c_void, ctx: *mut c_void) -> void
+    task glXMakeCurrent(dpy: *mut c_void, drawable: c_ulong, ctx: *mut c_void) -> c_int
+    task glXSwapBuffers(dpy: *mut c_void, drawable: c_ulong) -> void
+}
+
+-- GLX attribute names (GL/glx.h).
+pilot GLX_RGBA = 4
+pilot GLX_DOUBLEBUFFER = 5
+pilot GLX_RED_SIZE = 8
+pilot GLX_GREEN_SIZE = 9
+pilot GLX_BLUE_SIZE = 10
+
+-- XCreateWindow value mask bits and window class (X11/X.h).
+pilot CW_BORDER_PIXEL = 8
+pilot CW_EVENT_MASK = 2048
+pilot CW_COLORMAP = 8192
+pilot INPUT_OUTPUT = 1
+-- Event mask: KeyPress, KeyRelease, ButtonPress, ButtonRelease, PointerMotion, Exposure,
+-- StructureNotify.
+pilot GW_EVENTS = 1 | 2 | 4 | 8 | 64 | 32768 | 131072
+
+pilot mut gw_dpy = 0
+pilot mut gw_win = 0
+pilot mut gw_ctx = 0
+pilot mut gw_map = 0
+pilot mut gw_w = 0
+pilot mut gw_h = 0
+-- Why gw_open failed.
+pilot mut gw_error = ""
+
+-- Opens a w x h window with a double-buffered RGB GL context and makes it current.
+task gw_open(w: int, h: int, title: word) -> bool {
+    gw_error = ""
+    gw_dpy = XOpenDisplay(0)
+    if gw_dpy == 0 {
+        gw_error = "cannot open the X display (is DISPLAY set?)"
+        give back false
+    }
+    pilot screen = XDefaultScreen(gw_dpy)
+    pilot attribs = ffi::alloc(64)
+    pilot wanted: List<int> = [GLX_RGBA, GLX_DOUBLEBUFFER, GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8, 0]
+    for each i in 0..wanted.length() { ffi::write_i32(attribs + 4 * i, wanted[i]) }
+    pilot vi = glXChooseVisual(gw_dpy, screen, attribs)
+    ffi::free(attribs)
+    if vi == 0 {
+        gw_error = "no double-buffered RGB GL visual"
+        gw_close()
+        give back false
+    }
+    -- XVisualInfo: Visual *visual at 0, int depth at 20.
+    pilot visual = ffi::read_i64(vi)
+    pilot depth = ffi::read_i32(vi + 20)
+    pilot root = XRootWindow(gw_dpy, screen)
+    gw_map = XCreateColormap(gw_dpy, root, visual, 0)
+    -- XSetWindowAttributes (112 bytes): border_pixel at 24, event_mask at 72,
+    -- colormap at 96.
+    pilot attrs = ffi::alloc(112)
+    ffi::write_i64(attrs + 24, 0)
+    ffi::write_i64(attrs + 72, GW_EVENTS)
+    ffi::write_i64(attrs + 96, gw_map)
+    gw_win = XCreateWindow(gw_dpy, root, 0, 0, w, h, 0, depth, INPUT_OUTPUT, visual, CW_BORDER_PIXEL | CW_EVENT_MASK | CW_COLORMAP, attrs)
+    ffi::free(attrs)
+    pilot name = ffi::cstring(title)
+    XStoreName(gw_dpy, gw_win, name)
+    ffi::free(name)
+    XMapWindow(gw_dpy, gw_win)
+    XSync(gw_dpy, 0)
+    gw_ctx = glXCreateContext(gw_dpy, vi, 0, 1)
+    XFree(vi)
+    if gw_ctx == 0 or glXMakeCurrent(gw_dpy, gw_win, gw_ctx) == 0 {
+        gw_error = "cannot make a GL context current"
+        gw_close()
+        give back false
+    }
+    gw_w = w
+    gw_h = h
+    give back true
+}
+
+-- Shows what was drawn since the last swap.
+task gw_swap() -> void {
+    glXSwapBuffers(gw_dpy, gw_win)
+}
+
+task gw_close() -> void {
+    if gw_dpy == 0 { give back }
+    if gw_ctx != 0 {
+        glXMakeCurrent(gw_dpy, 0, 0)
+        glXDestroyContext(gw_dpy, gw_ctx)
+    }
+    if gw_win != 0 { XDestroyWindow(gw_dpy, gw_win) }
+    if gw_map != 0 { XFreeColormap(gw_dpy, gw_map) }
+    XCloseDisplay(gw_dpy)
+    gw_dpy = 0
+    gw_win = 0
+    gw_ctx = 0
+    gw_map = 0
+}
