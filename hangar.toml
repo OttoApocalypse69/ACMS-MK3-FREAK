@@ -24,6 +24,7 @@ strokebuf = "src/core/strokebuf.fk"
 compositor = "src/core/compositor.fk"
 document = "src/core/document.fk"
 stroke = "src/core/stroke.fk"
+edit = "src/core/edit.fk"
 
 [tests]
 heap = "tests/heap_test.fk"
@@ -41,3 +42,4 @@ compositor = "tests/compositor_test.fk"
 document = "tests/document_test.fk"
 tilemap = "tests/tilemap_test.fk"
 stroke = "tests/stroke_test.fk"
+edit = "tests/edit_test.fk"

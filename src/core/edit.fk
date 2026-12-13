@@ -1,0 +1,365 @@
+-- acms::edit: edits that act on "the selected pixels of a layer": copy, cut, paste,
+-- delete, flip, rotate and scale. Without a selection they act on everything the layer
+-- holds in that frame. Port of acms-core/src/edit.rs.
+--
+-- The tx-style tasks run inside a transaction that is already open (doc_begin ... doc_end),
+-- so each edit is one undo step. They give back 0 (or a count) on success and the negated
+-- SE_* code on failure, like the tx_* tasks of the document.
+use self::heap::{hp_get, hp_len, hp_free, hp_push, hp_with_capacity}
+use self::geom::{Rect, Point, rect, rect_empty, rect_union, rect_intersect, rect_eq, rect_is_empty, rect_right, rect_bottom}
+use self::color::{COLOR_TRANSPARENT, rgb, rgba, color_r, color_g, color_b, color_a, color_normalized}
+use self::image::{Image, img_new, img_none, img_get, img_set, img_free, img_crop, img_content_bounds, img_flipped_horizontal, img_flipped_vertical, img_rotated_clockwise, img_rotated_anticlockwise, img_scaled_to}
+use self::selection::{Mask, mask_none, mask_empty, mask_clone, mask_free, mask_bounds, mask_contains, mask_put, mask_refresh_bounds, mask_from_rect, mask_from_image, mask_to_image}
+use self::pattern::{Pattern, pattern_of, pattern_custom}
+use self::table::{im_new, im_get, im_put, im_free}
+use self::layer::{layer_has_pixels, layer_locked}
+use self::palette::{pal_with_replaced, pal_nearest}
+use self::sprite::{SE_EMPTY_IMAGE, SE_TOO_LARGE_FOR_BRUSH, SE_EMPTY_PALETTE, sp_fail, sprite_bounds, sprite_width, sprite_height, sprite_selection, sprite_has_selection, sprite_cel, sprite_check_cel, sprite_read_region, sprite_cel_keys, sprite_layer, sprite_palette, cel_rect, key_layer, key_frame}
+use self::document::{doc_sprite, tx_set_pixels, tx_set_selection, tx_set_palette}
+use self::stroke::{MAX_BRUSH_SIZE, BRUSH_SQUARE, Brush, brush_custom, brush_is_none}
+
+-- Pixels taken off a layer, and where their top-left corner was. image.px 0 is "no clip".
+-- The clip owns its image (clip_free).
+shape Clip {
+    image: Image
+    x: int
+    y: int
+}
+
+task clip_none() -> Clip {
+    give back Clip { image: img_none(), x: 0, y: 0 }
+}
+
+task clip_is_none(c: Clip) -> bool {
+    give back c.image.px == 0
+}
+
+task clip_free(c: Clip) -> void {
+    img_free(c.image)
+}
+
+pilot TRANSFORM_FLIP_HORIZONTAL = 0
+pilot TRANSFORM_FLIP_VERTICAL = 1
+pilot TRANSFORM_ROTATE_CLOCKWISE = 2
+pilot TRANSFORM_ROTATE_ANTICLOCKWISE = 3
+-- Nearest-neighbour scale to a size, keeping the top-left corner in place.
+pilot TRANSFORM_SCALE = 4
+
+-- The pixels an edit acts on: a copy of the selection, or else the rectangle the layer's
+-- cel covers. The none mask if that is nothing at all. The caller frees it.
+task edit_region(s: int, layer: int, frame: int) -> Mask {
+    if sprite_has_selection(s) { give back mask_clone(sprite_selection(s)) }
+    pilot c = sprite_cel(s, layer, frame)
+    if c == 0 { give back mask_none() }
+    give back mask_from_rect(sprite_width(s), sprite_height(s), cel_rect(c))
+}
+
+-- The layer's pixels inside `m`, cropped to the mask's bounds; transparent elsewhere.
+task edit_lift(s: int, layer: int, frame: int, m: Mask) -> Image {
+    pilot b = mask_bounds(m)
+    pilot img = sprite_read_region(s, layer, frame, b)
+    for each y in 0..b.h {
+        for each x in 0..b.w {
+            if not mask_contains(m, b.x + x, b.y + y) { img_set(img, x, y, COLOR_TRANSPARENT) }
+        }
+    }
+    give back img
+}
+
+-- What Copy would put on the clipboard; the none clip if there is nothing visible to copy.
+task edit_copy(s: int, layer: int, frame: int) -> Clip {
+    if sprite_check_cel(s, layer, frame) != 0 { give back clip_none() }
+    pilot m = edit_region(s, layer, frame)
+    if m.v == 0 { give back clip_none() }
+    pilot img = edit_lift(s, layer, frame, m)
+    pilot b = mask_bounds(m)
+    mask_free(m)
+    pilot content = img_content_bounds(img)
+    if rect_is_empty(content) {
+        img_free(img)
+        give back clip_none()
+    }
+    pilot cropped = img_crop(img, content)
+    img_free(img)
+    give back Clip { image: cropped, x: b.x + content.x, y: b.y + content.y }
+}
+
+-- A rectangle of a layer being rewritten: read once, changed pixel by pixel, written back.
+-- The rectangle is clipped to the canvas.
+shape Patch {
+    layer: int
+    frame: int
+    area: Rect
+    pixels: Image
+}
+
+task patch_new(d: int, layer: int, frame: int, r: Rect) -> Patch {
+    pilot s = doc_sprite(d)
+    pilot area = rect_intersect(r, sprite_bounds(s))
+    give back Patch { layer: layer, frame: frame, area: area, pixels: sprite_read_region(s, layer, frame, area) }
+}
+
+task patch_set(p: Patch, x: int, y: int, c: int) -> void {
+    img_set(p.pixels, x - p.area.x, y - p.area.y, c)
+}
+
+-- Writes the patch and gives its pixels back. 0 or the negated SE_* code.
+task patch_write(d: int, p: Patch) -> int {
+    if rect_is_empty(p.area) {
+        img_free(p.pixels)
+        give back 0
+    }
+    pilot outcome = tx_set_pixels(d, p.layer, p.frame, p.area, p.pixels)
+    img_free(p.pixels)
+    give back outcome
+}
+
+-- Makes every pixel of `m` transparent in the patch.
+task patch_clear_mask(p: Patch, m: Mask) -> void {
+    pilot b = mask_bounds(m)
+    for each y in b.y..rect_bottom(b) {
+        for each x in b.x..rect_right(b) {
+            if mask_contains(m, x, y) { patch_set(p, x, y, COLOR_TRANSPARENT) }
+        }
+    }
+}
+
+-- Makes the selected pixels transparent.
+task edit_clear(d: int, layer: int, frame: int) -> int {
+    pilot s = doc_sprite(d)
+    pilot code = sprite_check_cel(s, layer, frame)
+    if code != 0 { give back 0 - code }
+    pilot m = edit_region(s, layer, frame)
+    if m.v == 0 { give back 0 }
+    pilot p = patch_new(d, layer, frame, mask_bounds(m))
+    patch_clear_mask(p, m)
+    mask_free(m)
+    give back patch_write(d, p)
+}
+
+-- Draws `img` onto the patch with its top-left corner at (ax, ay). Transparent pixels of
+-- the image leave the layer as it is; so do those where `only` (if not none) is.
+task patch_stamp(p: Patch, img: Image, ax: int, ay: int, only: Image) -> void {
+    for each y in 0..img.h {
+        for each x in 0..img.w {
+            pilot c = img_get(img, x, y)
+            pilot wanted = only.px == 0 or color_a(img_get(only, x, y)) != 0
+            if wanted and color_a(c) != 0 { patch_set(p, ax + x, ay + y, c) }
+        }
+    }
+}
+
+-- Puts a clip onto a layer and selects it, ready to be moved. It lands where it was
+-- copied from if that is on the canvas, otherwise in the middle. The caller keeps the clip.
+task edit_paste(d: int, layer: int, frame: int, clip: Clip) -> int {
+    pilot s = doc_sprite(d)
+    pilot code = sprite_check_cel(s, layer, frame)
+    if code != 0 { give back 0 - code }
+    pilot canvas = sprite_bounds(s)
+    pilot w = clip.image.w
+    pilot h = clip.image.h
+    pilot original = rect(clip.x, clip.y, w, h)
+    pilot mut ax = clip.x
+    pilot mut ay = clip.y
+    if not rect_eq(rect_intersect(original, canvas), original) {
+        ax = (canvas.w - w) / 2
+        ay = (canvas.h - h) / 2
+    }
+    pilot r = rect(ax, ay, w, h)
+    pilot p = patch_new(d, layer, frame, r)
+    patch_stamp(p, clip.image, ax, ay, img_none())
+    pilot outcome = patch_write(d, p)
+    if outcome < 0 { give back outcome }
+    give back tx_set_selection(d, mask_from_rect(canvas.w, canvas.h, r))
+}
+
+task edit_apply_transform(img: Image, kind: int, w: int, h: int) -> Image {
+    if kind == TRANSFORM_FLIP_HORIZONTAL { give back img_flipped_horizontal(img) }
+    if kind == TRANSFORM_FLIP_VERTICAL { give back img_flipped_vertical(img) }
+    if kind == TRANSFORM_ROTATE_CLOCKWISE { give back img_rotated_clockwise(img) }
+    if kind == TRANSFORM_ROTATE_ANTICLOCKWISE { give back img_rotated_anticlockwise(img) }
+    pilot mut sw = w
+    pilot mut sh = h
+    if sw < 1 { sw = 1 }
+    if sh < 1 { sh = 1 }
+    give back img_scaled_to(img, sw, sh)
+}
+
+-- Flips, turns or scales the selected pixels in place (a TRANSFORM_* kind; w and h are
+-- the size for TRANSFORM_SCALE). A selection follows its pixels.
+task edit_transform(d: int, layer: int, frame: int, kind: int, w: int, h: int) -> int {
+    pilot s = doc_sprite(d)
+    pilot code = sprite_check_cel(s, layer, frame)
+    if code != 0 { give back 0 - code }
+    pilot had_selection = sprite_has_selection(s)
+    pilot m = edit_region(s, layer, frame)
+    if m.v == 0 { give back 0 }
+    pilot canvas = sprite_bounds(s)
+    pilot old = mask_bounds(m)
+    pilot lifted = edit_lift(s, layer, frame, m)
+    pilot whole = mask_to_image(m)
+    pilot outline = img_crop(whole, old)
+    img_free(whole)
+    pilot content = edit_apply_transform(lifted, kind, w, h)
+    pilot form_img = edit_apply_transform(outline, kind, w, h)
+    img_free(lifted)
+    img_free(outline)
+    -- A quarter turn swaps width and height; keep the middle where it was.
+    pilot nw = content.w
+    pilot nh = content.h
+    pilot mut ax = old.x
+    pilot mut ay = old.y
+    if kind == TRANSFORM_ROTATE_CLOCKWISE or kind == TRANSFORM_ROTATE_ANTICLOCKWISE {
+        ax = old.x + (old.w - nw) / 2
+        ay = old.y + (old.h - nh) / 2
+    }
+    pilot fresh = rect(ax, ay, nw, nh)
+    pilot p = patch_new(d, layer, frame, rect_union(old, fresh))
+    patch_clear_mask(p, m)
+    mask_free(m)
+    patch_stamp(p, content, ax, ay, form_img)
+    img_free(content)
+    pilot outcome = patch_write(d, p)
+    if outcome < 0 {
+        img_free(form_img)
+        give back outcome
+    }
+    if had_selection {
+        pilot moved = mask_empty(canvas.w, canvas.h)
+        for each y in 0..form_img.h {
+            for each x in 0..form_img.w {
+                if color_a(img_get(form_img, x, y)) != 0 { mask_put(moved, ax + x, ay + y, true) }
+            }
+        }
+        mask_refresh_bounds(moved)
+        img_free(form_img)
+        give back tx_set_selection(d, moved)
+    }
+    img_free(form_img)
+    give back 0
+}
+
+-- Every cel of an image layer that may be changed, as cel keys in (layer, frame) order.
+-- Locked layers are left out: they refuse pixel changes. The caller frees it.
+task edit_cels(s: int) -> int {
+    pilot keys = sprite_cel_keys(s)
+    pilot out = hp_with_capacity(hp_len(keys))
+    for each i in 0..hp_len(keys) {
+        pilot k = hp_get(keys, i)
+        pilot l = sprite_layer(s, key_layer(k))
+        if l > 0 and layer_has_pixels(l) and not layer_locked(l) { hp_push(out, k) }
+    }
+    hp_free(keys)
+    give back out
+}
+
+pilot RECOLOR_REPLACE = 0
+pilot RECOLOR_NEAREST = 1
+
+-- Changes every pixel of every unlocked layer: RECOLOR_REPLACE turns colour `a` into `b`;
+-- RECOLOR_NEAREST gives each pixel the nearest colour of palette `a`, keeping its alpha.
+-- How many pixels changed, or the negated SE_* code.
+task edit_recolor(d: int, how: int, a: int, b: int) -> int {
+    pilot s = doc_sprite(d)
+    pilot cels = edit_cels(s)
+    -- Sprites have few distinct colours, so each is only looked up once.
+    pilot known = im_new()
+    pilot mut changed = 0
+    pilot mut failed = 0
+    for each i in 0..hp_len(cels) {
+        if failed == 0 {
+            pilot k = hp_get(cels, i)
+            pilot layer = key_layer(k)
+            pilot frame = key_frame(k)
+            pilot r = cel_rect(sprite_cel(s, layer, frame))
+            pilot pixels = sprite_read_region(s, layer, frame, r)
+            for each y in 0..r.h {
+                for each x in 0..r.w {
+                    pilot was = img_get(pixels, x, y)
+                    pilot mut now = was
+                    if how == RECOLOR_REPLACE {
+                        if was == a { now = b }
+                    } else if color_a(was) != 0 {
+                        pilot solid = rgb(color_r(was), color_g(was), color_b(was))
+                        pilot mut nearest = im_get(known, solid, -1)
+                        if nearest < 0 {
+                            nearest = pal_nearest(a, solid)
+                            if nearest < 0 { nearest = solid }
+                            im_put(known, solid, nearest)
+                        }
+                        now = rgba(color_r(nearest), color_g(nearest), color_b(nearest), color_a(was))
+                    }
+                    now = color_normalized(now)
+                    if now != was {
+                        img_set(pixels, x, y, now)
+                        changed = changed + 1
+                    }
+                }
+            }
+            pilot outcome = tx_set_pixels(d, layer, frame, r, pixels)
+            img_free(pixels)
+            if outcome < 0 { failed = outcome }
+        }
+    }
+    im_free(known)
+    hp_free(cels)
+    if failed < 0 { give back failed }
+    give back changed
+}
+
+-- Turns every pixel of colour `from` into `to`, on every unlocked layer and in the
+-- palette. How many pixels changed, or the negated SE_* code.
+task edit_replace_color(d: int, from: int, to: int) -> int {
+    pilot f = color_normalized(from)
+    pilot t = color_normalized(to)
+    pilot changed = edit_recolor(d, RECOLOR_REPLACE, f, t)
+    if changed < 0 { give back changed }
+    pilot outcome = tx_set_palette(d, pal_with_replaced(sprite_palette(doc_sprite(d)), f, t))
+    if outcome < 0 { give back outcome }
+    give back changed
+}
+
+-- Gives every pixel of every unlocked layer the palette colour nearest to it, keeping how
+-- transparent it is. How many pixels changed, or the negated SE_* code.
+task edit_reduce_to_palette(d: int) -> int {
+    pilot palette = sprite_palette(doc_sprite(d))
+    if pal_nearest(palette, 0) < 0 { give back 0 - sp_fail(SE_EMPTY_PALETTE, 0, 0) }
+    give back edit_recolor(d, RECOLOR_NEAREST, palette, 0)
+}
+
+-- A brush that stamps the selected pixels of a layer. On failure a brush of size 0 whose
+-- kind is the negated SE_* code.
+task edit_brush_from_selection(s: int, layer: int, frame: int) -> Brush {
+    pilot clip = edit_copy(s, layer, frame)
+    if clip_is_none(clip) {
+        give back Brush { kind: 0 - sp_fail(SE_EMPTY_IMAGE, 0, 0), size: 0, image: img_none() }
+    }
+    pilot b = brush_custom(clip.image)
+    clip_free(clip)
+    if brush_is_none(b) {
+        give back Brush { kind: 0 - sp_fail(SE_TOO_LARGE_FOR_BRUSH, 0, 0), size: 0, image: img_none() }
+    }
+    give back b
+}
+
+-- A dither pattern from the selected rectangle of a layer: where there is a pixel the
+-- pattern takes the first colour, where there is none the second. On failure a pattern
+-- whose kind is the negated SE_* code.
+task edit_pattern_from_selection(s: int, layer: int, frame: int) -> Pattern {
+    pilot code = sprite_check_cel(s, layer, frame)
+    if code != 0 { give back pattern_of(0 - code) }
+    pilot m = edit_region(s, layer, frame)
+    if m.v == 0 { give back pattern_of(0 - sp_fail(SE_EMPTY_IMAGE, 0, 0)) }
+    pilot b = mask_bounds(m)
+    mask_free(m)
+    if b.w > MAX_BRUSH_SIZE or b.h > MAX_BRUSH_SIZE { give back pattern_of(0 - sp_fail(SE_TOO_LARGE_FOR_BRUSH, 0, 0)) }
+    pilot img = sprite_read_region(s, layer, frame, b)
+    pilot tile = mask_from_image(img)
+    img_free(img)
+    pilot p = pattern_custom(tile)
+    if p.kind < 0 {
+        mask_free(tile)
+        give back pattern_of(0 - sp_fail(SE_EMPTY_IMAGE, 0, 0))
+    }
+    give back p
+}
