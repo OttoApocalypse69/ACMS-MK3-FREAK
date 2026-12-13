@@ -1,0 +1,313 @@
+-- acms::drag_value: egui's DragValue (egui 0.36.2 widgets/drag_value.rs) and the number
+-- helpers it needs from emath (format_with_decimals_in_range, round_to_decimals,
+-- smart_aim::best_in_range_f64).
+--
+-- DragValue is a shape holding the value: dv_show changes dv.value when the user drags it.
+-- Shown as a Button of the prefix and value atoms (gap 0, wrap Extend, min size
+-- interact_size). Not ported yet: keyboard editing (the TextEdit mode a click switches to),
+-- arrow keys, suffixes, custom formatters, shift for slow speed.
+use std::math
+use self::fmath::{f32r, fadd, fsub, fmul, fdiv, ffloor, fceil, fabs}
+use self::context::{id_with, mem_get_or_insert, mem_find, mem_remove, md_d, in_ppp, in_dx, in_dy, in_pressed, in_released, SENSE_CLICK, SENSE_DRAG}
+use self::style::{WRAP_EXTEND}
+use self::ui::{Ui, Response, ui_next_auto_id}
+use self::widgets::{WText, wt, rich, wt_text_style, Button, button_new, button_prefix, button_gap, button_wrap, button_sense, button_min_size, button_ui}
+
+shape DragValue {
+    value: num
+    speed: num
+    lo: num
+    hi: num
+    clamp_existing: bool
+    min_decimals: int
+    -- -1 = not set (auto + 2).
+    max_decimals: int
+    prefix: word
+}
+
+-- DragValue::new for a float (range -inf..=inf, speed 1).
+task dv_new(value: num) -> DragValue {
+    pilot big = 1.0 / 0.0
+    give back DragValue { value: value, speed: 1.0, lo: 0.0 - big, hi: big, clamp_existing: false, min_decimals: 0, max_decimals: -1, prefix: "" }
+}
+
+-- DragValue::new for an integer type: max_decimals 0, speed 0.25, range lo..=hi.
+task dv_int(value: int, lo: int, hi: int) -> DragValue {
+    pilot d = dv_new(value.to_num())
+    d.max_decimals = 0
+    d.speed = 0.25
+    d.lo = lo.to_num()
+    d.hi = hi.to_num()
+    give back d
+}
+
+task dv_speed(d: DragValue, speed: num) -> DragValue {
+    d.speed = speed
+    give back d
+}
+
+task dv_prefix(d: DragValue, prefix: word) -> DragValue {
+    d.prefix = prefix
+    give back d
+}
+
+task dv_range(d: DragValue, lo: num, hi: num) -> DragValue {
+    d.lo = lo
+    d.hi = hi
+    give back d
+}
+
+task dv_decimals(d: DragValue, n: int) -> DragValue {
+    d.min_decimals = n
+    d.max_decimals = n
+    give back d
+}
+
+-- ---------------------------------------------------------------------------
+-- Number helpers.
+
+pilot LN10 = 2.302585092994046
+pilot LN2 = 0.6931471805599453
+
+-- 10^k for an integer k (exact for 0..=22, like powi).
+task pow10(k: int) -> num {
+    pilot mut r = 1.0
+    if k >= 0 {
+        for each i in 0..k { r = r * 10.0 }
+        give back r
+    }
+    for each i in 0..(0 - k) { r = r * 10.0 }
+    give back 1.0 / r
+}
+
+-- Natural log for x > 0: x = m * 2^e with m in [sqrt(1/2), sqrt(2)), then the atanh series.
+task ln(x: num) -> num {
+    if x <= 0.0 { give back 0.0 - 1.0 / 0.0 }
+    pilot mut m = x
+    pilot mut e = 0
+    while m >= 1.4142135623730951 {
+        m = m * 0.5
+        e = e + 1
+    }
+    while m < 0.7071067811865476 {
+        m = m * 2.0
+        e = e - 1
+    }
+    pilot t = (m - 1.0) / (m + 1.0)
+    pilot t2 = t * t
+    pilot mut term = t
+    pilot mut sum = 0.0
+    pilot mut k = 1
+    while k < 60 {
+        sum = sum + term / k.to_num()
+        term = term * t2
+        k = k + 2
+    }
+    give back 2.0 * sum + e.to_num() * LN2
+}
+
+-- log10, exact for the powers of ten.
+task log10(x: num) -> num {
+    if x > 0.0 {
+        for each k in 0..23 {
+            if x == pow10(k) { give back k.to_num() }
+            if x == pow10(0 - k) { give back (0 - k).to_num() }
+        }
+    }
+    give back ln(x) / LN10
+}
+
+-- Rounds half away from zero (f64::round).
+task round_f64(x: num) -> num {
+    if x >= 0.0 { give back math::floor(x + 0.5) }
+    give back 0.0 - math::floor(0.5 - x)
+}
+
+-- format!("{value:.decimals$}"). Rounds the scaled value half away from zero, where Rust
+-- rounds the exact binary value half to even: the two differ only on exact ties.
+task format_decimals(value: num, decimals: int) -> word {
+    if value != value { give back "NaN" }
+    if value == 1.0 / 0.0 { give back "inf" }
+    if value == 0.0 - 1.0 / 0.0 { give back "-inf" }
+    pilot neg = value < 0.0
+    pilot scaled = round_f64(fabs(value) * pow10(decimals))
+    pilot mut digits = ""
+    if scaled < 9000000000000000000.0 {
+        digits = scaled.to_int().to_word()
+    } else {
+        digits = "{scaled}"
+    }
+    pilot mut out = ""
+    if decimals > 0 {
+        while digits.length() <= decimals { digits = "0" + digits }
+        pilot cut = digits.length() - decimals
+        out = digits.substring(0, cut) + "." + digits.substring(cut, digits.length())
+    } else {
+        out = digits
+    }
+    if neg { out = "-" + out }
+    give back out
+}
+
+-- emath::almost_equal on f32 values.
+task almost_equal(a: num, b: num, epsilon: num) -> bool {
+    if a == b { give back true }
+    pilot mut abs_max = fabs(a)
+    if fabs(b) > abs_max { abs_max = fabs(b) }
+    give back abs_max <= epsilon or fdiv(fabs(fsub(a, b)), abs_max) <= epsilon
+}
+
+-- emath::format_with_decimals_in_range: as few decimals as show the value accurately.
+task format_with_decimals_in_range(value: num, min_d: int, max_d0: int) -> word {
+    pilot mut max_d = max_d0
+    if max_d > 16 { max_d = 16 }
+    pilot mut min_d2 = min_d
+    if min_d2 > max_d { min_d2 = max_d }
+    if min_d2 < max_d {
+        -- 16 * f32::EPSILON.
+        pilot epsilon = 16.0 * 0.00000011920928955078125
+        for each d in min_d2..max_d {
+            pilot text = format_decimals(value, d)
+            if almost_equal(f32r(text.to_num()), f32r(value), epsilon) { give back text }
+        }
+    }
+    give back format_decimals(value, max_d)
+}
+
+-- emath::round_to_decimals.
+task round_to_decimals(value: num, decimals: int) -> num {
+    give back format_decimals(value, decimals).to_num()
+}
+
+-- emath::smart_aim::best_in_range_f64: the "roundest" number in min..=max.
+task best_in_range(min_v: num, max_v: num) -> num {
+    if min_v != min_v { give back max_v }
+    if max_v != max_v { give back min_v }
+    if max_v < min_v { give back best_in_range(max_v, min_v) }
+    if min_v == max_v { give back min_v }
+    if min_v <= 0.0 and 0.0 <= max_v { give back 0.0 }
+    if min_v < 0.0 { give back 0.0 - best_in_range(0.0 - max_v, 0.0 - min_v) }
+    if max_v == 1.0 / 0.0 { give back min_v }
+    pilot min_e = log10(min_v)
+    pilot max_e = log10(max_v)
+    if math::floor(min_e) != math::floor(max_e) {
+        give back pow10(round_f64((min_e + max_e) / 2.0).to_int())
+    }
+    if round_f64(min_e) == min_e { give back pow10(min_e.to_int()) }
+    if round_f64(max_e) == max_e { give back pow10(max_e.to_int()) }
+    pilot scale = 16 - math::floor(max_e).to_int() - 1
+    pilot factor = pow10(scale)
+    pilot mut a = round_f64(min_v * factor).to_int()
+    pilot mut b = round_f64(max_v * factor).to_int()
+    -- The 16 decimal digits of each, most significant first.
+    pilot mut da: List<int> = []
+    pilot mut db: List<int> = []
+    for each i in 0..16 {
+        da.push(0)
+        db.push(0)
+    }
+    pilot mut i = 15
+    while i >= 0 {
+        da[i] = a % 10
+        db[i] = b % 10
+        a = a / 10
+        b = b / 10
+        i = i - 1
+    }
+    pilot mut out = 0
+    for each j in 0..16 {
+        if da[j] == db[j] {
+            out = out * 10 + da[j]
+        } else {
+            pilot mut lo = da[j]
+            pilot hi = db[j]
+            pilot mut rest_zero = true
+            for each k in (j + 1)..16 {
+                if da[k] != 0 { rest_zero = false }
+            }
+            if not rest_zero { lo = lo + 1 }
+            pilot mut digit = 0
+            if lo == 0 {
+                digit = 0
+            } else {
+                if lo <= 5 and 5 <= hi {
+                    digit = 5
+                } else {
+                    digit = (lo + hi) / 2
+                }
+            }
+            out = out * 10 + digit
+            for each k in (j + 1)..16 { out = out * 10 }
+            give back out.to_num() / factor
+        }
+    }
+    give back min_v
+}
+
+-- clamp_value_to_range.
+task clamp_to_range(x: num, lo0: num, hi0: num) -> num {
+    pilot mut lo = lo0
+    pilot mut hi = hi0
+    if lo > hi {
+        lo = hi0
+        hi = lo0
+    }
+    if x <= lo { give back lo }
+    if x >= hi { give back hi }
+    give back x
+}
+
+-- ---------------------------------------------------------------------------
+-- The widget.
+
+-- The text dv_show showed.
+pilot mut dv_text = ""
+
+task dv_precise_key(id: int) -> int {
+    give back id_with(id, 0x6472616776616C75)
+}
+
+task dv_show(u: Ui, d: DragValue) -> Response {
+    pilot id = ui_next_auto_id(u)
+    pilot old_value = d.value
+    pilot mut value = old_value
+    pilot aim_rad = 1.0 / in_ppp
+    pilot mut auto_d = math::ceil(log10(aim_rad / fabs(d.speed))).to_int()
+    if auto_d < 0 { auto_d = 0 }
+    if auto_d > 15 { auto_d = 15 }
+    pilot mut max_d = d.max_decimals
+    if max_d < 0 { max_d = auto_d + 2 }
+    if max_d < d.min_decimals { max_d = d.min_decimals }
+    if auto_d < d.min_decimals { auto_d = d.min_decimals }
+    if auto_d > max_d { auto_d = max_d }
+    if d.clamp_existing { value = clamp_to_range(value, d.lo, d.hi) }
+    dv_text = format_with_decimals_in_range(value, auto_d, max_d)
+    pilot mut b = button_new(wt_text_style(rich(dv_text), u.style.drag_value_text_style))
+    if d.prefix.length() > 0 { b = button_prefix(b, wt(d.prefix)) }
+    b = button_wrap(button_gap(b, 0.0), WRAP_EXTEND)
+    b = button_sense(b, SENSE_CLICK | SENSE_DRAG)
+    b = button_min_size(b, u.style.interact_x, u.style.interact_y)
+    pilot resp = button_ui(u, b)
+    pilot key = dv_precise_key(id)
+    if in_pressed or in_released { mem_remove(key) }
+    if resp.dragged and not resp.clicked {
+        pilot delta = in_dx - in_dy
+        pilot delta_value = delta * d.speed
+        if delta_value != 0.0 {
+            pilot rec = mem_find(key)
+            pilot mut precise = value
+            if rec >= 0 { precise = md_d[rec] }
+            precise = precise + delta_value
+            pilot aim_delta = aim_rad * d.speed
+            pilot mut nv = best_in_range(precise - aim_delta, precise + aim_delta)
+            nv = round_to_decimals(nv, auto_d)
+            nv = clamp_to_range(nv, d.lo, d.hi)
+            value = nv
+            pilot rec2 = mem_get_or_insert(key, 1)
+            md_d[rec2] = precise
+        }
+    }
+    d.value = value
+    if value != old_value { resp.changed = true }
+    give back resp
+}

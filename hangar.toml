@@ -63,6 +63,9 @@ containers = "src/egui/containers.fk"
 scroll = "src/egui/scroll.fk"
 dock = "src/egui/dock.fk"
 text_edit = "src/egui/text_edit.fk"
+drag_value = "src/egui/drag_value.fk"
+ecolor = "src/egui/ecolor.fk"
+color_picker = "src/egui/color_picker.fk"
 
 [tests]
 heap = "tests/heap_test.fk"
