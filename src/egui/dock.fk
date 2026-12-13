@@ -345,8 +345,8 @@ task dk_swap(a: int, b: int) -> void {
     dk_scroll[b] = sc
 }
 
--- Tree::split with a new leaf of `tabs`: gives back the old node's new index in ds_old and
--- the new leaf's in ds_new (egui_dock's [NodeIndex; 2] is [ds_a, ds_b], left/top first).
+-- Tree::split with a new leaf of `tabs`: the old node's new index goes to ds_a and the new
+-- leaf's to ds_b, whichever side each lands on (egui_dock's [NodeIndex; 2] = [old, new]).
 pilot mut ds_a = 0
 pilot mut ds_b = 0
 
@@ -403,13 +403,8 @@ task dock_split(parent: int, split: int, fraction: num, tabs: int) -> void {
     dk_scroll[i1] = 0.0
     dk_set_rect(i1, rect(inf(), inf(), 0.0 - inf(), 0.0 - inf()))
     dk_focused = i1
-    if split == SPLIT_LEFT or split == SPLIT_ABOVE {
-        ds_a = i1
-        ds_b = i0
-    } else {
-        ds_a = i0
-        ds_b = i1
-    }
+    ds_a = i0
+    ds_b = i1
 }
 
 -- ---------------------------------------------------------------------------
