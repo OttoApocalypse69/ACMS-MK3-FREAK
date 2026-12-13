@@ -12,7 +12,7 @@ use self::emath::{ERect, ALIGN_MIN, ALIGN_CENTER, rect, width, height, inf, inte
 use self::style::{Style, TRANSPARENT, style_clone, apply_menu_style}
 use self::context::{SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, id_with, id_with_word, id_word, mem_find, mem_get_or_insert, md_d, ix_has_active, ix_active, in_down, in_released, in_px, in_py}
 use self::shapes::{SK_INSIDE}
-use self::ui::{Ui, Response, UK_FRAME, UK_TOP_PANEL, UK_BOTTOM_PANEL, UK_LEFT_PANEL, UK_RIGHT_PANEL, UK_CENTRAL_PANEL, UK_MENU, MENU_TAG_NONE, MENU_TAG_BAR, MENU_TAG_MENU, ui_stk, ui_stk_set, ui_child, ui_end, ui_scope_begin, ui_scope_end, ui_horizontal_begin, ub_new, ub_max_rect, ub_layout, ub_id_salt, ub_kind, ub_menu_tag, layout_top_down, layout_left_to_right, ui_available_rect_before_wrap, ui_available_width, ui_expand_to_include_rect, ui_set_clip_rect, ui_set_min_width, ui_set_min_height, ui_set_min_size, ui_set_cursor, ui_allocate_rect, ui_advance_cursor_after_rect, ui_interact, ui_is_rect_visible, ui_style_mut, painter_noop, painter_rect_at, painter_hline, painter_vline}
+use self::ui::{Ui, Response, UK_FRAME, UK_TOP_PANEL, UK_BOTTOM_PANEL, UK_LEFT_PANEL, UK_RIGHT_PANEL, UK_CENTRAL_PANEL, UK_MENU, MENU_TAG_NONE, MENU_TAG_BAR, MENU_TAG_MENU, ui_stk, ui_stk_set, ui_child, ui_end, ui_scope_begin, ui_scope_end, ui_horizontal_begin, ub_new, ub_max_rect, ub_layout, ub_id_salt, ub_kind, ub_menu_tag, ub_frame_fill, layout_top_down, layout_left_to_right, ui_available_rect_before_wrap, ui_available_width, ui_expand_to_include_rect, ui_set_clip_rect, ui_set_min_width, ui_set_min_height, ui_set_min_size, ui_set_cursor, ui_allocate_rect, ui_advance_cursor_after_rect, ui_interact, ui_is_rect_visible, ui_style_mut, painter_noop, painter_rect_at, painter_hline, painter_vline}
 use self::widgets::{WText, wt, button_new, button_ui}
 
 -- ---------------------------------------------------------------------------
@@ -128,7 +128,7 @@ task frame_begin(u: Ui, f: Frame) -> FramePrep {
     pilot mut y1 = m.y1
     if x1 < m.x0 { x1 = m.x0 }
     if y1 < m.y0 { y1 = m.y0 }
-    pilot content = ui_child(u, ub_kind(ub_max_rect(ub_new(), rect(m.x0, m.y0, x1, y1)), UK_FRAME))
+    pilot content = ui_child(u, ub_frame_fill(ub_kind(ub_max_rect(ub_new(), rect(m.x0, m.y0, x1, y1)), UK_FRAME), f.fill))
     give back FramePrep { frame: f, bg: bg, content: content }
 }
 
