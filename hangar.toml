@@ -42,6 +42,8 @@ opacity_text = "src/io/opacity_text.fk"
 tiled = "src/io/tiled.fk"
 cmg = "src/io/cmg.fk"
 aseprite = "src/io/aseprite.fk"
+gif = "src/io/gif.fk"
+export = "src/io/export.fk"
 
 [tests]
 heap = "tests/heap_test.fk"
@@ -75,3 +77,4 @@ netpbm = "tests/netpbm_test.fk"
 tiled = "tests/tiled_test.fk"
 cmg = "tests/cmg_test.fk"
 aseprite = "tests/aseprite_test.fk"
+export = "tests/export_test.fk"

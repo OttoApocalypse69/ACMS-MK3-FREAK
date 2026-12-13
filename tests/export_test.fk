@@ -1,0 +1,688 @@
+-- Port of the tests in acms-io/src/export.rs: GIFs, spritesheets with metadata, PNG
+-- sequences and timelapses. The GIFs and metadata are also compared byte for byte with what
+-- the Rust build writes (tests/samples/export, see its README).
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::heap::{hp_new, hp_get, hp_len, hp_push, hp_free, hp_with_capacity}
+use self::geom::{Rect, rect, rect_eq, rect_from_edges, rect_intersect, rect_is_empty, rect_right, rect_bottom}
+use self::color::{COLOR_TRANSPARENT, COLOR_WHITE, rgb, rgba, color_normalized}
+use self::image::{Image, img_new, img_free, img_get, img_set, img_equal, img_crop, img_bounds, img_scaled_up}
+use self::sprite::{sprite_new, sprite_free, sprite_clone, sprite_equal, sprite_width, sprite_height, sprite_frame_duration}
+use self::compositor::{compose}
+use self::playback::{sequence}
+use self::document::{doc_new, doc_free, doc_sprite, doc_begin, doc_end, doc_undo, doc_can_redo, doc_revision, tx_set_pixels, tx_set_frame_duration, tx_add_frame, tx_resize_canvas}
+use self::iofile::{IOE_UNSUPPORTED, io_status, io_reason, io_read_file, io_file_name}
+use self::png::{png_decode}
+use self::gif::{gif_read, gr_width, gr_height, gr_failed, gr_count, gr_image, gr_delay, gr_left, gr_top, gr_free}
+use self::export::{SHEET_ROWS, SHEET_COLUMNS, SHEET_PACKED, MAX_SHEET_SIZE, TIMELAPSE_STEP_MS, TIMELAPSE_HOLD_MS, TIMELAPSE_MAX_FRAMES, export_gif, timelapse_steps, export_timelapse, timelapse_written, sequence_paths, export_png_sequence, build_sheet, sheet_free, sheet_image, sheet_count, sheet_frame, sheet_rect, sheet_source, sheet_json, export_sheet, sheet_layout_id, sheet_layout_from_id}
+use self::testkit::{testkit_temp_path, testkit_cleanup, animated_sprite, drawn_sprite, tiled_sprite}
+
+task frames_of(list: List<int>) -> int {
+    pilot v = hp_with_capacity(list.length())
+    for each i in 0..list.length() { hp_push(v, list[i]) }
+    give back v
+}
+
+task all_four() -> int {
+    give back frames_of([0, 1, 2, 3])
+}
+
+task same_bytes(a: ByteBuffer, b: ByteBuffer) -> bool {
+    if a.length() != b.length() { give back false }
+    for each i in 0..a.length() {
+        if a.byte_at(i) != b.byte_at(i) { give back false }
+    }
+    give back true
+}
+
+-- Where `text` first appears in `bytes`, or -1.
+task holds_text(bytes: ByteBuffer, text: word) -> int {
+    pilot n = text.byte_length()
+    for each at in 0..(bytes.length() - n + 1) {
+        pilot mut same = true
+        for each k in 0..n {
+            if same and bytes.byte_at(at + k) != text.byte_at(k) { same = false }
+        }
+        if same { give back at }
+    }
+    give back -1
+}
+
+-- `bytes` are what the Rust build wrote to tests/samples/export/<name>.
+task like_rust(bytes: ByteBuffer, name: word) -> bool {
+    pilot sample = io_read_file("tests/samples/export/" + name)
+    pilot same = same_bytes(bytes, sample)
+    if not same { fs::write("/tmp/export-diff-" + name, bytes.to_word()) }
+    if not same { say "differs from the Rust build: " + name + " (" + word_from_int(bytes.length()) + " bytes, Rust " + word_from_int(sample.length()) + ")" }
+    sample.release()
+    give back same
+}
+
+task text_like_rust(text: word, name: word) -> bool {
+    pilot b = ByteBuffer::new()
+    b.write_word(text)
+    pilot same = like_rust(b, name)
+    b.release()
+    give back same
+}
+
+-- The frames of a GIF as full pictures (normalised colours); every frame this exporter
+-- writes covers the whole picture.
+task decode_gif(bytes: ByteBuffer) -> int {
+    pilot frames = gif_read(bytes)
+    test_assert("the GIF reads back", not gr_failed)
+    for each i in 0..gr_count(frames) {
+        test_assert_int("frame at the left", gr_left(frames, i), 0)
+        test_assert_int("frame at the top", gr_top(frames, i), 0)
+        pilot img = gr_image(frames, i)
+        test_assert_int("frame as wide as the GIF", img.w, gr_width)
+        test_assert_int("frame as tall as the GIF", img.h, gr_height)
+        for each y in 0..img.h {
+            for each x in 0..img.w { img_set(img, x, y, color_normalized(img_get(img, x, y))) }
+        }
+    }
+    give back frames
+}
+
+task gif_of(s: int, frames: int, scale: int) -> ByteBuffer {
+    pilot bytes = export_gif(s, frames, scale)
+    test_assert_int("the GIF is written", io_status, 0)
+    give back bytes
+}
+
+-- A one-frame sprite painted pixel by pixel, in a document.
+task painted(w: int, h: int, kind: int) -> int {
+    pilot d = doc_new(sprite_new(w, h))
+    pilot img = img_new(w, h)
+    for each y in 0..h {
+        for each x in 0..w {
+            if kind == 0 {
+                pilot mut a = 255
+                if x == 0 { a = 0 }
+                if x == 1 { a = 128 }
+                img_set(img, x, y, rgba((x * 2 + y) & 255, (y * 4) & 255, (x * y) & 255, a))
+            } else {
+                pilot i = (x * 7 + y * 13 + (x * y) % 11) % 200
+                img_set(img, x, y, rgb(i, 255 - i, (i * 37) & 255))
+            }
+        }
+    }
+    doc_begin(d)
+    doc_end(d, "Paint", tx_set_pixels(d, 1, 0, rect(0, 0, w, h), img))
+    img_free(img)
+    give back d
+}
+
+task a_gif_holds_every_frame_with_its_duration() -> void {
+    pilot s = animated_sprite()
+    pilot all = all_four()
+    pilot bytes = gif_of(s, all, 1)
+    test_assert("a GIF", holds_text(bytes, "GIF89a") == 0)
+    test_assert("it loops for ever", holds_text(bytes, "NETSCAPE2.0") > 0)
+    test_assert("the GIF is the Rust build's", like_rust(bytes, "anim.gif"))
+
+    pilot frames = decode_gif(bytes)
+    test_assert_int("four frames", gr_count(frames), 4)
+    for each i in 0..4 {
+        pilot flat = compose(s, i)
+        test_assert("frame " + word_from_int(i), img_equal(gr_image(frames, i), flat))
+        img_free(flat)
+        test_assert_int("its duration", gr_delay(frames, i) * 10, sprite_frame_duration(s, i))
+    }
+    -- Frame 2 has no ground: what frame 1 showed there is gone, not left behind.
+    test_assert_int("nothing left behind", img_get(gr_image(frames, 2), 0, 9), COLOR_TRANSPARENT)
+    gr_free(frames)
+    bytes.release()
+    hp_free(all)
+    sprite_free(s)
+}
+
+task a_gif_of_a_tag_plays_it_in_its_direction_and_can_be_enlarged() -> void {
+    pilot s = animated_sprite()
+    pilot walk = sequence(s, 1)
+    test_assert_int("the walk", hp_len(walk), 4)
+    test_assert("pingpong", hp_get(walk, 0) == 1 and hp_get(walk, 1) == 2 and hp_get(walk, 2) == 3 and hp_get(walk, 3) == 2)
+    pilot bytes = gif_of(s, walk, 3)
+    test_assert("the GIF is the Rust build's", like_rust(bytes, "walk.gif"))
+    pilot frames = decode_gif(bytes)
+    test_assert_int("four frames", gr_count(frames), 4)
+    pilot delays = [8, 12, 6, 12]
+    for each i in 0..4 {
+        pilot flat = compose(s, hp_get(walk, i))
+        pilot big = img_scaled_up(flat, 3)
+        test_assert("enlarged frame", img_equal(gr_image(frames, i), big))
+        img_free(big)
+        img_free(flat)
+        test_assert_int("delay", gr_delay(frames, i), delays[i])
+    }
+    gr_free(frames)
+    bytes.release()
+    hp_free(walk)
+    sprite_free(s)
+}
+
+task a_gif_makes_translucent_pixels_opaque_and_rounds_short_frames_up() -> void {
+    -- The drawn sprite has a half-transparent blue line.
+    pilot d = doc_new(drawn_sprite())
+    doc_begin(d)
+    doc_end(d, "Duration", tx_set_frame_duration(d, 0, 3))
+    pilot first = frames_of([0])
+    pilot bytes = gif_of(doc_sprite(d), first, 1)
+    test_assert("the GIF is the Rust build's", like_rust(bytes, "drawn.gif"))
+    pilot frames = decode_gif(bytes)
+    test_assert_int("opaque now", img_get(gr_image(frames, 0), 12, 8), rgb(40, 90, 220))
+    test_assert_int("clear stays clear", img_get(gr_image(frames, 0), 0, 0), COLOR_TRANSPARENT)
+    test_assert_int("rounded up to a hundredth", gr_delay(frames, 0), 1)
+    gr_free(frames)
+    bytes.release()
+    hp_free(first)
+    doc_free(d)
+}
+
+-- More than 256 colours: reduced by NeuQuant, as the gif crate does. Many colours in a
+-- large picture: the LZW dictionary fills up and starts over.
+task many_colours_are_reduced_the_same_way() -> void {
+    pilot first = frames_of([0])
+    pilot grad = painted(96, 64, 0)
+    pilot a = gif_of(doc_sprite(grad), first, 1)
+    test_assert("NeuQuant palette and indices as in Rust", like_rust(a, "grad.gif"))
+    pilot frames = decode_gif(a)
+    test_assert_int("one frame", gr_count(frames), 1)
+    test_assert_int("the clear column stays clear", img_get(gr_image(frames, 0), 0, 5), COLOR_TRANSPARENT)
+    gr_free(frames)
+    a.release()
+    doc_free(grad)
+
+    pilot small = painted(32, 16, 0)
+    pilot b = gif_of(doc_sprite(small), first, 2)
+    test_assert("a small one enlarged", like_rust(b, "grad-small.gif"))
+    b.release()
+    doc_free(small)
+
+    pilot noise = painted(200, 150, 1)
+    pilot c = gif_of(doc_sprite(noise), first, 1)
+    test_assert("a long LZW stream", like_rust(c, "noise.gif"))
+    pilot back = decode_gif(c)
+    pilot flat = compose(doc_sprite(noise), 0)
+    test_assert("200 colours come back exactly", img_equal(gr_image(back, 0), flat))
+    img_free(flat)
+    gr_free(back)
+    c.release()
+    doc_free(noise)
+    hp_free(first)
+}
+
+task refused(bytes: ByteBuffer, what: word) -> void {
+    test_assert_int(what, io_status, 0 - IOE_UNSUPPORTED)
+    test_assert_int("nothing written: " + what, bytes.length(), 0)
+    bytes.release()
+}
+
+task exports_refuse_what_cannot_be_done() -> void {
+    pilot s = animated_sprite()
+    pilot none = hp_new(0, 0)
+    pilot past = frames_of([0, 9])
+    pilot first = frames_of([0])
+    refused(export_gif(s, none, 1), "no frames")
+    test_assert_word("says so", io_reason, "there are no frames to export")
+    refused(export_gif(s, past, 1), "no such frame")
+    test_assert_word("says which", io_reason, "there is no frame 10")
+    refused(export_gif(s, first, 0), "scale 0")
+    refused(export_gif(s, first, 500), "scale 500")
+    test_assert_word("says the range", io_reason, "the scale must be between 1 and 64")
+    pilot wide = sprite_new(4096, 1)
+    refused(export_gif(wide, first, 32), "too wide")
+    test_assert_int("an empty sheet", build_sheet(s, none, SHEET_ROWS, 0, 0, false), 0 - IOE_UNSUPPORTED)
+    pilot many = frames_of([0, 0, 0, 0, 0, 0, 0, 0])
+    test_assert_int("a strip too long", build_sheet(wide, many, SHEET_ROWS, 0, 0, false), 0 - IOE_UNSUPPORTED)
+    hp_free(many)
+    sprite_free(wide)
+    hp_free(first)
+    hp_free(past)
+    hp_free(none)
+    sprite_free(s)
+}
+
+-- Checks that every frame's place on the sheet shows the right part of the right frame,
+-- that no two overlap, and that nothing else is on the sheet.
+task check_sheet(s: int, sh: int, padding: int) -> void {
+    pilot img = sheet_image(sh)
+    pilot bounds = img_bounds(img)
+    pilot covered = img_new(img.w, img.h)
+    pilot n = sheet_count(sh)
+    for each i in 0..n {
+        pilot placed = sheet_rect(sh, i)
+        pilot source = sheet_source(sh, i)
+        pilot flat = compose(s, sheet_frame(sh, i))
+        pilot expected = img_crop(flat, source)
+        pilot there = img_crop(img, placed)
+        test_assert("the frame is on the sheet", img_equal(there, expected))
+        img_free(there)
+        img_free(expected)
+        img_free(flat)
+        test_assert("as large as its source", placed.w == source.w and placed.h == source.h)
+        test_assert("inside the sheet", rect_eq(rect_intersect(placed, bounds), placed))
+        -- With padding, nothing may come closer than that to it.
+        pilot claimed = rect_from_edges(placed.x - padding, placed.y - padding, rect_right(placed) + padding, rect_bottom(placed) + padding)
+        test_assert("padding inside the sheet", rect_eq(rect_intersect(claimed, bounds), claimed))
+        for each y in placed.y..rect_bottom(placed) {
+            for each x in placed.x..rect_right(placed) {
+                test_assert_int("no overlap", img_get(covered, x, y), COLOR_TRANSPARENT)
+                img_set(covered, x, y, COLOR_WHITE)
+            }
+        }
+    }
+    for each j in 0..n {
+        for each i in 0..n {
+            pilot other = sheet_rect(sh, j)
+            pilot placed = sheet_rect(sh, i)
+            if not rect_eq(other, placed) {
+                pilot grown = rect_from_edges(placed.x - padding, placed.y - padding, rect_right(placed) + padding, rect_bottom(placed) + padding)
+                test_assert("kept apart by the padding", rect_is_empty(rect_intersect(grown, other)))
+            }
+        }
+    }
+    for each y in 0..img.h {
+        for each x in 0..img.w {
+            if (img_get(covered, x, y) & 255) == 0 {
+                test_assert_int("nothing stray", img_get(img, x, y), COLOR_TRANSPARENT)
+            }
+        }
+    }
+    img_free(covered)
+}
+
+task sheet_of(layout: int, per_line: int, padding: int, trim: bool) -> int {
+    pilot s = animated_sprite()
+    pilot all = all_four()
+    pilot sh = build_sheet(s, all, layout, per_line, padding, trim)
+    test_assert("the sheet is built", sh > 0)
+    check_sheet(s, sh, padding)
+    for each i in 0..4 { test_assert_int("frames in order", sheet_frame(sh, i), i) }
+    hp_free(all)
+    sprite_free(s)
+    give back sh
+}
+
+task sheet_is(sh: int, w: int, h: int, what: word) -> void {
+    pilot img = sheet_image(sh)
+    test_assert(what + ": " + word_from_int(img.w) + " x " + word_from_int(img.h), img.w == w and img.h == h)
+}
+
+task sheets_in_rows_and_columns() -> void {
+    pilot strip = sheet_of(SHEET_ROWS, 0, 0, false)
+    sheet_is(strip, 64, 12, "a strip")
+    test_assert("third in the strip", rect_eq(sheet_rect(strip, 2), rect(32, 0, 16, 12)))
+    sheet_free(strip)
+    pilot grid = sheet_of(SHEET_ROWS, 2, 0, false)
+    sheet_is(grid, 32, 24, "a grid")
+    test_assert("fourth in the grid", rect_eq(sheet_rect(grid, 3), rect(16, 12, 16, 12)))
+    sheet_free(grid)
+    pilot column = sheet_of(SHEET_COLUMNS, 0, 0, false)
+    sheet_is(column, 16, 48, "a column")
+    sheet_free(column)
+    pilot columns = sheet_of(SHEET_COLUMNS, 3, 0, false)
+    sheet_is(columns, 32, 36, "columns")
+    test_assert("fourth starts a column", rect_eq(sheet_rect(columns, 3), rect(16, 0, 16, 12)))
+    sheet_free(columns)
+    pilot padded = sheet_of(SHEET_ROWS, 2, 3, false)
+    sheet_is(padded, 3 + 16 + 3 + 16 + 3, 3 + 12 + 3 + 12 + 3, "padded")
+    test_assert("fourth padded", rect_eq(sheet_rect(padded, 3), rect(22, 18, 16, 12)))
+    sheet_free(padded)
+}
+
+task trimmed_and_packed_sheets_keep_only_what_is_drawn() -> void {
+    pilot trimmed = sheet_of(SHEET_ROWS, 0, 0, true)
+    -- Frames 0, 1 and 3 are the block and the ground; frame 2 is the block alone.
+    test_assert("block and ground", rect_eq(sheet_source(trimmed, 0), rect(0, 3, 16, 8)))
+    test_assert("block alone", rect_eq(sheet_source(trimmed, 2), rect(7, 3, 4, 5)))
+    sheet_is(trimmed, 16 + 16 + 4 + 16, 8, "trimmed")
+    sheet_free(trimmed)
+    for each k in 0..2 {
+        pilot padding = k * 2
+        pilot packed = sheet_of(SHEET_PACKED, 0, padding, true)
+        pilot plain = sheet_of(SHEET_ROWS, 0, padding, false)
+        pilot a = sheet_image(packed)
+        pilot b = sheet_image(plain)
+        test_assert("packed is smaller than a strip", a.w * a.h < b.w * b.h)
+        sheet_free(packed)
+        sheet_free(plain)
+    }
+    -- A frame with nothing in it still gets a place.
+    pilot empty = sprite_new(8, 8)
+    pilot first = frames_of([0])
+    pilot sh = build_sheet(empty, first, SHEET_ROWS, 0, 0, true)
+    test_assert("one clear pixel", rect_eq(sheet_rect(sh, 0), rect(0, 0, 1, 1)))
+    sheet_is(sh, 1, 1, "the smallest sheet")
+    sheet_free(sh)
+    hp_free(first)
+    sprite_free(empty)
+}
+
+-- Every layout places the frames where the Rust build does (tests/samples/export/layouts.txt).
+task layouts_are_the_rust_builds() -> void {
+    pilot s = animated_sprite()
+    pilot frames = frames_of([0, 1, 2, 3, 2, 1, 0])
+    pilot layouts = [SHEET_ROWS, SHEET_ROWS, SHEET_COLUMNS, SHEET_COLUMNS, SHEET_ROWS, SHEET_ROWS, SHEET_COLUMNS, SHEET_PACKED, SHEET_PACKED, SHEET_PACKED]
+    pilot per_lines = [0, 2, 0, 3, 2, 0, 3, 0, 0, 0]
+    pilot paddings = [0, 0, 0, 0, 3, 0, 2, 0, 2, 1]
+    pilot trims = [false, false, false, false, false, true, true, true, true, false]
+    pilot mut text = ""
+    for each c in 0..10 {
+        pilot sh = build_sheet(s, frames, layouts[c], per_lines[c], paddings[c], trims[c])
+        pilot img = sheet_image(sh)
+        pilot mut trim_text = "false"
+        if trims[c] { trim_text = "true" }
+        text = text + sheet_layout_id(layouts[c]) + " " + word_from_int(per_lines[c]) + " " + word_from_int(paddings[c]) + " " + trim_text + " : " + word_from_int(img.w) + " " + word_from_int(img.h)
+        for each i in 0..sheet_count(sh) {
+            pilot r = sheet_rect(sh, i)
+            pilot o = sheet_source(sh, i)
+            text = text + " | " + word_from_int(sheet_frame(sh, i)) + " " + word_from_int(r.x) + " " + word_from_int(r.y) + " " + word_from_int(r.w) + " " + word_from_int(r.h)
+            text = text + " " + word_from_int(o.x) + " " + word_from_int(o.y) + " " + word_from_int(o.w) + " " + word_from_int(o.h)
+        }
+        text = text + "\n"
+        check_sheet(s, sh, paddings[c])
+        sheet_free(sh)
+    }
+    test_assert("the same places", text_like_rust(text, "layouts.txt"))
+    test_assert_int("layouts by id", sheet_layout_from_id("packed"), SHEET_PACKED)
+    test_assert_int("unknown layout", sheet_layout_from_id("diagonal"), -1)
+    hp_free(frames)
+    sprite_free(s)
+}
+
+task the_metadata_is_laid_out_the_way_aseprite_writes_it() -> void {
+    pilot s = animated_sprite()
+    pilot all = all_four()
+    pilot sh = build_sheet(s, all, SHEET_ROWS, 0, 1, true)
+    pilot text = sheet_json(s, sh, "hero", "hero.png")
+    test_assert("the metadata is the Rust build's", text_like_rust(text, "hero.json"))
+    -- The frames are listed in order in the file itself.
+    pilot mut last = -1
+    pilot listing = ByteBuffer::new()
+    listing.write_word(text)
+    for each i in 0..4 {
+        pilot at = holds_text(listing, "\"hero " + word_from_int(i) + ".acms\"")
+        test_assert("in order", at > last)
+        last = at
+    }
+    listing.release()
+    test_assert("durations", text.contains("\"duration\": 120"))
+    test_assert("tag colours as Aseprite writes them", text.contains("\"color\": \"#c85a5a80\""))
+    sheet_free(sh)
+
+    -- Untrimmed frames say so; a sheet of some frames only does not list the tags.
+    pilot partial = frames_of([1, 2])
+    pilot plain = build_sheet(s, partial, SHEET_ROWS, 0, 0, false)
+    pilot again = sheet_json(s, plain, "hero", "hero.png")
+    test_assert("the partial metadata is the Rust build's", text_like_rust(again, "hero-plain.json"))
+    test_assert("no tags", again.contains("\"frameTags\": []"))
+    test_assert("not trimmed", not again.contains("\"trimmed\": true"))
+    sheet_free(plain)
+    hp_free(partial)
+    hp_free(all)
+    sprite_free(s)
+}
+
+task slices_are_listed_in_the_metadata() -> void {
+    pilot s = tiled_sprite()
+    pilot first = frames_of([0])
+    pilot sh = build_sheet(s, first, SHEET_ROWS, 0, 0, false)
+    pilot text = sheet_json(s, sh, "level", "level.png")
+    test_assert("slices and tilemap layers as in Rust", text_like_rust(text, "level.json"))
+    test_assert("the pivot", text.contains("\"pivot\""))
+    -- And the sheet shows their tiles.
+    pilot flat = compose(s, 0)
+    test_assert("tiles on the sheet", img_equal(sheet_image(sh), flat))
+    img_free(flat)
+    sheet_free(sh)
+    hp_free(first)
+    sprite_free(s)
+}
+
+task a_sheet_and_its_metadata_are_written_side_by_side() -> void {
+    pilot s = animated_sprite()
+    pilot all = all_four()
+    pilot png = testkit_temp_path("sheet.png")
+    pilot json = testkit_temp_path("sheet.json")
+    pilot sh = export_sheet(s, all, SHEET_ROWS, 2, 0, false, png, true)
+    test_assert("written", sh > 0)
+    pilot bytes = io_read_file(png)
+    pilot written = png_decode(bytes)
+    bytes.release()
+    test_assert("the picture", img_equal(written, sheet_image(sh)))
+    pilot meta = io_read_file(json)
+    pilot text = meta.to_word()
+    meta.release()
+    test_assert("names its picture", text.contains("\"image\": \"" + io_file_name(png) + "\""))
+    -- Cutting the sheet up by the metadata gives the frames back.
+    for each i in 0..4 {
+        pilot part = img_crop(written, sheet_rect(sh, i))
+        pilot flat = compose(s, i)
+        test_assert("frame from the sheet", img_equal(part, flat))
+        img_free(flat)
+        img_free(part)
+    }
+    test_assert("the metadata is the Rust build's", text_like_rust(sheet_json(s, sh, "sheet", "sheet.png"), "sheet.json"))
+    img_free(written)
+    sheet_free(sh)
+    testkit_cleanup(json)
+    pilot again = export_sheet(s, all, SHEET_ROWS, 2, 0, false, png, false)
+    test_assert("no metadata without asking", not fs::exists(json))
+    sheet_free(again)
+    testkit_cleanup(png)
+    hp_free(all)
+    sprite_free(s)
+}
+
+task a_png_sequence_is_numbered_from_one() -> void {
+    pilot three = sequence_paths("out/walk.png", 3)
+    test_assert_word("first", three[0], "out/walk_1.png")
+    test_assert_word("third", three[2], "out/walk_3.png")
+    pilot twelve = sequence_paths("out/walk.png", 12)
+    test_assert_word("padded", twelve[0], "out/walk_01.png")
+    test_assert_word("last", twelve[11], "out/walk_12.png")
+
+    pilot s = animated_sprite()
+    pilot target = testkit_temp_path("sequence.png")
+    pilot walk = frames_of([1, 2, 3, 2])
+    pilot files = export_png_sequence(s, walk, 2, target)
+    test_assert_int("four files", files.length(), 4)
+    for each i in 0..files.length() {
+        pilot bytes = io_read_file(files[i])
+        pilot img = png_decode(bytes)
+        bytes.release()
+        pilot flat = compose(s, hp_get(walk, i))
+        pilot big = img_scaled_up(flat, 2)
+        test_assert("the frame, enlarged", img_equal(img, big))
+        img_free(big)
+        img_free(flat)
+        img_free(img)
+        testkit_cleanup(files[i])
+    }
+    test_assert("the path itself is not written", not fs::exists(target))
+    hp_free(walk)
+    sprite_free(s)
+}
+
+task dot(d: int, x: int, y: int, color: int) -> void {
+    pilot img = img_new(1, 1)
+    img_set(img, 0, 0, color)
+    doc_begin(d)
+    doc_end(d, "Dot", tx_set_pixels(d, 1, 0, rect(x, y, 1, 1), img))
+    img_free(img)
+}
+
+task a_timelapse_shows_the_sprite_after_every_step() -> void {
+    pilot d = doc_new(sprite_new(6, 4))
+    pilot colors = [rgb(200, 0, 0), rgb(0, 200, 0), rgb(0, 0, 200)]
+    pilot mut states: List<int> = []
+    pilot start = compose(doc_sprite(d), 0)
+    states.push(start.px)
+    for each i in 0..3 {
+        dot(d, i, 1, colors[i])
+        pilot state = compose(doc_sprite(d), 0)
+        states.push(state.px)
+    }
+    -- A step that was undone is not part of the story.
+    doc_undo(d)
+    pilot before = sprite_clone(doc_sprite(d))
+    pilot revision = doc_revision(d)
+
+    pilot bytes = export_timelapse(d, 2, 80, 1500, 100)
+    test_assert_int("written", io_status, 0)
+    test_assert_int("three pictures", timelapse_written, 3)
+    test_assert("the GIF is the Rust build's", like_rust(bytes, "timelapse.gif"))
+    pilot frames = decode_gif(bytes)
+    test_assert_int("three frames", gr_count(frames), 3)
+    pilot delays = [8, 8, 150]
+    for each i in 0..3 {
+        pilot state = Image { w: 6, h: 4, px: states[i] }
+        pilot big = img_scaled_up(state, 2)
+        test_assert("the state after step " + word_from_int(i), img_equal(gr_image(frames, i), big))
+        img_free(big)
+        test_assert_int("delay", gr_delay(frames, i), delays[i])
+    }
+    -- The document is where it was, redo step and all.
+    test_assert("the same sprite", sprite_equal(doc_sprite(d), before))
+    test_assert_int("the same revision", doc_revision(d), revision)
+    test_assert("the redo step is still there", doc_can_redo(d))
+    for each i in 0..4 { img_free(Image { w: 6, h: 4, px: states[i] }) }
+    gr_free(frames)
+    bytes.release()
+    sprite_free(before)
+    doc_free(d)
+}
+
+task steps_are(v: int, list: List<int>, what: word) -> void {
+    test_assert_int(what + ": how many", hp_len(v), list.length())
+    for each i in 0..list.length() { test_assert_int(what, hp_get(v, i), list[i]) }
+    hp_free(v)
+}
+
+task a_long_history_is_thinned_and_a_changing_canvas_fits() -> void {
+    steps_are(timelapse_steps(3, 10), [0, 1, 2, 3], "all of a short one")
+    steps_are(timelapse_steps(9, 10), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], "all that fit")
+    steps_are(timelapse_steps(100, 5), [0, 25, 50, 75, 100], "evenly spaced")
+    steps_are(timelapse_steps(7, 0), [0, 7], "first and last")
+    pilot many = timelapse_steps(12345, 400)
+    test_assert("thinned", hp_len(many) == 400 and hp_get(many, 0) == 0 and hp_get(many, 399) == 12345)
+    for each i in 1..400 { test_assert("increasing", hp_get(many, i - 1) < hp_get(many, i)) }
+    hp_free(many)
+
+    pilot d = doc_new(sprite_new(4, 4))
+    pilot fill = img_new(4, 4)
+    for each y in 0..4 {
+        for each x in 0..4 { img_set(fill, x, y, rgb(9, 9, 9)) }
+    }
+    doc_begin(d)
+    doc_end(d, "Fill", tx_set_pixels(d, 1, 0, rect(0, 0, 4, 4), fill))
+    img_free(fill)
+    doc_begin(d)
+    doc_end(d, "Shrink", tx_resize_canvas(d, 2, 3, 0, 0))
+    pilot bytes = export_timelapse(d, 1, TIMELAPSE_STEP_MS, TIMELAPSE_HOLD_MS, TIMELAPSE_MAX_FRAMES)
+    test_assert_int("three pictures", timelapse_written, 3)
+    pilot frames = decode_gif(bytes)
+    -- As large as the largest state; the smaller one sits in the corner.
+    for each i in 0..gr_count(frames) {
+        pilot img = gr_image(frames, i)
+        test_assert("as large as the largest", img.w == 4 and img.h == 4)
+    }
+    pilot last = gr_image(frames, 2)
+    test_assert_int("the shrunk picture", img_get(last, 1, 2), rgb(9, 9, 9))
+    test_assert_int("beside it", img_get(last, 2, 2), COLOR_TRANSPARENT)
+    test_assert_int("below it", img_get(last, 1, 3), COLOR_TRANSPARENT)
+    test_assert("the document is as it was", sprite_width(doc_sprite(d)) == 2 and sprite_height(doc_sprite(d)) == 3)
+    gr_free(frames)
+    bytes.release()
+    doc_free(d)
+}
+
+task a_timelapse_needs_a_history() -> void {
+    pilot d = doc_new(sprite_new(4, 4))
+    pilot bytes = export_timelapse(d, 1, TIMELAPSE_STEP_MS, TIMELAPSE_HOLD_MS, TIMELAPSE_MAX_FRAMES)
+    test_assert_int("refused", io_status, 0 - IOE_UNSUPPORTED)
+    test_assert("says why", io_reason.contains("nothing to replay"))
+    test_assert_int("nothing written", bytes.length(), 0)
+    bytes.release()
+    pilot again = export_timelapse(d, 0, TIMELAPSE_STEP_MS, TIMELAPSE_HOLD_MS, TIMELAPSE_MAX_FRAMES)
+    test_assert("no scale", io_status < 0)
+    test_assert_int("nothing written", again.length(), 0)
+    again.release()
+    doc_free(d)
+}
+
+task padding_too_large_for_a_sheet_is_refused_not_wrapped() -> void {
+    pilot s = animated_sprite()
+    pilot two = frames_of([0, 1])
+    pilot paddings = [MAX_SHEET_SIZE + 1, 2147483647, 4294967295]
+    for each i in 0..3 {
+        test_assert_int("padding refused", build_sheet(s, two, SHEET_ROWS, 0, paddings[i], false), 0 - IOE_UNSUPPORTED)
+    }
+    -- Large but allowed padding gives a sheet that is too large: refused all the same.
+    pilot all = all_four()
+    test_assert("too large", build_sheet(s, all, SHEET_ROWS, 0, MAX_SHEET_SIZE, false) < 0)
+    hp_free(all)
+    hp_free(two)
+    sprite_free(s)
+}
+
+task a_sequence_too_large_to_hold_is_refused() -> void {
+    pilot s = sprite_new(4096, 4096)
+    pilot target = testkit_temp_path("huge-sequence.png")
+    pilot first = frames_of([0])
+    pilot files = export_png_sequence(s, first, 64, target)
+    test_assert_int("refused", io_status, 0 - IOE_UNSUPPORTED)
+    test_assert_int("nothing written", files.length(), 0)
+    hp_free(first)
+    sprite_free(s)
+}
+
+task gifs_and_timelapses_are_held_to_the_size_of_any_export() -> void {
+    pilot s = sprite_new(4096, 4096)
+    pilot first = frames_of([0])
+    -- 4096 × 15 still fits a GIF's 16-bit sides, but not the memory.
+    refused(export_gif(s, first, 15), "a GIF too large")
+    pilot d = doc_new(s)
+    dot(d, 0, 0, COLOR_WHITE)
+    refused(export_timelapse(d, 15, TIMELAPSE_STEP_MS, TIMELAPSE_HOLD_MS, TIMELAPSE_MAX_FRAMES), "a timelapse too large")
+    hp_free(first)
+    doc_free(d)
+}
+
+task a_sheet_too_large_is_refused_before_its_frames_are_drawn() -> void {
+    pilot d = doc_new(sprite_new(4096, 4096))
+    doc_begin(d)
+    pilot mut r = 0
+    for each i in 0..10 {
+        if r >= 0 { r = tx_add_frame(d, 0, -1) }
+    }
+    doc_end(d, "Frames", r)
+    pilot frames = hp_with_capacity(11)
+    for each i in 0..11 { hp_push(frames, i) }
+    test_assert_int("refused", build_sheet(doc_sprite(d), frames, SHEET_ROWS, 0, 0, false), 0 - IOE_UNSUPPORTED)
+    test_assert("says why", io_reason.contains("million pixels"))
+    hp_free(frames)
+    doc_free(d)
+}
+
+task main() {
+    a_gif_holds_every_frame_with_its_duration()
+    a_gif_of_a_tag_plays_it_in_its_direction_and_can_be_enlarged()
+    a_gif_makes_translucent_pixels_opaque_and_rounds_short_frames_up()
+    many_colours_are_reduced_the_same_way()
+    exports_refuse_what_cannot_be_done()
+    sheets_in_rows_and_columns()
+    trimmed_and_packed_sheets_keep_only_what_is_drawn()
+    layouts_are_the_rust_builds()
+    the_metadata_is_laid_out_the_way_aseprite_writes_it()
+    slices_are_listed_in_the_metadata()
+    a_sheet_and_its_metadata_are_written_side_by_side()
+    a_png_sequence_is_numbered_from_one()
+    a_timelapse_shows_the_sprite_after_every_step()
+    a_long_history_is_thinned_and_a_changing_canvas_fits()
+    a_timelapse_needs_a_history()
+    padding_too_large_for_a_sheet_is_refused_not_wrapped()
+    a_sequence_too_large_to_hold_is_refused()
+    gifs_and_timelapses_are_held_to_the_size_of_any_export()
+    a_sheet_too_large_is_refused_before_its_frames_are_drawn()
+}
