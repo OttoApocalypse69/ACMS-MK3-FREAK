@@ -1,0 +1,81 @@
+-- Port of the tests in acms-io/src/lib.rs: reading whole files and writing them atomically.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::iofile::{IOE_IO, IOE_UNSUPPORTED, io_status, io_reason, io_read_file, io_read_file_limited, io_write_atomically, io_file_name, io_with_file_name}
+use self::testkit::{testkit_temp_path, testkit_cleanup}
+
+task bytes_of(text: word) -> ByteBuffer {
+    pilot b = ByteBuffer::new()
+    b.write_word(text)
+    give back b
+}
+
+task text_of(path: word) -> word {
+    pilot bytes = io_read_file(path)
+    pilot text = bytes.to_word()
+    bytes.release()
+    give back text
+}
+
+-- Whether a temporary file of `path` was left next to it.
+task temp_left(path: word) -> bool {
+    pilot name = io_file_name(path)
+    pilot listing = fs::list_dir(io_with_file_name(path, ""))
+    give back listing.contains(".{name}.") and listing.contains(".tmp")
+}
+
+task writing_leaves_no_temporary_file_and_replaces_the_old_one() -> void {
+    pilot path = testkit_temp_path("atomic-write.txt")
+    test_assert_int("old", 0, io_write_atomically(path, bytes_of("old")))
+    test_assert_int("new", 0, io_write_atomically(path, bytes_of("new")))
+    test_assert_word("content", "new", text_of(path))
+    test_assert("no temporary file", not temp_left(path))
+    testkit_cleanup(path)
+}
+
+-- Rust makes the writing closure fail; here the bytes are made first, so the write fails
+-- where it puts the file in place: the target is a folder.
+task a_failed_write_leaves_the_old_file_alone() -> void {
+    pilot path = testkit_temp_path("atomic-fail")
+    fs::make_dir(path)
+    pilot inside = path + "/keep.txt"
+    test_assert_int("keep", 0, io_write_atomically(inside, bytes_of("old")))
+    test_assert_int("failed", 0 - IOE_IO, io_write_atomically(path, bytes_of("data")))
+    test_assert_word("old file", "old", text_of(inside))
+    test_assert("no temporary file", not temp_left(path))
+    testkit_cleanup(inside)
+    fs::result_release(fs::rmdir_checked(path))
+}
+
+task the_temporary_file_never_takes_the_place_of_an_existing_one() -> void {
+    pilot path = testkit_temp_path("atomic-taken.txt")
+    -- A file where the old temporary name was is not touched.
+    pilot old_temp = testkit_temp_path("atomic-taken.txt.tmp")
+    test_assert_int("old temp", 0, io_write_atomically(old_temp, bytes_of("keep")))
+    test_assert_int("write", 0, io_write_atomically(path, bytes_of("data")))
+    test_assert_word("kept", "keep", text_of(old_temp))
+    test_assert_word("written", "data", text_of(path))
+    testkit_cleanup(old_temp)
+    testkit_cleanup(path)
+}
+
+task files_larger_than_the_limit_are_refused() -> void {
+    pilot path = testkit_temp_path("read-limit.bin")
+    pilot bytes = ByteBuffer::new()
+    repeat 100 times { bytes.write_byte(7) }
+    io_write_atomically(path, bytes)
+    test_assert_int("at the limit", 100, io_read_file_limited(path, 100).length())
+    io_read_file_limited(path, 99)
+    test_assert_int("past the limit", 0 - IOE_UNSUPPORTED, io_status)
+    test_assert_word("why", "the file is larger than 0 MB, the most ACMS opens", io_reason)
+    -- A folder is not a file.
+    io_read_file("/tmp")
+    test_assert("a folder", io_status < 0)
+    testkit_cleanup(path)
+}
+
+task main() {
+    writing_leaves_no_temporary_file_and_replaces_the_old_one()
+    a_failed_write_leaves_the_old_file_alone()
+    the_temporary_file_never_takes_the_place_of_an_existing_one()
+    files_larger_than_the_limit_are_refused()
+}
