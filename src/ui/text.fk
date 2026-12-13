@@ -1343,3 +1343,29 @@ task gy_get(g: int, f: int) -> num {
 task gl_get(g: int, f: int) -> num {
     give back gl_d[g * GL_STRIDE + f]
 }
+
+-- ---------------------------------------------------------------------------------------
+-- Changing a job after it was built (what egui widgets do to a LayoutJob before layout).
+
+task job_set_align(j: int, halign: int, justify: bool) -> void {
+    jb_halign[j] = halign
+    jb_justify[j] = justify
+}
+
+task job_set_first_row_min_height(j: int, h: num) -> void {
+    jb_frmh[j] = f32r(h)
+}
+
+-- The job's first section (-1 if it has none).
+task job_first_section(j: int) -> int {
+    if jb_ns[j] == 0 { give back -1 }
+    give back jb_s0[j]
+}
+
+task section_set_leading(s: int, v: num) -> void {
+    sc_lead[s] = f32r(v)
+}
+
+task job_halign(j: int) -> int {
+    give back jb_halign[j]
+}
