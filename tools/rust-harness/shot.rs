@@ -265,9 +265,45 @@ mod shot {
             commands::run(&app.registry, &mut app.state, "file.new", &params);
         }
         let mut textures = HashMap::new();
+        // SHOT_EVENTS: input for given passes, ";"-separated "<pass> <event> <args>":
+        //   move x y | press b | release b (b: 0 primary, 1 secondary, 2 middle; at the
+        //   last pointer position) | gone | wheel line|point|page dx dy | key <Key name> 0|1
+        //   | text <chars> | mods <alt ctrl shift command bits>
+        let script = std::env::var("SHOT_EVENTS").unwrap_or_default();
+        let mut pointer = Pos2::ZERO;
+        let mut mods = egui::Modifiers::default();
+        let mut events_at: Vec<Vec<egui::Event>> = Vec::new();
+        for item in script.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            let w: Vec<&str> = item.split_whitespace().collect();
+            let pass: usize = w[0].parse().unwrap();
+            let num = |k: usize| -> f32 { w[k].parse().unwrap() };
+            let button = |k: usize| match w[k] { "0" => egui::PointerButton::Primary, "1" => egui::PointerButton::Secondary, _ => egui::PointerButton::Middle };
+            let ev = match w[1] {
+                "move" => { pointer = egui::pos2(num(2), num(3)); egui::Event::PointerMoved(pointer) }
+                "press" | "release" => egui::Event::PointerButton { pos: pointer, button: button(2), pressed: w[1] == "press", modifiers: mods },
+                "gone" => egui::Event::PointerGone,
+                "wheel" => egui::Event::MouseWheel {
+                    unit: match w[2] { "line" => egui::MouseWheelUnit::Line, "page" => egui::MouseWheelUnit::Page, _ => egui::MouseWheelUnit::Point },
+                    delta: egui::vec2(num(3), num(4)),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: mods,
+                },
+                "key" => egui::Event::Key { key: egui::Key::from_name(w[2]).unwrap(), physical_key: None, pressed: w[3] == "1", repeat: false, modifiers: mods },
+                "text" => egui::Event::Text(w[2..].join(" ")),
+                "mods" => {
+                    let b: u32 = w[2].parse().unwrap();
+                    mods = egui::Modifiers { alt: b & 1 != 0, ctrl: b & 2 != 0, shift: b & 4 != 0, mac_cmd: false, command: b & 8 != 0 };
+                    egui::Event::ModifiersChanged(mods)
+                }
+                other => panic!("SHOT_EVENTS: unknown event {other}"),
+            };
+            if events_at.len() <= pass { events_at.resize_with(pass + 1, Vec::new); }
+            events_at[pass].push(ev);
+        }
         let input = |i: usize| RawInput {
             screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0))),
             time: Some(i as f64 / 60.0),
+            events: events_at.get(i).cloned().unwrap_or_default(),
             ..Default::default()
         };
         let passes: usize = std::env::var("SHOT_PASSES").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
