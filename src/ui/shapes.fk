@@ -1,0 +1,145 @@
+-- acms::shapes: the list of clipped shapes one frame paints (epaint's Vec<ClippedShape>).
+--
+-- The shapes live in one flat num list, sh_d. Every record starts with
+--   kind, length (all slots, header included), clip x0, y0, x1, y1
+-- followed by the shape's own fields. Colours are packed 0xRRGGBBAA ints stored as nums
+-- (exact: they are below 2^53). Texts and meshes point at sub-meshes (acms::mesh).
+--
+--   SH_RECT    rect x0 y0 x1 y1, corner nw ne sw se, fill, stroke width, stroke colour,
+--              stroke kind, round_to_pixels (-1 = default), blur width,
+--              brush texture (-1 = none), brush uv x0 y0 x1 y1, angle
+--   SH_SEG     a.x a.y b.x b.y, stroke width, stroke colour
+--   SH_CIRCLE  centre x y, radius, fill, stroke width, stroke colour
+--   SH_PATH    closed (0/1), fill, stroke width, stroke colour, stroke kind, n, then n points
+--   SH_MESH    texture, sub-mesh vertex start, vertex count, index start, index count
+--   SH_TEXT    pos x y, override colour (-1 = none), fallback colour, opacity, angle,
+--              underline width, underline colour, row count, then per row:
+--              row pos x y, mesh bounds x0 y0 x1 y1, glyph vertex range start end,
+--              sub-mesh vertex start, vertex count, index start, index count
+
+pilot SH_RECT = 1
+pilot SH_SEG = 2
+pilot SH_CIRCLE = 3
+pilot SH_PATH = 4
+pilot SH_MESH = 5
+pilot SH_TEXT = 6
+
+pilot SH_HEAD = 6
+pilot SH_TEXT_ROW = 12
+
+-- StrokeKind.
+pilot SK_INSIDE = 0
+pilot SK_MIDDLE = 1
+pilot SK_OUTSIDE = 2
+
+pilot mut sh_d: List<num> = [0.0]
+pilot mut sh_open = 0
+
+task sh_reset() -> void {
+    sh_d.clear()
+    sh_open = 0
+}
+
+-- Starts a record; sh_end fills in its length.
+task sh_begin(kind: int, x0: num, y0: num, x1: num, y1: num) -> void {
+    sh_open = sh_d.length()
+    sh_d.push(kind.to_num())
+    sh_d.push(0.0)
+    sh_d.push(x0)
+    sh_d.push(y0)
+    sh_d.push(x1)
+    sh_d.push(y1)
+}
+
+task sh_num(v: num) -> void {
+    sh_d.push(v)
+}
+
+task sh_int(v: int) -> void {
+    sh_d.push(v.to_num())
+}
+
+task sh_end() -> void {
+    sh_d[sh_open + 1] = (sh_d.length() - sh_open).to_num()
+}
+
+task sh_count() -> int {
+    pilot mut n = 0
+    pilot mut at = 0
+    while at < sh_d.length() {
+        n = n + 1
+        at = at + sh_d[at + 1].to_int()
+    }
+    give back n
+}
+
+-- Fields of the record at `at`: kind, length and slot k (0 = first field after the clip).
+task sh_kind(at: int) -> int {
+    give back sh_d[at].to_int()
+}
+
+task sh_len(at: int) -> int {
+    give back sh_d[at + 1].to_int()
+}
+
+task sh_f(at: int, k: int) -> num {
+    give back sh_d[at + SH_HEAD + k]
+}
+
+task sh_i(at: int, k: int) -> int {
+    give back sh_d[at + SH_HEAD + k].to_int()
+}
+
+task sh_clip(at: int, k: int) -> num {
+    give back sh_d[at + 2 + k]
+}
+
+-- ---------------------------------------------------------------------------
+-- Builders (the shapes egui's Painter adds).
+
+task sh_rect(cx0: num, cy0: num, cx1: num, cy1: num, x0: num, y0: num, x1: num, y1: num, nw: int, ne: int, sw: int, se: int, fill: int, stroke_w: num, stroke_c: int, kind: int) -> void {
+    sh_begin(SH_RECT, cx0, cy0, cx1, cy1)
+    sh_num(x0)
+    sh_num(y0)
+    sh_num(x1)
+    sh_num(y1)
+    sh_int(nw)
+    sh_int(ne)
+    sh_int(sw)
+    sh_int(se)
+    sh_int(fill)
+    sh_num(stroke_w)
+    sh_int(stroke_c)
+    sh_int(kind)
+    sh_int(-1)
+    sh_num(0.0)
+    sh_int(-1)
+    sh_num(0.0)
+    sh_num(0.0)
+    sh_num(0.0)
+    sh_num(0.0)
+    sh_num(0.0)
+    sh_end()
+}
+
+task sh_seg(cx0: num, cy0: num, cx1: num, cy1: num, ax: num, ay: num, bx: num, by: num, w: num, c: int) -> void {
+    sh_begin(SH_SEG, cx0, cy0, cx1, cy1)
+    sh_num(ax)
+    sh_num(ay)
+    sh_num(bx)
+    sh_num(by)
+    sh_num(w)
+    sh_int(c)
+    sh_end()
+}
+
+task sh_circle(cx0: num, cy0: num, cx1: num, cy1: num, x: num, y: num, r: num, fill: int, w: num, c: int) -> void {
+    sh_begin(SH_CIRCLE, cx0, cy0, cx1, cy1)
+    sh_num(x)
+    sh_num(y)
+    sh_num(r)
+    sh_int(fill)
+    sh_num(w)
+    sh_int(c)
+    sh_end()
+}
