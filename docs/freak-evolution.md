@@ -46,6 +46,8 @@ but is slow or surprising), **wish** (an API that would make code clearer).
 | trap | Hangar refuses symlinked source paths | Test runner copies `src/` into a scratch project per suite | Allow symlinks that stay inside the project |
 | trap | A test stops at the first failed assert per suite | Many small `test_assert` calls with names | Report every failed assert in a suite |
 | wish | `test_assert(name, cond)` argument order differs from most frameworks | Remember it | Accept both, or name the parameters in the error |
+| gap | No `use a::{x as y}` renaming on import | `src/app/canvas.fk` imports geom's `rect` under its own name and leaves emath's `rect` out | `as` in `use` lists (or qualified calls such as `emath::rect(...)`) |
+| gap | No optional/nullable shape results, so a "maybe a popup" result has no shape to hold | `src/egui/popup.fk`: `popup_begin` gives back a bool and keeps the open popup on a module stack (`pp_stack`); `popup_ui()` hands out its Ui; `popup_end` pops it | `maybe<Shape>` that V3.5 can return and test (V4 has it) |
 
 ## Performance (measured)
 
