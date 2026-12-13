@@ -1,0 +1,111 @@
+-- Tests for the DEFLATE/zlib code (no Rust counterpart: the Rust version uses crates).
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::zlib::{zl_error, zl_crc32, zl_adler32, zl_inflate, zl_inflate_raw, zl_deflate, zl_deflate_raw}
+
+task text_bytes(text: word) -> ByteBuffer {
+    pilot b = ByteBuffer::new()
+    b.write_word(text)
+    give back b
+}
+
+task same(label: word, a: ByteBuffer, b: ByteBuffer) -> void {
+    test_assert_int("{label} length", a.length(), b.length())
+    if a.length() == b.length() {
+        pilot mut differ = -1
+        for each i in 0..a.length() {
+            if differ < 0 and a.byte_at(i) != b.byte_at(i) { differ = i }
+        }
+        test_assert_int("{label} first difference", -1, differ)
+    }
+}
+
+task round_trip(label: word, src: ByteBuffer) -> void {
+    pilot packed = zl_deflate(src, 0, src.length())
+    pilot back = zl_inflate(packed, 0, packed.length(), 1 << 30)
+    test_assert_word("{label} error", "", zl_error)
+    same(label, src, back)
+    packed.release()
+    back.release()
+}
+
+task bytes_of(values: List<int>) -> ByteBuffer {
+    pilot b = ByteBuffer::new()
+    for each i in 0..values.length() { b.write_byte(values[i]) }
+    give back b
+}
+
+task checksums_match_the_known_values() -> void {
+    pilot b = text_bytes("123456789")
+    test_assert_int("crc32", 0xCBF43926, zl_crc32(b, 0, 9))
+    pilot w = text_bytes("Wikipedia")
+    test_assert_int("adler32", 0x11E60398, zl_adler32(w, 0, 9))
+}
+
+task streams_from_zlib_are_read() -> void {
+    -- zlib.compress(b"hello hello hello hello") from CPython.
+    pilot z = bytes_of([120, 156, 203, 72, 205, 201, 201, 87, 200, 64, 39, 1, 104, 3, 8, 177])
+    pilot back = zl_inflate(z, 0, z.length(), 1000)
+    test_assert_word("no error", "", zl_error)
+    test_assert_word("text", "hello hello hello hello", back.to_word())
+    -- A stored block: zlib.compress(b"abc", 0).
+    pilot stored = bytes_of([120, 1, 1, 3, 0, 252, 255, 97, 98, 99, 2, 77, 1, 39])
+    test_assert_word("stored", "abc", zl_inflate(stored, 0, stored.length(), 1000).to_word())
+}
+
+task what_is_packed_comes_back() -> void {
+    round_trip("empty", ByteBuffer::new())
+    round_trip("one", bytes_of([7]))
+    round_trip("text", text_bytes("the quick brown fox jumps over the lazy dog, the quick brown fox"))
+    pilot run = ByteBuffer::new()
+    repeat 100000 times { run.write_byte(0) }
+    round_trip("zeros", run)
+    pilot noise = ByteBuffer::new()
+    pilot mut x = 12345
+    repeat 70000 times {
+        x = (x * 1103515245 + 12345) & 0x7FFFFFFF
+        noise.write_byte((x >> 16) & 255)
+    }
+    round_trip("noise", noise)
+    pilot mixed = ByteBuffer::new()
+    for each i in 0..60000 {
+        if (i / 300) % 2 == 0 { mixed.write_byte(i & 255) } else { mixed.write_byte((i * 7) & 31) }
+    }
+    round_trip("mixed", mixed)
+}
+
+task packing_makes_repeats_small() -> void {
+    pilot run = ByteBuffer::new()
+    repeat 100000 times { run.write_byte(9) }
+    pilot packed = zl_deflate(run, 0, run.length())
+    test_assert("small", packed.length() < 1000)
+}
+
+task damaged_streams_are_errors() -> void {
+    pilot src = text_bytes("some text that is long enough to be packed, some text")
+    pilot packed = zl_deflate(src, 0, src.length())
+    pilot cut = packed.slice(0, packed.length() / 2)
+    zl_inflate(cut, 0, cut.length(), 1000)
+    test_assert("cut", zl_error != "")
+    packed.set_byte(packed.length() - 1, packed.byte_at(packed.length() - 1) ^ 1)
+    zl_inflate(packed, 0, packed.length(), 1000)
+    test_assert("checksum", zl_error != "")
+    pilot junk = text_bytes("not compressed at all")
+    zl_inflate(junk, 0, junk.length(), 1000)
+    test_assert("junk", zl_error != "")
+    -- More than the limit is refused.
+    pilot big = ByteBuffer::new()
+    repeat 5000 times { big.write_byte(1) }
+    pilot p = zl_deflate(big, 0, big.length())
+    zl_inflate(p, 0, p.length(), 4999)
+    test_assert("limit", zl_error != "")
+    zl_inflate(p, 0, p.length(), 5000)
+    test_assert_word("at the limit", "", zl_error)
+}
+
+task main() {
+    checksums_match_the_known_values()
+    streams_from_zlib_are_read()
+    what_is_packed_comes_back()
+    packing_makes_repeats_small()
+    damaged_streams_are_errors()
+}

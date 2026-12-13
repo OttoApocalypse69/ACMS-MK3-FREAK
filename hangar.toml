@@ -29,6 +29,7 @@ tool = "src/core/tool.fk"
 tools = "src/core/tools.fk"
 editor = "src/core/editor.fk"
 command = "src/core/command.fk"
+zlib = "src/io/zlib.fk"
 
 [tests]
 heap = "tests/heap_test.fk"
@@ -51,3 +52,4 @@ tools = "tests/tools_test.fk"
 editor = "tests/editor_test.fk"
 command = "tests/command_test.fk"
 tile_tools = "tests/tile_tools_test.fk"
+zlib = "tests/zlib_test.fk"
