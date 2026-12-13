@@ -1,0 +1,625 @@
+-- acms::font: egui's fonts. Port of epaint 0.36.2 font.rs and the face/family parts of
+-- fonts.rs, fed by the tables in acms::fontdata.
+--
+-- The Rust build shapes text with harfrust and rasterizes glyphs with skrifa + vello_cpu.
+-- tools/font-baker asked those crates for everything the layout needs, so this module only
+-- looks things up:
+--   * faces (FD_FACES): units per em, ascent, descent, leading and egui's FontTweak scale;
+--   * the character map (FD_CMAP): glyph id and unscaled advance per face and character;
+--   * shaping (FD_LIGA, FD_KERN): Ubuntu-Light's ligatures and pair kerning. Applying the
+--     longest ligature first and then the pair kerning gives the same glyphs and advances
+--     as harfrust on the app's text (checked by the baker);
+--   * glyph rasters (FD_GLYPHS): coverage bytes per face, glyph, scale, pixels per point
+--     and subpixel bin, exactly as epaint drew them into its atlas.
+--
+-- Glyphs go into acms::atlas the first time they are drawn, in the order the layout asks
+-- for them, as in epaint (FontFace::allocate_glyph).
+--
+-- A character outside the baked set shows as the replacement character, and a size that
+-- was not baked shows no pixels (fn_missing counts them).
+use std::math
+use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fround, ffloor}
+use self::atlas::{at_allocate, at_ax, at_ay, at_set, at_color_from_u8}
+use self::fontdata::{FD_FACES, FD_CMAP, FD_LIGA, FD_KERN, FD_GLYPHS}
+
+-- Font families (egui's FontFamily).
+pilot FAMILY_PROPORTIONAL = 0
+pilot FAMILY_MONOSPACE = 1
+
+-- FontTweak defaults that the app never changes.
+pilot TAB_SIZE = 4.0
+pilot THIN_SPACE_WIDTH = 0.5
+
+-- CachedFamily's replacement characters.
+pilot PRIMARY_REPLACEMENT_CHAR = 9723
+pilot FALLBACK_REPLACEMENT_CHAR = 63
+
+-- Kinds of keys in the lookup table.
+pilot K_CMAP = 1
+pilot K_KERN = 2
+pilot K_RASTER = 3
+pilot K_ALLOC = 4
+pilot K_FACE = 5
+
+pilot HT_CAP = 65536
+
+pilot mut fn_ready = false
+
+-- One open-addressing table for every lookup (keys are >= 0, -1 marks a free slot).
+pilot mut ht_k: List<int> = [0]
+pilot mut ht_v: List<int> = [0]
+
+-- Faces.
+pilot mut fc_upm: List<num> = [0.0]
+pilot mut fc_ascent: List<num> = [0.0]
+pilot mut fc_descent: List<num> = [0.0]
+pilot mut fc_leading: List<num> = [0.0]
+pilot mut fc_tweak: List<num> = [0.0]
+pilot mut fc_count = 0
+
+-- Families: the faces of family f are fam_faces[fam_at[f] .. fam_at[f] + fam_len[f]].
+pilot mut fam_faces: List<int> = [0]
+pilot mut fam_at: List<int> = [0]
+pilot mut fam_len: List<int> = [0]
+pilot mut fam_rep_face: List<int> = [0]
+pilot mut fam_rep_char: List<int> = [0]
+
+-- Ligatures: face, number of characters, the characters, glyph id, advance.
+pilot mut lg_face: List<int> = [0]
+pilot mut lg_n: List<int> = [0]
+pilot mut lg_c0: List<int> = [0]
+pilot mut lg_c1: List<int> = [0]
+pilot mut lg_c2: List<int> = [0]
+pilot mut lg_gid: List<int> = [0]
+pilot mut lg_adv: List<int> = [0]
+
+-- Baked rasters: size, offset and where the coverage text is in fd_fields.
+pilot mut fd_fields: List<word> = [""]
+pilot mut rs_w: List<int> = [0]
+pilot mut rs_h: List<int> = [0]
+pilot mut rs_ox: List<int> = [0]
+pilot mut rs_oy: List<int> = [0]
+pilot mut rs_data: List<int> = [0]
+
+-- Distinct (scale, pixels per point) pairs; the index is part of raster and alloc keys.
+pilot mut sz_scale: List<num> = [0.0]
+pilot mut sz_ppp: List<num> = [0.0]
+
+-- Glyph allocations (epaint's UvRect): offset and size in points, texel rect.
+pilot mut ga_ox: List<num> = [0.0]
+pilot mut ga_oy: List<num> = [0.0]
+pilot mut ga_sx: List<num> = [0.0]
+pilot mut ga_sy: List<num> = [0.0]
+pilot mut ga_x0: List<int> = [0]
+pilot mut ga_y0: List<int> = [0]
+pilot mut ga_x1: List<int> = [0]
+pilot mut ga_y1: List<int> = [0]
+
+-- Glyphs that had to be drawn but have no baked raster.
+pilot mut fn_missing = 0
+
+-- StyledMetrics of the last fn_metrics call.
+pilot mut fm_ppp = 1.0
+pilot mut fm_px_scale = 0.0
+pilot mut fm_scale = 0.0
+pilot mut fm_y_offset = 0.0
+pilot mut fm_ascent = 0.0
+pilot mut fm_row_height = 0.0
+pilot mut fm_size = 0
+
+-- Results of fn_glyph_info and fn_allocate_glyph.
+pilot mut gi_id = 0
+pilot mut gi_adv = 0.0
+pilot mut fa_alloc = -1
+pilot mut fa_x = 0
+
+-- ---------------------------------------------------------------------------------------
+-- The lookup table.
+
+task ht_slot(k: int) -> int {
+    pilot h = k ^ (k >> 13) ^ (k >> 29) ^ (k >> 43) ^ (k >> 54)
+    give back (h ^ (h >> 16)) & (HT_CAP - 1)
+}
+
+task ht_put(k: int, v: int) -> void {
+    pilot mut s = ht_slot(k)
+    while ht_k[s] >= 0 and ht_k[s] != k { s = (s + 1) & (HT_CAP - 1) }
+    ht_k[s] = k
+    ht_v[s] = v
+}
+
+-- The value stored under k, or -1.
+task ht_get(k: int) -> int {
+    pilot mut s = ht_slot(k)
+    while ht_k[s] >= 0 {
+        if ht_k[s] == k { give back ht_v[s] }
+        s = (s + 1) & (HT_CAP - 1)
+    }
+    give back -1
+}
+
+task key_cmap(face: int, c: int) -> int {
+    give back (K_CMAP << 58) | (face << 54) | c
+}
+
+task key_kern(face: int, g1: int, g2: int) -> int {
+    give back (K_KERN << 58) | (face << 54) | (g1 << 20) | g2
+}
+
+task key_glyph(kind: int, face: int, size: int, gid: int, bin: int) -> int {
+    give back (kind << 58) | (face << 54) | (size << 24) | (gid << 2) | bin
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Loading the baked tables.
+
+task fn_hex(w: word, at: int) -> int {
+    pilot mut v = 0
+    for each i in 0..2 {
+        pilot b = w.byte_at(at + i)
+        pilot mut d = b - 48
+        if b >= 97 { d = b - 87 }
+        v = v * 16 + d
+    }
+    give back v
+}
+
+-- The index of the (scale, ppp) pair, added if new.
+task fn_size_index(scale: num, ppp: num) -> int {
+    for each i in 0..sz_scale.length() {
+        if sz_scale[i] == scale and sz_ppp[i] == ppp { give back i }
+    }
+    sz_scale.push(scale)
+    sz_ppp.push(ppp)
+    give back sz_scale.length() - 1
+}
+
+task fn_add_family(faces: List<int>) -> void {
+    fam_at.push(fam_faces.length())
+    fam_len.push(faces.length())
+    for each f in faces { fam_faces.push(f) }
+}
+
+task fn_load() -> void {
+    if fn_ready { give back }
+    fn_ready = true
+    ht_k.clear()
+    ht_v.clear()
+    for each i in 0..HT_CAP {
+        ht_k.push(-1)
+        ht_v.push(0)
+    }
+    fc_upm.clear()
+    fc_ascent.clear()
+    fc_descent.clear()
+    fc_leading.clear()
+    fc_tweak.clear()
+    pilot faces = FD_FACES.split(" ")
+    pilot mut i = 0
+    while i + 7 < faces.length() {
+        fc_upm.push(f32r(faces[i + 1].to_num()))
+        fc_ascent.push(f32r(faces[i + 2].to_num()))
+        fc_descent.push(f32r(faces[i + 3].to_num()))
+        fc_leading.push(f32r(faces[i + 4].to_num()))
+        fc_tweak.push(f32r(faces[i + 5].to_num()))
+        i = i + 8
+    }
+    fc_count = fc_upm.length()
+
+    pilot cmap = FD_CMAP.split(" ")
+    i = 0
+    while i + 3 < cmap.length() {
+        pilot face = cmap[i].to_int()
+        pilot c = cmap[i + 1].to_int()
+        ht_put(key_cmap(face, c), (cmap[i + 2].to_int() << 24) | cmap[i + 3].to_int())
+        -- Characters a face can show, for find_face_for_char.
+        ht_put((K_FACE << 58) | (face << 54) | c, 1)
+        i = i + 4
+    }
+
+    lg_face.clear()
+    lg_n.clear()
+    lg_c0.clear()
+    lg_c1.clear()
+    lg_c2.clear()
+    lg_gid.clear()
+    lg_adv.clear()
+    pilot liga = FD_LIGA.split(" ")
+    i = 0
+    while i + 1 < liga.length() {
+        pilot n = liga[i + 1].to_int()
+        lg_face.push(liga[i].to_int())
+        lg_n.push(n)
+        lg_c0.push(liga[i + 2].to_int())
+        lg_c1.push(liga[i + 3].to_int())
+        if n > 2 { lg_c2.push(liga[i + 4].to_int()) } else { lg_c2.push(-1) }
+        lg_gid.push(liga[i + 2 + n].to_int())
+        lg_adv.push(liga[i + 3 + n].to_int())
+        i = i + 4 + n
+    }
+
+    pilot kern = FD_KERN.split(" ")
+    i = 0
+    while i + 3 < kern.length() {
+        ht_put(key_kern(kern[i].to_int(), kern[i + 1].to_int(), kern[i + 2].to_int()), kern[i + 3].to_int() + 1000000)
+        i = i + 4
+    }
+
+    sz_scale.clear()
+    sz_ppp.clear()
+    rs_w.clear()
+    rs_h.clear()
+    rs_ox.clear()
+    rs_oy.clear()
+    rs_data.clear()
+    fd_fields = FD_GLYPHS.split(" ")
+    i = 0
+    while i + 9 < fd_fields.length() {
+        pilot face = fd_fields[i].to_int()
+        pilot gid = fd_fields[i + 1].to_int()
+        pilot size = fn_size_index(f32r(fd_fields[i + 2].to_num()), f32r(fd_fields[i + 3].to_num()))
+        pilot bin = fd_fields[i + 4].to_int()
+        ht_put(key_glyph(K_RASTER, face, size, gid, bin), rs_w.length())
+        rs_w.push(fd_fields[i + 5].to_int())
+        rs_h.push(fd_fields[i + 6].to_int())
+        rs_ox.push(fd_fields[i + 7].to_int())
+        rs_oy.push(fd_fields[i + 8].to_int())
+        rs_data.push(i + 9)
+        i = i + 10
+    }
+
+    ga_ox.clear()
+    ga_oy.clear()
+    ga_sx.clear()
+    ga_sy.clear()
+    ga_x0.clear()
+    ga_y0.clear()
+    ga_x1.clear()
+    ga_y1.clear()
+    fn_missing = 0
+
+    -- FontDefinitions::default(): Proportional = Ubuntu-Light, NotoEmoji, emoji-icon-font;
+    -- Monospace = Hack, Ubuntu-Light, NotoEmoji, emoji-icon-font.
+    fam_faces.clear()
+    fam_at.clear()
+    fam_len.clear()
+    fam_rep_face.clear()
+    fam_rep_char.clear()
+    fn_add_family([0, 2, 3])
+    fn_add_family([1, 0, 2, 3])
+    for each f in 0..fam_at.length() {
+        pilot mut rc = PRIMARY_REPLACEMENT_CHAR
+        pilot mut rf = fn_find_face(f, rc)
+        if rf < 0 {
+            rc = FALLBACK_REPLACEMENT_CHAR
+            rf = fn_find_face(f, rc)
+        }
+        fam_rep_face.push(rf)
+        fam_rep_char.push(rc)
+    }
+}
+
+-- Forgets the glyphs put into the atlas (call after making a new atlas).
+task fn_forget_allocations() -> void {
+    fn_load()
+    for each s in 0..HT_CAP {
+        if ht_k[s] >= 0 and (ht_k[s] >> 58) == K_ALLOC {
+            -- Removing from open addressing would break probe chains: mark the value stale.
+            ht_v[s] = -1
+        }
+    }
+    ga_ox.clear()
+    ga_oy.clear()
+    ga_sx.clear()
+    ga_sy.clear()
+    ga_x0.clear()
+    ga_y0.clear()
+    ga_x1.clear()
+    ga_y1.clear()
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Characters and faces.
+
+-- Code points that are always invisible (zero width), font.rs invisible_char.
+task fn_invisible(c: int) -> bool {
+    if c == 13 { give back true }
+    if c >= 0x200B and c <= 0x200F { give back true }
+    if c >= 0x202A and c <= 0x202E { give back true }
+    if c >= 0x2060 and c <= 0x2064 { give back true }
+    if c >= 0x2066 and c <= 0x206F { give back true }
+    give back c == 0xFEFF
+}
+
+-- FontFace::glyph_id_resolution: does the face know c?
+task fn_face_has(face: int, c: int) -> bool {
+    if c == 9 or c == 0x2009 or c == 0x202F { give back fn_face_has(face, 32) }
+    if fn_invisible(c) { give back true }
+    give back ht_get((K_FACE << 58) | (face << 54) | c) == 1
+}
+
+-- CachedFamily::find_face_for_char, or -1.
+task fn_find_face(family: int, c: int) -> int {
+    for each k in 0..fam_len[family] {
+        pilot face = fam_faces[fam_at[family] + k]
+        if fn_face_has(face, c) { give back face }
+    }
+    give back -1
+}
+
+-- Font::resolve_face.
+task fn_resolve_face(family: int, c: int) -> int {
+    fn_load()
+    pilot f = fn_find_face(family, c)
+    if f >= 0 { give back f }
+    give back fam_rep_face[family]
+}
+
+task fn_first_face(family: int) -> int {
+    fn_load()
+    give back fam_faces[fam_at[family]]
+}
+
+-- The cmap entry of c in face: glyph id in the high bits, advance in the low 24, or -1.
+task fn_cmap(face: int, c: int) -> int {
+    give back ht_get(key_cmap(face, c))
+}
+
+-- FontFace::glyph_info into gi_id / gi_adv (unscaled). False when the face lacks c.
+task fn_face_glyph_info(face: int, c: int) -> bool {
+    if not fn_face_has(face, c) { give back false }
+    if fn_invisible(c) {
+        gi_id = 0
+        gi_adv = 0.0
+        give back true
+    }
+    if c == 9 or c == 0x2009 or c == 0x202F {
+        fn_face_glyph_info(face, 32)
+        pilot space = gi_adv
+        if c == 9 { gi_adv = fmul(TAB_SIZE, space) } else { gi_adv = fmul(THIN_SPACE_WIDTH, space) }
+        give back true
+    }
+    pilot e = fn_cmap(face, c)
+    gi_id = e >> 24
+    gi_adv = (e & 0xFFFFFF).to_num()
+    give back true
+}
+
+-- Font::glyph_info: the replacement character when the face lacks c.
+task fn_glyph_info(family: int, face: int, c: int) -> void {
+    if not fn_face_glyph_info(face, c) {
+        if not fn_face_glyph_info(face, fam_rep_char[family]) {
+            gi_id = 0
+            gi_adv = 0.0
+        }
+    }
+}
+
+-- Pair kerning between two glyphs of a face, in font units.
+task fn_kern(face: int, g1: int, g2: int) -> int {
+    pilot v = ht_get(key_kern(face, g1, g2))
+    if v < 0 { give back 0 }
+    give back v - 1000000
+}
+
+-- The ligature (index) that starts at chars[i] in face, longest first, or -1.
+task fn_ligature(face: int, chars: List<int>, i: int, n: int) -> int {
+    for each want in [3, 2] {
+        for each l in 0..lg_face.length() {
+            if lg_face[l] == face and lg_n[l] == want and i + want <= n {
+                pilot mut same = chars[i] == lg_c0[l] and chars[i + 1] == lg_c1[l]
+                if want == 3 { same = same and chars[i + 2] == lg_c2[l] }
+                if same { give back l }
+            }
+        }
+    }
+    give back -1
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Metrics.
+
+-- emath round_ui: to a multiple of 1/32.
+task round_ui(x: num) -> num {
+    give back fmul(fround(fdiv(x, 0.03125)), 0.03125)
+}
+
+task floor_ui(x: num) -> num {
+    give back fmul(ffloor(fdiv(x, 0.03125)), 0.03125)
+}
+
+-- FontFace::styled_metrics into fm_*.
+task fn_metrics(face: int, ppp: num, font_size: num) -> void {
+    fn_load()
+    pilot upm = fc_upm[face]
+    pilot pt_scale = fdiv(fmul(font_size, fc_tweak[face]), upm)
+    fm_ascent = round_ui(fmul(fc_ascent[face], pt_scale))
+    pilot descent = round_ui(fmul(fc_descent[face], pt_scale))
+    pilot line_gap = round_ui(fmul(fc_leading[face], pt_scale))
+    fm_scale = fmul(fmul(font_size, fc_tweak[face]), ppp)
+    fm_px_scale = fdiv(fm_scale, upm)
+    fm_y_offset = 0.0
+    fm_row_height = fadd(fsub(fm_ascent, descent), line_gap)
+    fm_ppp = ppp
+    fm_size = fn_size_index(fm_scale, ppp)
+}
+
+-- Font::styled_metrics: the metrics of the family's first face.
+task fn_family_metrics(family: int, ppp: num, font_size: num) -> void {
+    fn_metrics(fn_first_face(family), ppp, font_size)
+}
+
+-- Font::glyph_width: width of c in points at 1 pixel per point.
+task fn_glyph_width(family: int, c: int, font_size: num) -> num {
+    pilot face = fn_resolve_face(family, c)
+    if not fn_face_glyph_info(face, c) { give back 0.0 }
+    give back fmul(gi_adv, fdiv(fmul(font_size, fc_tweak[face]), fc_upm[face]))
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Putting glyphs into the atlas.
+
+-- SubpixelBin::new: the integral position in fa_x, the bin returned.
+task subpixel_bin(pos: num) -> int {
+    pilot t = trunc_toward_zero(pos)
+    pilot fr = fsub(pos, t.to_num())
+    if pos < 0.0 {
+        if fr > -0.125 {
+            fa_x = t
+            give back 0
+        }
+        fa_x = t - 1
+        if fr > -0.375 { give back 3 }
+        if fr > -0.625 { give back 2 }
+        if fr > -0.875 { give back 1 }
+        give back 0
+    }
+    fa_x = t
+    if fr < 0.125 { give back 0 }
+    if fr < 0.375 { give back 1 }
+    if fr < 0.625 { give back 2 }
+    if fr < 0.875 { give back 3 }
+    fa_x = t + 1
+    give back 0
+}
+
+task trunc_toward_zero(x: num) -> int {
+    if x >= 0.0 { give back math::floor(x).to_int() }
+    give back 0 - math::floor(0.0 - x).to_int()
+}
+
+-- Draws baked raster r into the atlas and records the allocation.
+task fn_place_raster(r: int, ppp: num, y_offset: num) -> int {
+    pilot w = rs_w[r]
+    pilot h = rs_h[r]
+    pilot a = ga_ox.length()
+    if w == 0 or h == 0 {
+        fn_push_alloc(0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0)
+        give back a
+    }
+    at_allocate(w, h)
+    pilot x0 = at_ax
+    pilot y0 = at_ay
+    pilot data = fd_fields[rs_data[r]]
+    pilot n = data.byte_length()
+    pilot mut p = 0
+    pilot mut at = 0
+    while p < n {
+        pilot b = data.byte_at(p)
+        if b >= 103 {
+            at = at + (b - 102)
+            p = p + 1
+        } else {
+            at_set(x0 + at % w, y0 + at / w, at_color_from_u8(fn_hex(data, p)))
+            at = at + 1
+            p = p + 2
+        }
+    }
+    pilot ox = fdiv(rs_ox[r].to_num(), ppp)
+    pilot oy = fadd(fdiv(rs_oy[r].to_num(), ppp), y_offset)
+    fn_push_alloc(ox, oy, fdiv(w.to_num(), ppp), fdiv(h.to_num(), ppp), x0, y0, x0 + w, y0 + h)
+    give back a
+}
+
+task fn_push_alloc(ox: num, oy: num, sx: num, sy: num, x0: int, y0: int, x1: int, y1: int) -> void {
+    ga_ox.push(ox)
+    ga_oy.push(oy)
+    ga_sx.push(sx)
+    ga_sy.push(sy)
+    ga_x0.push(x0)
+    ga_y0.push(y0)
+    ga_x1.push(x1)
+    ga_y1.push(y1)
+}
+
+-- FontFace::allocate_glyph with the metrics in fm_* (they must be this face's): the
+-- allocation index in fa_alloc (-1 = invisible) and the physical x in fa_x.
+task fn_allocate_glyph(face: int, gid: int, h_pos: num, cjk: bool) -> void {
+    if gid == 0 {
+        fa_alloc = -1
+        fa_x = fround(h_pos).to_int()
+        give back
+    }
+    pilot mut bin = 0
+    if cjk {
+        fa_x = fround(h_pos).to_int()
+    } else {
+        bin = subpixel_bin(h_pos)
+    }
+    pilot k = key_glyph(K_ALLOC, face, fm_size, gid, bin)
+    pilot have = ht_get(k)
+    if have >= 0 {
+        fa_alloc = have
+        give back
+    }
+    pilot r = ht_get(key_glyph(K_RASTER, face, fm_size, gid, bin))
+    if r < 0 {
+        fn_missing = fn_missing + 1
+        fa_alloc = ga_ox.length()
+        fn_push_alloc(0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0)
+    } else {
+        fa_alloc = fn_place_raster(r, fm_ppp, fm_y_offset)
+    }
+    ht_put(k, fa_alloc)
+}
+
+-- UvRect::is_nothing.
+task fn_alloc_is_nothing(a: int) -> bool {
+    if a < 0 { give back true }
+    give back ga_x0[a] == ga_x1[a] and ga_y0[a] == ga_y1[a] and ga_sx[a] == 0.0 and ga_sy[a] == 0.0
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Unicode helpers the layout needs.
+
+task is_cjk_ideograph(c: int) -> bool {
+    give back (c >= 0x4E00 and c <= 0x9FFF) or (c >= 0x3400 and c <= 0x4DBF) or (c >= 0x2B740 and c <= 0x2B81F)
+}
+
+task is_kana(c: int) -> bool {
+    give back (c >= 0x3040 and c <= 0x309F) or (c >= 0x30A0 and c <= 0x30FF)
+}
+
+task is_cjk(c: int) -> bool {
+    give back is_cjk_ideograph(c) or is_kana(c)
+}
+
+pilot CJK_NO_BREAK = ")]｝〕〉》」』】〙〗〟'\"｠»ヽヾーァィゥェォッャュョヮヵヶぁぃぅぇぉっゃゅょゎゕゖㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿ々〻‐゠–〜?!‼⁇⁈⁉・、:;,。."
+
+task is_cjk_break_allowed(c: int) -> bool {
+    pilot n = CJK_NO_BREAK.byte_length()
+    pilot mut p = 0
+    while p < n {
+        if utf8_at(CJK_NO_BREAK, p) == c { give back false }
+        p = p + utf8_len(CJK_NO_BREAK.byte_at(p))
+    }
+    give back true
+}
+
+-- char::is_whitespace.
+task is_whitespace(c: int) -> bool {
+    if c >= 9 and c <= 13 { give back true }
+    if c == 32 or c == 0x85 or c == 0xA0 or c == 0x1680 { give back true }
+    if c >= 0x2000 and c <= 0x200A { give back true }
+    give back c == 0x2028 or c == 0x2029 or c == 0x202F or c == 0x205F or c == 0x3000
+}
+
+task is_ascii_punctuation(c: int) -> bool {
+    give back (c >= 33 and c <= 47) or (c >= 58 and c <= 64) or (c >= 91 and c <= 96) or (c >= 123 and c <= 126)
+}
+
+-- UTF-8: the length of the sequence a lead byte starts, and the code point at byte p.
+task utf8_len(b: int) -> int {
+    if b < 0x80 { give back 1 }
+    if b < 0xE0 { give back 2 }
+    if b < 0xF0 { give back 3 }
+    give back 4
+}
+
+task utf8_at(w: word, p: int) -> int {
+    pilot b = w.byte_at(p)
+    if b < 0x80 { give back b }
+    if b < 0xE0 { give back ((b & 0x1F) << 6) | (w.byte_at(p + 1) & 0x3F) }
+    if b < 0xF0 { give back ((b & 0x0F) << 12) | ((w.byte_at(p + 1) & 0x3F) << 6) | (w.byte_at(p + 2) & 0x3F) }
+    give back ((b & 0x07) << 18) | ((w.byte_at(p + 1) & 0x3F) << 12) | ((w.byte_at(p + 2) & 0x3F) << 6) | (w.byte_at(p + 3) & 0x3F)
+}
