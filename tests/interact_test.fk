@@ -10,7 +10,11 @@
 --   p50: Pencil picked again and a stroke drawn on the canvas; the brush outline under the
 --        pointer. p50/sprite.png is the Rust sprite texture after the stroke,
 --   p56: one wheel step up over the canvas (zoom in around the pointer),
---   p66: a middle-button drag (pan).
+--   p66: a middle-button drag (pan),
+--   p106: the pointer resting on Eyedropper long enough: the tooltip's sizing pass (invisible),
+--   p107: the tooltip fading in,
+--   p120: the tooltip "Eyedropper (I)" fully shown; p120/soft8.png is the Rust frame
+--         rasterized by the harness.
 use std::test::{test_assert, test_assert_int}
 use self::atlas::{TF_TWO_COVERAGE, at_new}
 use self::font::{fn_forget_allocations}
@@ -18,14 +22,14 @@ use self::editor::{ed_add_tool}
 use self::tools::{tool_custom}
 use self::shapes::{sh_count}
 use self::app::{app_ed, app_init, app_frame, app_file_new}
-use self::shapecmp::{sc_compare, sc_bad, sc_rust_count}
+use self::shapecmp::{sc_compare, sc_paint, sc_bad, sc_rust_count}
 use self::inputscript::{script_load, script_queue, sc_errors}
 use self::textures::{tx_imgs}
 use self::image::{img_get}
 use self::png::{png_decode}
 use self::iofile::{io_read_file}
 
-pilot SCRIPT = "12 move 40 109; 16 press 0; 18 release 0; 24 move 345 603; 26 press 0; 28 release 0; 34 move 20 86; 36 press 0; 38 release 0; 40 move 400 150; 42 press 0; 44 move 500 200; 46 move 600 300; 48 release 0; 52 wheel line 0 1; 58 press 2; 60 move 620 340; 62 release 2"
+pilot SCRIPT = "12 move 40 109; 16 press 0; 18 release 0; 24 move 345 603; 26 press 0; 28 release 0; 34 move 20 86; 36 press 0; 38 release 0; 40 move 400 150; 42 press 0; 44 move 500 200; 46 move 600 300; 48 release 0; 52 wheel line 0 1; 58 press 2; 60 move 620 340; 62 release 2; 70 move 40 132"
 pilot DIR = "tests/samples/screens/interact/"
 
 pilot mut pass = 0
@@ -70,4 +74,11 @@ task main() {
     test_assert_int("stroke pixels that differ from Rust", differ, 0)
     check_at(56, "wheel zoom")
     check_at(66, "middle-drag pan")
+    check_at(106, "tooltip sizing pass")
+    check_at(107, "tooltip fades in")
+    check_at(120, "tooltip shown")
+    -- The tooltip's blurred shadow and frame through the FREAK tessellator and rasterizer.
+    pilot same = sc_paint(DIR + "p120/soft8.png")
+    say "p120 pixels like Rust: {same} of 1024000"
+    test_assert("p120: at least 99.9% of the Rust frame", same * 1000 >= 1280 * 800 * 999)
 }
