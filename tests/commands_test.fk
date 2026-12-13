@@ -1,0 +1,428 @@
+-- The app's base commands (acms-app commands.rs tests), run through the registry the
+-- way menus, shortcuts and the palette run them.
+--
+-- Fixture: fx_reg is the registry (register_builtin), and each test makes its own state
+-- with fixture_new or fixture_with_sprite (a blank 16 x 16 sprite open).
+--
+-- Not ported yet: every_default_shortcut_points_at_a_registered_command (waits for the
+-- keymap), and the dock half of reset_layout_brings_closed_panels_back (the dock state is
+-- not in AppState yet; the layout generation is).
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::heap::{hp_get}
+use self::color::{rgb, rgba}
+use self::image::{Image, img_get}
+use self::command::{CE_DISABLED, params_new, params_free, params_with_int, params_with_bool, params_with_float, params_with_text, params_with_color}
+use self::sprite::{sprite_width, sprite_height, sprite_pixel, sprite_cel_count, sprite_clone, sprite_equal, sprite_free}
+use self::document::{doc_sprite, doc_can_undo}
+use self::tool::{BUTTON_PRIMARY, pointer_event}
+use self::stroke::{BRUSH_ROUND, BRUSH_SQUARE}
+use self::editor::{ed_document, ed_document_count, ed_active_document, ed_set_primary, ed_primary, ed_secondary, ed_brush, ed_active_tool, ed_pointer_down, ed_pointer_move, ed_pointer_up, ed_is_interacting}
+use self::iofile::{io_read_file}
+use self::png::{png_decode}
+use self::testkit::{testkit_temp_path, testkit_cleanup}
+use self::appstate::{AppState, DLG_NONE, DLG_NEW_SPRITE, DLG_EXPORT_PNG, DLG_MESSAGE, DLG_CONFIRM_DISCARD, FR_NONE, FR_OPEN, FR_SAVE_AS, FR_EXPORT_PNG, app_state_new, view_zoom, log_push, log_len, log_at, st_has_unsaved_changes}
+use self::commands::{commands_new, cmd_run, cmd_run0, cmd_try_run}
+
+pilot RED = 0xFF0000FF
+pilot TRANSPARENT = 0
+
+pilot mut fx_reg = 0
+
+task fixture_new() -> AppState {
+    pilot st = app_state_new()
+    fx_reg = commands_new()
+    give back st
+}
+
+task fixture_with_sprite() -> AppState {
+    pilot st = fixture_new()
+    run_with(st, "file.new", params_with_int(params_with_int(params_new(), "width", 16), "height", 16))
+    give back st
+}
+
+task run(st: AppState, id: word) -> void {
+    cmd_run0(fx_reg, st, id)
+}
+
+-- Runs with these params and frees them.
+task run_with(st: AppState, id: word, p: int) -> void {
+    cmd_run(fx_reg, st, id, p)
+    params_free(p)
+}
+
+-- CommandRegistry::run: 0, or the negative CE_* code. Frees the params.
+task try_run(st: AppState, id: word, p: int) -> int {
+    pilot r = cmd_try_run(fx_reg, st, id, p)
+    params_free(p)
+    give back r
+}
+
+task disabled(st: AppState, id: word) -> bool {
+    give back try_run(st, id, params_new()) == 0 - CE_DISABLED
+}
+
+task sprite_of(st: AppState) -> int {
+    give back doc_sprite(ed_document(st.ed))
+}
+
+-- A horizontal red line on row y of the selected layer, as one stroke.
+task draw_line(st: AppState, y: int) -> void {
+    ed_set_primary(st.ed, RED)
+    ed_pointer_down(st.ed, pointer_event(2, y, BUTTON_PRIMARY))
+    ed_pointer_move(st.ed, pointer_event(10, y, BUTTON_PRIMARY))
+    ed_pointer_up(st.ed, pointer_event(10, y, BUTTON_PRIMARY))
+}
+
+-- A pixel of the bottom layer the sprite was created with.
+task pixel(st: AppState, x: int, y: int) -> int {
+    give back sprite_pixel(sprite_of(st), 1, 0, x, y)
+}
+
+-- Answers the pending "discard changes?" dialog with yes.
+task confirm_pending(st: AppState) -> void {
+    test_assert_int("a confirmation is pending", DLG_CONFIRM_DISCARD, st.dlg_kind)
+    pilot next_id = st.dlg_then
+    pilot p = st.dlg_params
+    st.dlg_kind = DLG_NONE
+    st.dlg_params = 0
+    run_with(st, next_id, p)
+}
+
+task size_params(w: int, h: int) -> int {
+    give back params_with_int(params_with_int(params_new(), "width", w), "height", h)
+}
+
+task path_params(path: word) -> int {
+    give back params_with_text(params_new(), "path", path)
+}
+
+task new_without_a_size_opens_the_dialog_and_with_a_size_creates_the_sprite() -> void {
+    pilot st = fixture_new()
+    run(st, "file.new")
+    test_assert_int("new sprite dialog", DLG_NEW_SPRITE, st.dlg_kind)
+    test_assert_int("dialog width", 32, st.dlg_a)
+    test_assert_int("dialog height", 32, st.dlg_b)
+    test_assert("no document yet", ed_document(st.ed) == 0)
+
+    st.dlg_kind = DLG_NONE
+    run_with(st, "file.new", size_params(48, 20))
+    test_assert_int("sprite width", 48, sprite_width(sprite_of(st)))
+    test_assert_int("sprite height", 20, sprite_height(sprite_of(st)))
+    test_assert("zooms to fit", st.fit_pending)
+    test_assert("a new sprite has nothing to save", not st_has_unsaved_changes(st))
+    test_assert_int("no dialog after new", DLG_NONE, st.dlg_kind)
+}
+
+task an_impossible_size_is_reported_and_changes_nothing() -> void {
+    pilot st = fixture_new()
+    pilot widths: List<int> = [0, 16, -5, 9223372036854775807]
+    pilot heights: List<int> = [16, 100000, 16, 16]
+    for each i in 0..4 {
+        run_with(st, "file.new", size_params(widths[i], heights[i]))
+        test_assert("impossible size makes no document", ed_document(st.ed) == 0)
+        test_assert_int("impossible size shows a message", DLG_MESSAGE, st.dlg_kind)
+        st.dlg_kind = DLG_NONE
+    }
+    test_assert_int("four lines logged", 4, log_len())
+}
+
+task undo_and_redo_follow_the_strokes() -> void {
+    pilot st = fixture_with_sprite()
+    test_assert("nothing to undo", disabled(st, "edit.undo"))
+
+    draw_line(st, 3)
+    draw_line(st, 6)
+    test_assert_int("second line", RED, pixel(st, 5, 6))
+
+    run(st, "edit.undo")
+    test_assert_int("undone line", TRANSPARENT, pixel(st, 5, 6))
+    test_assert_int("first line kept", RED, pixel(st, 5, 3))
+    run(st, "edit.redo")
+    test_assert_int("redone line", RED, pixel(st, 5, 6))
+    test_assert("nothing to redo", disabled(st, "edit.redo"))
+
+    run_with(st, "edit.history_jump", params_with_int(params_new(), "steps", 0))
+    test_assert_int("jump to the start", TRANSPARENT, pixel(st, 5, 3))
+    run_with(st, "edit.history_jump", params_with_int(params_new(), "steps", 2))
+    test_assert_int("jump to the end", RED, pixel(st, 5, 6))
+}
+
+task undo_abandons_a_stroke_that_is_still_being_drawn() -> void {
+    pilot st = fixture_with_sprite()
+    draw_line(st, 3)
+    ed_pointer_down(st.ed, pointer_event(1, 9, BUTTON_PRIMARY))
+    run(st, "edit.undo")
+    test_assert("the stroke is abandoned", not ed_is_interacting(st.ed))
+    test_assert_int("no cels left", 0, sprite_cel_count(sprite_of(st)))
+}
+
+task tool_colour_and_brush_commands() -> void {
+    pilot st = fixture_new()
+    run(st, "tool.eraser")
+    test_assert_word("eraser", "eraser", ed_active_tool(st.ed))
+    run(st, "tool.eyedropper")
+    test_assert_word("eyedropper", "eyedropper", ed_active_tool(st.ed))
+    run(st, "tool.pencil")
+    test_assert_word("pencil", "pencil", ed_active_tool(st.ed))
+
+    run_with(st, "color.set_primary", params_with_color(params_new(), "color", RED))
+    -- Text that is a hex colour works too, as it would from a keymap file.
+    run_with(st, "color.set_secondary", params_with_text(params_new(), "color", "#00FF0080"))
+    test_assert_int("primary", RED, ed_primary(st.ed))
+    test_assert_int("secondary from text", rgba(0, 255, 0, 128), ed_secondary(st.ed))
+    run(st, "color.swap")
+    test_assert_int("swapped", RED, ed_secondary(st.ed))
+
+    run_with(st, "brush.set_size", params_with_int(params_new(), "size", 7))
+    test_assert_int("brush size", 7, ed_brush(st.ed).size)
+    run_with(st, "brush.set_size", params_with_int(params_new(), "size", -3))
+    test_assert_int("brush size at least 1", 1, ed_brush(st.ed).size)
+    run_with(st, "brush.set_size", params_with_int(params_new(), "size", 100000))
+    test_assert_int("brush size at most 64", 64, ed_brush(st.ed).size)
+
+    run_with(st, "brush.set_shape", params_with_text(params_new(), "shape", "square"))
+    test_assert_int("square brush", BRUSH_SQUARE, ed_brush(st.ed).kind)
+    run_with(st, "brush.set_shape", params_with_text(params_new(), "shape", "round"))
+    test_assert_int("round brush", BRUSH_ROUND, ed_brush(st.ed).kind)
+    test_assert("star brush refused", try_run(st, "brush.set_shape", params_with_text(params_new(), "shape", "star")) < 0)
+    test_assert("size is required", try_run(st, "brush.set_size", params_new()) < 0)
+}
+
+task view_commands() -> void {
+    pilot st = fixture_with_sprite()
+    st.viewport_w = 848.0
+    st.viewport_h = 648.0
+    run(st, "view.zoom_fit")
+    test_assert("fit zoom 32", view_zoom(st) == 32.0)
+
+    run(st, "view.zoom_out")
+    test_assert("zoom out to 24", view_zoom(st) == 24.0)
+    run(st, "view.zoom_in")
+    run(st, "view.zoom_in")
+    test_assert("zoom in to 48", view_zoom(st) == 48.0)
+
+    run_with(st, "view.pan", params_with_float(params_with_float(params_new(), "dx", 10.0), "dy", -4.0))
+    test_assert("pan x", st.pan_x == 10.0)
+    test_assert("pan y", st.pan_y == -4.0)
+
+    test_assert("grid on by default", st.show_grid)
+    run(st, "view.toggle_grid")
+    test_assert("grid off", not st.show_grid)
+
+    run(st, "view.toggle_theme")
+    test_assert_int("light theme", 1, st.theme)
+
+    -- Zooming needs a sprite.
+    pilot empty = fixture_new()
+    test_assert("zoom needs a sprite", disabled(empty, "view.zoom_in"))
+}
+
+task reset_layout_moves_to_a_new_layout_generation() -> void {
+    pilot st = fixture_new()
+    pilot generation = st.layout_generation
+    run(st, "view.reset_layout")
+    test_assert("new layout generation", st.layout_generation != generation)
+}
+
+task clear_log_is_only_enabled_when_there_is_something_to_clear() -> void {
+    pilot st = fixture_new()
+    test_assert("nothing to clear", disabled(st, "view.clear_log"))
+    log_push("something")
+    run(st, "view.clear_log")
+    test_assert_int("log cleared", 0, log_len())
+}
+
+task save_reopen_and_export_round_trip_through_real_files() -> void {
+    pilot acms = testkit_temp_path("commands-roundtrip.acms")
+    pilot png = testkit_temp_path("commands-export.png")
+
+    pilot st = fixture_with_sprite()
+    draw_line(st, 4)
+    test_assert("drawing is unsaved", st_has_unsaved_changes(st))
+
+    -- Save without a file name asks for one; with a name it writes the file.
+    run(st, "file.save")
+    test_assert_int("save asks for a path", FR_SAVE_AS, st.fr_kind)
+    st.fr_kind = FR_NONE
+    run_with(st, "file.save_as", path_params(acms))
+    test_assert("saved", not st_has_unsaved_changes(st))
+    test_assert("has the path", st.has_path)
+    test_assert_word("the path", acms, st.file_path)
+    pilot saved = sprite_clone(sprite_of(st))
+
+    -- Further edits are unsaved; a plain Save now goes to the same file.
+    draw_line(st, 8)
+    test_assert("second drawing is unsaved", st_has_unsaved_changes(st))
+    run(st, "file.save")
+    test_assert("saved again", not st_has_unsaved_changes(st))
+    test_assert_int("no file request", FR_NONE, st.fr_kind)
+    pilot saved_again = sprite_clone(sprite_of(st))
+    test_assert("the saves differ", not sprite_equal(saved, saved_again))
+
+    -- Undoing back to what is on disk is "no unsaved changes" again.
+    draw_line(st, 12)
+    run(st, "edit.undo")
+    test_assert("undo back to the file", not st_has_unsaved_changes(st))
+
+    -- Export, with a scale.
+    run_with(st, "file.export_png", params_with_int(path_params(png), "scale", 3))
+    pilot exported = png_decode(io_read_file(png))
+    test_assert_int("export width", 48, exported.w)
+    test_assert_int("export height", 48, exported.h)
+    test_assert_int("exported line", RED, img_get(exported, 5 * 3 + 1, 8 * 3 + 1))
+    test_assert_int("exported background", TRANSPARENT, img_get(exported, 1, 1))
+
+    -- Reopen in a fresh app: the same sprite comes back, with its path and no history.
+    pilot reopened = fixture_new()
+    run_with(reopened, "file.open", path_params(acms))
+    test_assert("same sprite", sprite_equal(sprite_of(reopened), saved_again))
+    test_assert("no history", not doc_can_undo(ed_document(reopened.ed)))
+    test_assert_word("reopened path", acms, reopened.file_path)
+    test_assert("reopened is saved", not st_has_unsaved_changes(reopened))
+    test_assert_int("no dialog", DLG_NONE, reopened.dlg_kind)
+
+    sprite_free(saved)
+    sprite_free(saved_again)
+    testkit_cleanup(acms)
+    testkit_cleanup(png)
+}
+
+task open_and_export_without_a_path_ask_for_one() -> void {
+    pilot st = fixture_with_sprite()
+    run(st, "file.open")
+    test_assert_int("open asks for a path", FR_OPEN, st.fr_kind)
+    st.fr_kind = FR_NONE
+
+    run(st, "file.export_png")
+    test_assert_int("export dialog", DLG_EXPORT_PNG, st.dlg_kind)
+    test_assert_int("export dialog scale", 1, st.dlg_a)
+    st.dlg_kind = DLG_NONE
+    run_with(st, "file.export_png", params_with_int(params_new(), "scale", 4))
+    test_assert_int("export asks for a path", FR_EXPORT_PNG, st.fr_kind)
+    test_assert_int("export request scale", 4, st.fr_scale)
+
+    -- Saving and exporting need a sprite.
+    pilot empty = fixture_new()
+    test_assert("save needs a sprite", disabled(empty, "file.save"))
+    test_assert("save as needs a sprite", disabled(empty, "file.save_as"))
+    test_assert("export needs a sprite", disabled(empty, "file.export_png"))
+}
+
+task failed_file_operations_show_a_message_and_keep_the_sprite() -> void {
+    pilot st = fixture_with_sprite()
+    draw_line(st, 4)
+    pilot before = sprite_clone(sprite_of(st))
+
+    pilot missing = testkit_temp_path("commands-missing.acms")
+    run_with(st, "file.open", path_params(missing))
+    test_assert_int("missing file message", DLG_MESSAGE, st.dlg_kind)
+    test_assert_word("message title", "Open", st.dlg_title)
+    test_assert_word("message text", "Could not open ", st.dlg_text.substring(0, 15))
+    st.dlg_kind = DLG_NONE
+    test_assert("sprite kept", sprite_equal(sprite_of(st), before))
+    test_assert("still unsaved", st_has_unsaved_changes(st))
+
+    -- A file that is not a sprite.
+    pilot garbage = testkit_temp_path("commands-garbage.acms")
+    fs::write(garbage, "this is not a zip archive")
+    run_with(st, "file.open", path_params(garbage))
+    test_assert_int("garbage message", DLG_MESSAGE, st.dlg_kind)
+    st.dlg_kind = DLG_NONE
+    test_assert("sprite kept after garbage", sprite_equal(sprite_of(st), before))
+
+    -- Saving into a folder that does not exist.
+    pilot nowhere = testkit_temp_path("no-such-folder") + "/x.acms"
+    run_with(st, "file.save_as", path_params(nowhere))
+    test_assert_int("bad folder message", DLG_MESSAGE, st.dlg_kind)
+    st.dlg_kind = DLG_NONE
+    test_assert("unsaved after failed save", st_has_unsaved_changes(st))
+    test_assert("no path after failed save", not st.has_path)
+
+    -- An export scale that makes no sense.
+    pilot png = testkit_temp_path("commands-bad-scale.png")
+    run_with(st, "file.export_png", params_with_int(path_params(png), "scale", 0))
+    test_assert_int("bad scale message", DLG_MESSAGE, st.dlg_kind)
+    st.dlg_kind = DLG_NONE
+    test_assert("nothing exported", not fs::exists(png))
+
+    sprite_free(before)
+    testkit_cleanup(garbage)
+}
+
+task unsaved_changes_are_never_thrown_away_without_asking() -> void {
+    pilot st = fixture_with_sprite()
+    draw_line(st, 4)
+    pilot drawn = sprite_clone(sprite_of(st))
+
+    -- New and Open put the sprite in a new tab; the old one is untouched.
+    run_with(st, "file.new", size_params(8, 8))
+    test_assert_int("no dialog for new", DLG_NONE, st.dlg_kind)
+    test_assert_int("two documents", 2, ed_document_count(st.ed))
+    run(st, "doc.next")
+    test_assert("old sprite untouched", sprite_equal(sprite_of(st), drawn))
+
+    -- Quit asks as long as any tab has changes, whichever one is in front.
+    run(st, "doc.next")
+    run(st, "app.quit")
+    test_assert_int("quit asks", DLG_CONFIRM_DISCARD, st.dlg_kind)
+    test_assert("not quitting yet", not st.quit_requested)
+
+    -- Cancelling (closing the dialog) leaves everything as it was.
+    st.dlg_kind = DLG_NONE
+    test_assert_int("still two documents", 2, ed_document_count(st.ed))
+
+    run(st, "app.quit")
+    confirm_pending(st)
+    test_assert("quitting", st.quit_requested)
+    sprite_free(drawn)
+}
+
+task opening_a_file_that_is_already_open_switches_to_it() -> void {
+    pilot path = testkit_temp_path("commands-reopen.acms")
+    pilot st = fixture_with_sprite()
+    run_with(st, "file.save_as", path_params(path))
+    pilot saved = ed_active_document(st.ed)
+
+    run_with(st, "file.new", size_params(8, 8))
+    run_with(st, "file.open", path_params(path))
+    test_assert_int("still two documents", 2, ed_document_count(st.ed))
+    test_assert_int("switched to the open file", saved, ed_active_document(st.ed))
+    testkit_cleanup(path)
+}
+
+task nothing_is_asked_when_there_is_nothing_to_lose() -> void {
+    pilot st = fixture_with_sprite()
+    run_with(st, "file.new", size_params(8, 8))
+    test_assert_int("no dialog", DLG_NONE, st.dlg_kind)
+    test_assert_int("the new sprite", 8, sprite_width(sprite_of(st)))
+
+    run(st, "app.quit")
+    test_assert("quits at once", st.quit_requested)
+}
+
+task commands_reject_arguments_they_do_not_declare() -> void {
+    pilot st = fixture_new()
+    run_with(st, "view.toggle_grid", params_with_bool(params_new(), "loud", true))
+    test_assert("grid unchanged", st.show_grid)
+    test_assert_int("one log line", 1, log_len())
+    test_assert_word("log line", "command `view.toggle_grid`: there is no parameter `loud`", log_at(0))
+    test_assert_int("no dialog", DLG_NONE, st.dlg_kind)
+}
+
+task main() {
+    new_without_a_size_opens_the_dialog_and_with_a_size_creates_the_sprite()
+    an_impossible_size_is_reported_and_changes_nothing()
+    undo_and_redo_follow_the_strokes()
+    undo_abandons_a_stroke_that_is_still_being_drawn()
+    tool_colour_and_brush_commands()
+    view_commands()
+    reset_layout_moves_to_a_new_layout_generation()
+    clear_log_is_only_enabled_when_there_is_something_to_clear()
+    save_reopen_and_export_round_trip_through_real_files()
+    open_and_export_without_a_path_ask_for_one()
+    failed_file_operations_show_a_message_and_keep_the_sprite()
+    unsaved_changes_are_never_thrown_away_without_asking()
+    opening_a_file_that_is_already_open_switches_to_it()
+    nothing_is_asked_when_there_is_nothing_to_lose()
+    commands_reject_arguments_they_do_not_declare()
+}
