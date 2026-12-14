@@ -1,0 +1,66 @@
+-- The dialogs on the new-sprite screen, against the Rust build.
+--
+-- tools/rust-harness replays SCRIPT on SHOT_SCENE=doc: each dialog is opened by running its
+-- command without params (as its menu item does), shown for a while, then closed with
+-- Escape. tests/samples/screens/dialogs/p<N>/ holds the Rust shapes of pass N:
+--   p30 Canvas Size, p70 Sprite Size, p110 Frame Duration, p150 New Tag (p150/soft8.png
+--   is the Rust frame), p190 Generate Ramp, p230 Preferences, p270 Export GIF, p310 Export
+--   Spritesheet, p350 Export PNG Sequence, p390 after Export Timelapse (nothing to replay
+--   yet: no dialog), p430 New Tilemap Layer's tile size, p470 Export PNG, p482 all closed.
+use std::test::{test_assert, test_assert_int}
+use self::atlas::{TF_TWO_COVERAGE, at_new}
+use self::font::{fn_forget_allocations}
+use self::editor::{ed_add_tool}
+use self::tools::{tool_custom}
+use self::shapes::{sh_count}
+use self::app::{app_ed, app_reg, app_flags, app_init, app_frame, app_file_new}
+use self::commands::{cmd_run0}
+use self::shapecmp::{sc_compare, sc_paint, sc_bad, sc_rust_count}
+use self::inputscript::{script_load, script_queue, sc_errors, sc_run}
+
+pilot SCRIPT = "10 run sprite.canvas_size; 40 key Escape 1; 41 key Escape 0; 50 run sprite.size; 80 key Escape 1; 81 key Escape 0; 90 run frame.set_duration; 120 key Escape 1; 121 key Escape 0; 130 run tag.new; 160 key Escape 1; 161 key Escape 0; 170 run palette.generate_ramp; 200 key Escape 1; 201 key Escape 0; 210 run app.preferences; 240 key Escape 1; 241 key Escape 0; 250 run file.export_gif; 280 key Escape 1; 281 key Escape 0; 290 run file.export_sheet; 320 key Escape 1; 321 key Escape 0; 330 run file.export_sequence; 360 key Escape 1; 361 key Escape 0; 370 run file.export_timelapse; 400 key Escape 1; 401 key Escape 0; 410 run layer.new_tilemap; 440 key Escape 1; 441 key Escape 0; 450 run file.export_png; 480 key Escape 1; 481 key Escape 0"
+pilot DIR = "tests/samples/screens/dialogs/"
+
+pilot mut pass = 0
+
+task run_to(passes: int) -> void {
+    while pass < passes {
+        script_queue(pass)
+        for each i in 0..sc_run.length() { cmd_run0(app_reg, app_flags, sc_run[i]) }
+        app_frame(pass.to_num() / 60.0)
+        pass = pass + 1
+    }
+}
+
+task check_at(passes: int, what: word) -> void {
+    run_to(passes)
+    sc_compare(DIR + "p{passes}/")
+    test_assert_int(what + ": shape count", sh_count(), sc_rust_count)
+    test_assert(what + ": every shape matches Rust", sc_bad == 0)
+}
+
+task main() {
+    at_new(2048, 32, TF_TWO_COVERAGE)
+    fn_forget_allocations()
+    app_init()
+    ed_add_tool(app_ed, tool_custom("spray", "Spray", true))
+    app_file_new(64, 64)
+    script_load(SCRIPT)
+    test_assert_int("script reads", sc_errors, 0)
+    check_at(30, "Canvas Size")
+    check_at(70, "Sprite Size")
+    check_at(110, "Frame Duration")
+    check_at(150, "New Tag")
+    pilot tag = sc_paint(DIR + "p150/soft8.png")
+    say "p150 pixels like Rust: {tag} of 1024000"
+    test_assert("p150: at least 99.9% of the Rust frame", tag * 1000 >= 1280 * 800 * 999)
+    check_at(190, "Generate Ramp")
+    check_at(230, "Preferences")
+    check_at(270, "Export GIF")
+    check_at(310, "Export Spritesheet")
+    check_at(350, "Export PNG Sequence")
+    check_at(390, "Export Timelapse")
+    check_at(430, "New Tilemap Layer")
+    check_at(470, "Export PNG")
+    check_at(482, "all closed")
+}
