@@ -1,0 +1,365 @@
+-- What the app remembers between runs (acms-app settings.rs tests), and the dock layouts as
+-- egui_dock JSON: the samples in tests/samples/settings are serde_json::to_value of Rust's
+-- layouts, pretty printed, the way session.json holds them.
+--
+-- Not ported yet: settings.rs's four file-command tests (Aseprite, Netpbm, CMG, timelapse).
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use std::string::{string_contains}
+use self::heap::{hp_len, hp_push}
+use self::table::{wt_new}
+use self::json::{js_parse, js_free, jw_reset, jw_node}
+use self::iofile::{io_read_file}
+use self::testkit::{testkit_temp_path}
+use self::document::{doc_history_limit}
+use self::editor::{ed_document, ed_document_count}
+use self::style::{THEME_DARK, THEME_LIGHT}
+use self::command::{params_new, params_with_int, params_with_float, params_with_text}
+use self::dock::{dock_new, dock_tabs1, dock_find_tab, df_index, dock_remove_tab, dock_all_tabs}
+use self::dock_json::{dock_to_json, dock_from_json}
+use self::layouts::{P_CANVAS, P_TOOLS, P_TOOL_OPTIONS, P_COLOUR, P_LAYERS, P_TIMELINE, P_PREVIEW, P_LOG, PANEL_NAMES, layout_default, layout_animation, layout_drawing}
+use self::settings::{settings_paths_in_dir, settings_load, settings_save_session, recent_count, recent_at, recent_clear}
+use self::appstate::{AppState, DLG_NONE, DLG_PREFERENCES, DLG_KEYMAP, KC_BIND, KC_UNBIND, KC_CLEAR, KC_RESET, KC_RESET_ALL, kc_kind, kc_command, kc_keys, log_len, log_at}
+use self::cmdfixture::{fixture_new, fixture_with_sprite, run, run_with, try_run, is_enabled, size_params, path_params, text_param, int_param}
+
+pilot mut dir_counter = 0
+
+-- TempDir::new: a new, empty folder.
+task temp_dir(name: word) -> word {
+    dir_counter = dir_counter + 1
+    pilot dir = testkit_temp_path("{name}-{dir_counter}")
+    fs::result_release(fs::mkdir_checked(dir))
+    give back dir
+}
+
+task write_file(path: word, text: word) -> void {
+    fs::write(path, text)
+}
+
+task read_text(path: word) -> word {
+    pilot b = io_read_file(path)
+    pilot t = b.to_word()
+    b.release()
+    give back t
+}
+
+-- A fixture whose files live in `dir`, loaded as at start.
+task fixture_in(dir: word) -> AppState {
+    pilot st = fixture_new()
+    layout_default()
+    settings_paths_in_dir(st, dir)
+    settings_load(st)
+    give back st
+}
+
+-- The dock as session.json writes it.
+task dock_text() -> word {
+    pilot out = ByteBuffer::new()
+    jw_reset()
+    pilot n = dock_to_json(PANEL_NAMES)
+    jw_node(out, n)
+    js_free(n)
+    pilot t = out.to_word()
+    out.release()
+    if process::env("SETTINGS_DUMP") != "" { fs::write(process::env("SETTINGS_DUMP"), t) }
+    give back t
+}
+
+task sample(name: word) -> word {
+    give back read_text("tests/samples/settings/{name}.json")
+}
+
+-- The panels in the dock, sorted by name, as one text.
+task panels() -> word {
+    pilot tabs = dock_all_tabs()
+    pilot mut names: List<word> = []
+    for each i in 0..tabs.length() { names.push(PANEL_NAMES[tabs[i]]) }
+    for each i in 1..names.length() {
+        pilot mut j = i
+        while j > 0 and names[j - 1] > names[j] {
+            pilot t = names[j]
+            names[j] = names[j - 1]
+            names[j - 1] = t
+            j = j - 1
+        }
+    }
+    pilot mut out = ""
+    for each i in 0..names.length() { out = out + names[i] + " " }
+    give back out
+}
+
+task recent_text(st: AppState) -> word {
+    pilot mut out = ""
+    for each i in 0..recent_count(st) { out = out + recent_at(st, i) + "|" }
+    give back out
+}
+
+-- ---------------------------------------------------------------------------------------
+-- The layouts as egui_dock writes them.
+
+task remove(tab: int) -> void {
+    pilot node = dock_find_tab(tab)
+    dock_remove_tab(node, df_index)
+}
+
+task layouts_are_written_like_egui_dock() -> void {
+    layout_default()
+    test_assert_word("default layout", sample("default"), dock_text())
+    layout_animation()
+    test_assert_word("animation layout", sample("animation"), dock_text())
+    layout_drawing()
+    test_assert_word("drawing layout", sample("drawing"), dock_text())
+
+    -- Taking the last tab of a leaf away takes the leaf away, and the tree closes up.
+    layout_default()
+    remove(P_TOOLS)
+    test_assert_word("no tools", sample("no-tools"), dock_text())
+    layout_default()
+    remove(P_COLOUR)
+    remove(P_LOG)
+    test_assert_word("no colour, no log", sample("no-colour-log"), dock_text())
+    layout_default()
+    remove(P_TOOL_OPTIONS)
+    remove(P_PREVIEW)
+    remove(P_CANVAS)
+    test_assert_word("no tool options, preview, canvas", sample("no-toolopts-preview-canvas"), dock_text())
+}
+
+task layouts_read_back() -> void {
+    pilot names: List<word> = ["default", "animation", "drawing", "no-tools", "no-colour-log", "no-toolopts-preview-canvas"]
+    for each i in 0..names.length() {
+        pilot text = sample(names[i])
+        pilot src = ByteBuffer::new()
+        src.write_word(text)
+        pilot root = js_parse(src, 0, src.length())
+        src.release()
+        layout_default()
+        test_assert("reads " + names[i], dock_from_json(root, PANEL_NAMES))
+        js_free(root)
+        test_assert_word("same again " + names[i], text, dock_text())
+    }
+    -- A panel this version does not know: the layout is not used.
+    layout_drawing()
+    pilot before = dock_text()
+    pilot src = ByteBuffer::new()
+    src.write_word("\{\"surfaces\": [\{\"Main\": \{\"nodes\": [\{\"Leaf\": \{\"tabs\": [\"Canvas\", \"Sketchbook\"]\}\}]\}\}]\}")
+    pilot root = js_parse(src, 0, src.length())
+    src.release()
+    test_assert("unknown panel refused", not dock_from_json(root, PANEL_NAMES))
+    js_free(root)
+    test_assert_word("tree kept", before, dock_text())
+}
+
+-- ---------------------------------------------------------------------------------------
+-- settings.rs tests.
+
+task preferences_are_set_checked_saved_and_read_back() -> void {
+    pilot dir = temp_dir("prefs")
+    pilot f = fixture_in(dir)
+    test_assert_int("default theme", THEME_DARK, f.theme)
+    test_assert("default scale", f.ui_scale == 1.0)
+    test_assert_int("default history", 256, f.history_mb)
+    test_assert_int("default autosave", 5, f.autosave_minutes)
+    test_assert_int("no log", 0, log_len())
+
+    run(f, "app.preferences")
+    test_assert_int("preferences dialog", DLG_PREFERENCES, f.dlg_kind)
+    test_assert_int("draft theme", THEME_DARK, f.dlg_a)
+    test_assert_int("draft history", 256, f.dlg_b)
+    test_assert_int("draft autosave", 5, f.dlg_c)
+    test_assert("draft scale", f.dlg_x == 1.0)
+    f.dlg_kind = DLG_NONE
+
+    pilot p = params_with_int(params_with_int(params_with_float(params_with_text(params_new(), "theme", "light"), "ui_scale", 1.5), "history_mb", 64), "autosave_minutes", 0)
+    run_with(f, "prefs.set", p)
+    test_assert_int("light", THEME_LIGHT, f.theme)
+    test_assert("scale 1.5", f.ui_scale == 1.5)
+    test_assert_int("history 64", 64, f.history_mb)
+    test_assert_int("autosave off", 0, f.autosave_minutes)
+    test_assert_word("preferences file", "\{\n  \"theme\": \"light\",\n  \"ui_scale\": 1.5,\n  \"history_mb\": 64,\n  \"autosave_minutes\": 0\n\}", read_text(dir + "/preferences.json"))
+    -- The next run starts with them.
+    pilot g = fixture_in(dir)
+    test_assert_int("next run light", THEME_LIGHT, g.theme)
+    test_assert("next run scale", g.ui_scale == 1.5)
+    test_assert_int("next run history", 64, g.history_mb)
+    test_assert_int("next run autosave", 0, g.autosave_minutes)
+
+    -- Values out of range are brought into it; one setting can be changed alone.
+    pilot q = params_with_int(params_with_int(params_with_float(params_new(), "ui_scale", 99.0), "history_mb", -5), "autosave_minutes", 100000)
+    run_with(g, "prefs.set", q)
+    test_assert("scale 2", g.ui_scale == 2.0)
+    test_assert_int("history 16", 16, g.history_mb)
+    test_assert_int("autosave 120", 120, g.autosave_minutes)
+    test_assert_int("still light", THEME_LIGHT, g.theme)
+    test_assert("pink refused", try_run(g, "prefs.set", text_param("theme", "pink")) < 0)
+
+    -- The theme shortcut is remembered too.
+    run(g, "view.toggle_theme")
+    test_assert_int("toggled theme remembered", THEME_DARK, fixture_in(dir).theme)
+}
+
+task a_broken_or_odd_preferences_file_means_defaults() -> void {
+    pilot dir = temp_dir("prefs-broken")
+    pilot path = dir + "/preferences.json"
+    write_file(path, "\{ not json")
+    pilot f = fixture_in(dir)
+    test_assert_int("defaults", THEME_DARK, f.theme)
+    test_assert_int("default history", 256, f.history_mb)
+    test_assert("says so", log_len() > 0 and string_contains(log_at(0), "using the defaults"))
+
+    -- A file from another version: what is known is used, what is odd is put right.
+    write_file(path, "\{ \"theme\": \"light\", \"ui_scale\": 50, \"later\": true \}")
+    pilot g = fixture_in(dir)
+    test_assert_int("light", THEME_LIGHT, g.theme)
+    test_assert("scale 2", g.ui_scale == 2.0)
+    test_assert_int("history default", 256, g.history_mb)
+    test_assert_int("no log", 0, log_len())
+}
+
+task the_undo_memory_reaches_open_and_new_sprites() -> void {
+    pilot f = fixture_with_sprite()
+    pilot mb = 1024 * 1024
+    test_assert_int("256 MB", 256, doc_history_limit(ed_document(f.ed)) / mb)
+    run_with(f, "prefs.set", int_param("history_mb", 32))
+    test_assert_int("32 MB", 32, doc_history_limit(ed_document(f.ed)) / mb)
+    run_with(f, "file.new", size_params(4, 4))
+    test_assert_int("new sprite 32 MB", 32, doc_history_limit(ed_document(f.ed)) / mb)
+    test_assert_int("two sprites", 2, ed_document_count(f.ed))
+}
+
+task recent_files_are_listed_newest_first_and_remembered() -> void {
+    pilot dir = temp_dir("recent")
+    pilot f = fixture_in(dir)
+    test_assert("clear needs files", not is_enabled(f, "file.clear_recent"))
+    for each i in 0..12 {
+        run_with(f, "file.new", size_params(4, 4))
+        run_with(f, "file.save_as", path_params(dir + "/sprite{i}.acms"))
+    }
+    -- The ten newest, newest first.
+    test_assert_int("ten", 10, recent_count(f))
+    test_assert_word("newest", dir + "/sprite11.acms", recent_at(f, 0))
+    test_assert_word("oldest kept", dir + "/sprite2.acms", recent_at(f, 9))
+
+    -- Opening one again moves it to the top; it is not listed twice.
+    pilot g = fixture_in(dir)
+    test_assert_int("ten again", 10, recent_count(g))
+    run_with(g, "file.open", path_params(dir + "/sprite5.acms"))
+    test_assert_word("moved up", dir + "/sprite5.acms", recent_at(g, 0))
+    pilot mut fives = 0
+    for each i in 0..recent_count(g) {
+        if recent_at(g, i) == dir + "/sprite5.acms" { fives = fives + 1 }
+    }
+    test_assert_int("listed once", 1, fives)
+    test_assert_int("still ten", 10, recent_count(g))
+    -- A file that could not be opened is not listed.
+    run_with(g, "file.open", path_params(dir + "/sprite99.acms"))
+    g.dlg_kind = DLG_NONE
+    test_assert_word("failed open not listed", dir + "/sprite5.acms", recent_at(g, 0))
+
+    pilot listed = recent_text(g)
+    test_assert_word("remembered", listed, recent_text(fixture_in(dir)))
+    pilot h = fixture_in(dir)
+    test_assert("clear enabled", is_enabled(h, "file.clear_recent"))
+    run(h, "file.clear_recent")
+    test_assert_int("cleared", 0, recent_count(h))
+    test_assert_int("cleared for good", 0, recent_count(fixture_in(dir)))
+}
+
+task layouts_are_chosen_saved_and_restored() -> void {
+    pilot dir = temp_dir("layout")
+    pilot f = fixture_in(dir)
+    pilot default = panels()
+    pilot ids: List<word> = ["view.layout_animation", "view.layout_drawing"]
+    for each i in 0..ids.length() {
+        pilot generation = f.layout_generation
+        run(f, ids[i])
+        test_assert("new generation " + ids[i], f.layout_generation != generation)
+        test_assert("canvas " + ids[i], dock_find_tab(P_CANVAS) >= 0)
+        test_assert("tools " + ids[i], dock_find_tab(P_TOOLS) >= 0)
+        test_assert("layers " + ids[i], dock_find_tab(P_LAYERS) >= 0)
+    }
+    -- The drawing layout leaves the animation panels out.
+    test_assert("no timeline", dock_find_tab(P_TIMELINE) < 0)
+    pilot drawing = panels()
+    test_assert("drawing differs", drawing != default)
+
+    -- The next run starts with the layout that was chosen.
+    fixture_in(dir)
+    test_assert_word("next run drawing", drawing, panels())
+
+    pilot g = fixture_in(dir)
+    run(g, "view.reset_layout")
+    test_assert_word("reset", default, panels())
+    fixture_in(dir)
+    test_assert_word("next run default", default, panels())
+
+    -- A panel the user closed stays closed next time.
+    pilot h = fixture_in(dir)
+    remove(P_LOG)
+    settings_save_session(h)
+    fixture_in(dir)
+    test_assert("log stays closed", dock_find_tab(P_LOG) < 0)
+    test_assert_int("one panel fewer", dock_all_tabs().length() + 1, 12)
+}
+
+task a_layout_without_a_canvas_is_not_used() -> void {
+    pilot dir = temp_dir("layout-bad")
+    pilot f = fixture_in(dir)
+    dock_new(dock_tabs1(P_LOG))
+    recent_clear(f)
+    hp_push(f.recent, wt_new("kept.acms"))
+    settings_save_session(f)
+    pilot g = fixture_in(dir)
+    test_assert("canvas back", dock_find_tab(P_CANVAS) >= 0)
+    -- The rest of the file is still used.
+    test_assert_word("recent kept", "kept.acms|", recent_text(g))
+
+    write_file(dir + "/session.json", "[1, 2")
+    fixture_in(dir)
+    test_assert("starting fresh", log_len() > 0 and string_contains(log_at(0), "starting fresh"))
+    test_assert("canvas there", dock_find_tab(P_CANVAS) >= 0)
+}
+
+task without_a_place_for_them_nothing_is_written() -> void {
+    pilot f = fixture_with_sprite()
+    run_with(f, "prefs.set", text_param("theme", "light"))
+    run(f, "view.layout_drawing")
+    run(f, "view.toggle_theme")
+    test_assert_int("no log", 0, log_len())
+}
+
+task keymap_commands_ask_the_app_for_the_change() -> void {
+    pilot f = fixture_new()
+    run(f, "keymap.edit")
+    test_assert_int("keymap dialog", DLG_KEYMAP, f.dlg_kind)
+    test_assert("not capturing", not f.dlg_p)
+    f.dlg_kind = DLG_NONE
+
+    run_with(f, "keymap.bind", params_with_text(params_with_text(params_new(), "command", "layer.new"), "keys", "Ctrl+J"))
+    run_with(f, "keymap.unbind", text_param("keys", "Ctrl+G"))
+    run_with(f, "keymap.clear", text_param("command", "edit.undo"))
+    run_with(f, "keymap.reset", text_param("command", "edit.undo"))
+    run(f, "keymap.reset")
+    test_assert_int("five changes", 5, kc_kind.length())
+    test_assert("bind", kc_kind[0] == KC_BIND and kc_command[0] == "layer.new" and kc_keys[0] == "Ctrl+J")
+    test_assert("unbind", kc_kind[1] == KC_UNBIND and kc_keys[1] == "Ctrl+G")
+    test_assert("clear", kc_kind[2] == KC_CLEAR and kc_command[2] == "edit.undo")
+    test_assert("reset one", kc_kind[3] == KC_RESET and kc_command[3] == "edit.undo")
+    test_assert("reset all", kc_kind[4] == KC_RESET_ALL)
+    test_assert("Hyper refused", try_run(f, "keymap.bind", params_with_text(params_with_text(params_new(), "command", "layer.new"), "keys", "Hyper+J")) < 0)
+    test_assert("empty keys refused", try_run(f, "keymap.unbind", text_param("keys", "")) < 0)
+    test_assert_int("still five", 5, kc_kind.length())
+}
+
+task main() {
+    layouts_are_written_like_egui_dock()
+    layouts_read_back()
+    preferences_are_set_checked_saved_and_read_back()
+    a_broken_or_odd_preferences_file_means_defaults()
+    the_undo_memory_reaches_open_and_new_sprites()
+    recent_files_are_listed_newest_first_and_remembered()
+    layouts_are_chosen_saved_and_restored()
+    a_layout_without_a_canvas_is_not_used()
+    without_a_place_for_them_nothing_is_written()
+    keymap_commands_ask_the_app_for_the_change()
+    say "10 settings tests"
+}

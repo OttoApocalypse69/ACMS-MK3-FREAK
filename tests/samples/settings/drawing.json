@@ -1,0 +1,306 @@
+{
+  "focused_surface": null,
+  "surfaces": [
+    {
+      "Main": {
+        "collapsed": false,
+        "collapsed_leaf_count": 0,
+        "focused_node": 8,
+        "nodes": [
+          {
+            "Horizontal": {
+              "collapsed_leaf_count": 0,
+              "fraction": 0.800000011920929,
+              "fully_collapsed": false,
+              "rect": {
+                "max": {
+                  "x": null,
+                  "y": null
+                },
+                "min": {
+                  "x": null,
+                  "y": null
+                }
+              }
+            }
+          },
+          {
+            "Horizontal": {
+              "collapsed_leaf_count": 0,
+              "fraction": 0.15000000596046448,
+              "fully_collapsed": false,
+              "rect": {
+                "max": {
+                  "x": null,
+                  "y": null
+                },
+                "min": {
+                  "x": null,
+                  "y": null
+                }
+              }
+            }
+          },
+          {
+            "Vertical": {
+              "collapsed_leaf_count": 0,
+              "fraction": 0.5,
+              "fully_collapsed": false,
+              "rect": {
+                "max": {
+                  "x": null,
+                  "y": null
+                },
+                "min": {
+                  "x": null,
+                  "y": null
+                }
+              }
+            }
+          },
+          {
+            "Vertical": {
+              "collapsed_leaf_count": 0,
+              "fraction": 0.699999988079071,
+              "fully_collapsed": false,
+              "rect": {
+                "max": {
+                  "x": null,
+                  "y": null
+                },
+                "min": {
+                  "x": null,
+                  "y": null
+                }
+              }
+            }
+          },
+          {
+            "Leaf": {
+              "active": 0,
+              "collapsed": false,
+              "rect": {
+                "max": {
+                  "x": null,
+                  "y": null
+                },
+                "min": {
+                  "x": null,
+                  "y": null
+                }
+              },
+              "scroll": 0.0,
+              "tab_bar_hidden": false,
+              "tabs": [
+                "Canvas"
+              ],
+              "viewport": {
+                "max": {
+                  "x": null,
+                  "y": null
+                },
+                "min": {
+                  "x": null,
+                  "y": null
+                }
+              }
+            }
+          },
+          {
+            "Leaf": {
+              "active": 0,
+              "collapsed": false,
+              "rect": {
+                "max": {
+                  "x": null,
+                  "y": null
+                },
+                "min": {
+                  "x": null,
+                  "y": null
+                }
+              },
+              "scroll": 0.0,
+              "tab_bar_hidden": false,
+              "tabs": [
+                "Colour"
+              ],
+              "viewport": {
+                "max": {
+                  "x": null,
+                  "y": null
+                },
+                "min": {
+                  "x": null,
+                  "y": null
+                }
+              }
+            }
+          },
+          {
+            "Vertical": {
+              "collapsed_leaf_count": 0,
+              "fraction": 0.4000000059604645,
+              "fully_collapsed": false,
+              "rect": {
+                "max": {
+                  "x": null,
+                  "y": null
+                },
+                "min": {
+                  "x": null,
+                  "y": null
+                }
+              }
+            }
+          },
+          {
+            "Leaf": {
+              "active": 0,
+              "collapsed": false,
+              "rect": {
+                "max": {
+                  "x": null,
+                  "y": null
+                },
+                "min": {
+                  "x": null,
+                  "y": null
+                }
+              },
+              "scroll": 0.0,
+              "tab_bar_hidden": false,
+              "tabs": [
+                "Tools"
+              ],
+              "viewport": {
+                "max": {
+                  "x": null,
+                  "y": null
+                },
+                "min": {
+                  "x": null,
+                  "y": null
+                }
+              }
+            }
+          },
+          {
+            "Leaf": {
+              "active": 0,
+              "collapsed": false,
+              "rect": {
+                "max": {
+                  "x": null,
+                  "y": null
+                },
+                "min": {
+                  "x": null,
+                  "y": null
+                }
+              },
+              "scroll": 0.0,
+              "tab_bar_hidden": false,
+              "tabs": [
+                "ToolOptions"
+              ],
+              "viewport": {
+                "max": {
+                  "x": null,
+                  "y": null
+                },
+                "min": {
+                  "x": null,
+                  "y": null
+                }
+              }
+            }
+          },
+          "Empty",
+          "Empty",
+          "Empty",
+          "Empty",
+          {
+            "Leaf": {
+              "active": 0,
+              "collapsed": false,
+              "rect": {
+                "max": {
+                  "x": null,
+                  "y": null
+                },
+                "min": {
+                  "x": null,
+                  "y": null
+                }
+              },
+              "scroll": 0.0,
+              "tab_bar_hidden": false,
+              "tabs": [
+                "Palette"
+              ],
+              "viewport": {
+                "max": {
+                  "x": null,
+                  "y": null
+                },
+                "min": {
+                  "x": null,
+                  "y": null
+                }
+              }
+            }
+          },
+          {
+            "Leaf": {
+              "active": 0,
+              "collapsed": false,
+              "rect": {
+                "max": {
+                  "x": null,
+                  "y": null
+                },
+                "min": {
+                  "x": null,
+                  "y": null
+                }
+              },
+              "scroll": 0.0,
+              "tab_bar_hidden": false,
+              "tabs": [
+                "Layers",
+                "History"
+              ],
+              "viewport": {
+                "max": {
+                  "x": null,
+                  "y": null
+                },
+                "min": {
+                  "x": null,
+                  "y": null
+                }
+              }
+            }
+          },
+          "Empty",
+          "Empty",
+          "Empty",
+          "Empty",
+          "Empty",
+          "Empty",
+          "Empty",
+          "Empty",
+          "Empty",
+          "Empty",
+          "Empty",
+          "Empty",
+          "Empty",
+          "Empty",
+          "Empty",
+          "Empty"
+        ]
+      }
+    }
+  ]
+}
