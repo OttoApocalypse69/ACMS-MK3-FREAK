@@ -7,6 +7,14 @@
 --   is the Rust frame), p190 Generate Ramp, p230 Preferences, p270 Export GIF, p310 Export
 --   Spritesheet, p350 Export PNG Sequence, p390 after Export Timelapse (nothing to replay
 --   yet: no dialog), p430 New Tilemap Layer's tile size, p470 Export PNG, p482 all closed.
+-- Then the dialogs are used:
+--   p525 New Tag's colour button clicked: the picker popup's sizing pass, p526 shown,
+--   p545 a click on the hue slider (p545/soft8.png is the Rust frame), p562 Escape closes
+--   the picker only, p590 Create: the tag is in the timeline in its new colour,
+--   p625/p626/p645 Canvas Size's anchor combo opened, p646 "center" picked, p690 width 96
+--   typed and Resize clicked: the canvas grows on both sides,
+--   p735/p736/p746 Preferences' theme combo opened and Light picked, p756 OK: the light
+--   theme from the next pass, p770 the whole screen light (p770/soft8.png).
 use std::test::{test_assert, test_assert_int}
 use self::atlas::{TF_TWO_COVERAGE, at_new}
 use self::font::{fn_forget_allocations}
@@ -18,7 +26,7 @@ use self::commands::{cmd_run0}
 use self::shapecmp::{sc_compare, sc_paint, sc_bad, sc_rust_count}
 use self::inputscript::{script_load, script_queue, sc_errors, sc_run}
 
-pilot SCRIPT = "10 run sprite.canvas_size; 40 key Escape 1; 41 key Escape 0; 50 run sprite.size; 80 key Escape 1; 81 key Escape 0; 90 run frame.set_duration; 120 key Escape 1; 121 key Escape 0; 130 run tag.new; 160 key Escape 1; 161 key Escape 0; 170 run palette.generate_ramp; 200 key Escape 1; 201 key Escape 0; 210 run app.preferences; 240 key Escape 1; 241 key Escape 0; 250 run file.export_gif; 280 key Escape 1; 281 key Escape 0; 290 run file.export_sheet; 320 key Escape 1; 321 key Escape 0; 330 run file.export_sequence; 360 key Escape 1; 361 key Escape 0; 370 run file.export_timelapse; 400 key Escape 1; 401 key Escape 0; 410 run layer.new_tilemap; 440 key Escape 1; 441 key Escape 0; 450 run file.export_png; 480 key Escape 1; 481 key Escape 0"
+pilot SCRIPT = "10 run sprite.canvas_size; 40 key Escape 1; 41 key Escape 0; 50 run sprite.size; 80 key Escape 1; 81 key Escape 0; 90 run frame.set_duration; 120 key Escape 1; 121 key Escape 0; 130 run tag.new; 160 key Escape 1; 161 key Escape 0; 170 run palette.generate_ramp; 200 key Escape 1; 201 key Escape 0; 210 run app.preferences; 240 key Escape 1; 241 key Escape 0; 250 run file.export_gif; 280 key Escape 1; 281 key Escape 0; 290 run file.export_sheet; 320 key Escape 1; 321 key Escape 0; 330 run file.export_sequence; 360 key Escape 1; 361 key Escape 0; 370 run file.export_timelapse; 400 key Escape 1; 401 key Escape 0; 410 run layer.new_tilemap; 440 key Escape 1; 441 key Escape 0; 450 run file.export_png; 480 key Escape 1; 481 key Escape 0; 500 run tag.new; 520 move 575 448; 522 press 0; 524 release 0; 540 move 650 403; 542 press 0; 544 release 0; 560 key Escape 1; 561 key Escape 0; 570 move 520 492; 572 press 0; 574 release 0; 600 run sprite.canvas_size; 620 move 665 430; 622 press 0; 624 release 0; 640 move 655 610; 642 press 0; 644 release 0; 650 move 643 358; 652 press 0; 654 release 0; 658 text 96; 660 key Enter 1; 661 key Enter 0; 670 move 520 474; 672 press 0; 674 release 0; 700 key Escape 1; 701 key Escape 0; 702 key Escape 1; 703 key Escape 0; 710 run app.preferences; 730 move 642 340; 732 press 0; 734 release 0; 740 move 627 413; 742 press 0; 744 release 0; 750 move 509 492; 752 press 0; 754 release 0"
 pilot DIR = "tests/samples/screens/dialogs/"
 
 pilot mut pass = 0
@@ -63,4 +71,25 @@ task main() {
     check_at(430, "New Tilemap Layer")
     check_at(470, "Export PNG")
     check_at(482, "all closed")
+    check_at(525, "colour picker sizing pass")
+    check_at(526, "colour picker shown")
+    check_at(545, "hue picked")
+    pilot picker = sc_paint(DIR + "p545/soft8.png")
+    say "p545 pixels like Rust: {picker} of 1024000"
+    test_assert("p545: at least 99.9% of the Rust frame", picker * 1000 >= 1280 * 800 * 999)
+    check_at(562, "Escape closes the picker only")
+    check_at(590, "tag created in its colour")
+    check_at(625, "anchor combo sizing pass")
+    check_at(626, "anchor combo fades in")
+    check_at(645, "anchor combo shown")
+    check_at(646, "center picked")
+    check_at(690, "canvas resized around the centre")
+    check_at(735, "theme combo sizing pass")
+    check_at(736, "theme combo fades in")
+    check_at(746, "Light picked")
+    check_at(756, "OK: the light theme")
+    check_at(770, "light theme shown")
+    pilot light = sc_paint(DIR + "p770/soft8.png")
+    say "p770 pixels like Rust: {light} of 1024000"
+    test_assert("p770: at least 99.9% of the Rust frame", light * 1000 >= 1280 * 800 * 999)
 }
