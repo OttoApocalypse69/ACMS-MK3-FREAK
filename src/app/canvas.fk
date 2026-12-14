@@ -24,7 +24,7 @@ use self::style::{tokens, WHITE}
 use self::context::{SENSE_CLICK, SENSE_DRAG, in_ppp, in_dx, in_dy, SENSE_FOCUSABLE}
 use self::shapes::{SK_OUTSIDE, SK_INSIDE}
 use self::ui::{Ui, Response, ui_horizontal_wrapped_begin, ui_scope_end, ui_style_mut, ui_add_space, ui_available_rect_before_wrap, ui_allocate_rect, painter_with_clip, painter_rect_filled, painter_rect_stroke, painter_image, painter_hline, painter_vline}
-use self::widgets::{wt, button_new, button_small, button_ui}
+use self::widgets::{wt, button_new, button_small, button_ui, selectable_label}
 use self::containers::{frame_new, frame_inner_margin, frame_begin, frame_end}
 use self::textures::{tx_load, tx_set}
 use self::ecolor::{color32_from_rgba_unmultiplied}
@@ -33,7 +33,6 @@ use self::commands::{cmd_run, cmd_run0}
 use self::command::{params_new, params_free, params_with_float}
 use self::input::{ie_kind, ie_a, ie_b, ie_c, ie_d, EV_WHEEL, EV_BUTTON, EV_MOVED, WHEEL_LINE, WHEEL_PAGE, WHEEL_POINT, ps_has_latest, ps_latest_x, ps_latest_y, ps_button_down, ps_any_down, is_mods, MOD_SHIFT, MOD_COMMAND, MOD_ALT, key_is_down, key_pressed, KEY_SPACE, KEY_ESCAPE}
 use self::tool::{PointerEvent, pointer_event_with, BUTTON_PRIMARY, BUTTON_SECONDARY, CURSOR_BRUSH}
-use self::panels::{selectable_label}
 
 -- Side of one checkerboard square, in screen pixels.
 pilot CHECKER_SIZE = 8.0

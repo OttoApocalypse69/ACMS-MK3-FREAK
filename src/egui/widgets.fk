@@ -745,3 +745,10 @@ task ui_separator(u: Ui) -> Response {
     }
     give back resp
 }
+
+-- Ui::selectable_label (Button::selectable): framed when selected or hovered.
+task selectable_label(u: Ui, selected: bool, text: word) -> Response {
+    pilot b = button_frame(button_selected(button_new(rich(text)), selected), true)
+    b.frame_when_inactive = selected
+    give back button_ui(u, b)
+}
