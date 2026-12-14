@@ -14,7 +14,7 @@ use self::emath::{ERect, ALIGN_MIN, ALIGN_MAX, rect, rect_from_min_size, width, 
 use self::style::{Style, WV, TS_MONOSPACE, TS_BODY, TRANSPARENT, style_wv, text_edit_bg_color}
 use self::context::{id_with, mem_find, mem_get_or_insert, md_d, in_ppp, in_time, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, SENSE_FOCUSABLE, fo_has, fo_id, has_focus, request_focus, surrender_focus, set_focus_lock_filter, filter_matches, sn_has_dragged, sn_dragged}
 use self::input::{ie_kind, ie_a, ie_b, ie_c, ie_text, EV_KEY, EV_TEXT, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_COMMAND, KEY_TAB, KEY_ENTER, KEY_BACKSPACE, KEY_DELETE, KEY_H, KEY_K, KEY_U, KEY_W, KEY_Y, KEY_Z, is_mods, is_focused, ps_any_pressed}
-use self::text_select::{cc, cc_index, cc_prefer, cc_add, cr_primary, cr_secondary, cr_has_hpos, cr_hpos, cr_one, cr_min, cr_max, cr_is_empty, cr_clamp, cr_on_key_press, g_end, cursor_from_pos, pos_from_cursor, pc_x, cursor_begin_of_paragraph, cursor_end_of_paragraph, ccursor_previous_word, ccursor_next_word, select_word_at, select_line_at, tb_insert, tb_delete, tb_text, cursor_rect, paint_text_selection}
+use self::text_select::{char_count, cr_two, cc, cc_index, cc_prefer, cc_add, cr_primary, cr_secondary, cr_has_hpos, cr_hpos, cr_one, cr_min, cr_max, cr_is_empty, cr_clamp, cr_on_key_press, g_end, cursor_from_pos, pos_from_cursor, pc_x, cursor_begin_of_paragraph, cursor_end_of_paragraph, ccursor_previous_word, ccursor_next_word, select_word_at, select_line_at, tb_insert, tb_delete, tb_text, cursor_rect, paint_text_selection}
 use self::shapes::{SK_INSIDE}
 use self::text::{ELLIPSIS, NO_ROW_LIMIT, job_wrap, job_new, job_section, section_format, job_layout_options, layout_job, gl_get, L_RECT}
 use self::ui::{Ui, Response, Painter, ui_available_size, au_w, au_h, ui_allocate_space, ui_interact, ui_next_auto_id, ui_make_persistent_id, ui_is_rect_visible, response_state, painter_rect_at, painter_line_segment, painter_galley, painter_with_clip, galley_w, galley_h}
@@ -38,11 +38,14 @@ shape TextEdit {
     id_salt: int
     min_w: num
     min_h: num
+    -- TextEdit::id: an explicit widget id (no auto id used).
+    has_id: bool
+    explicit_id: int
 }
 
 -- TextEdit::multiline (desired_width -1 = the style's text_edit_width, font -1 = default).
 task te_multiline(text: word) -> TextEdit {
-    give back TextEdit { text: text, multiline: true, desired_width: -1.0, desired_rows: 4, font: -1, text_color: -1, clip_text: false, margin_x: 4.0, margin_y: 2.0, interactive: true, align_x: ALIGN_MIN, align_y: ALIGN_MIN, bg: -1, has_id_salt: false, id_salt: 0, min_w: 0.0, min_h: 0.0 }
+    give back TextEdit { text: text, multiline: true, desired_width: -1.0, desired_rows: 4, font: -1, text_color: -1, clip_text: false, margin_x: 4.0, margin_y: 2.0, interactive: true, align_x: ALIGN_MIN, align_y: ALIGN_MIN, bg: -1, has_id_salt: false, id_salt: 0, min_w: 0.0, min_h: 0.0, has_id: false, explicit_id: 0 }
 }
 
 task te_singleline(text: word) -> TextEdit {
@@ -67,6 +70,20 @@ task te_id_salt(te: TextEdit, salt: int) -> TextEdit {
     te.has_id_salt = true
     te.id_salt = salt
     give back te
+}
+
+task te_id(te: TextEdit, id: int) -> TextEdit {
+    te.has_id = true
+    te.explicit_id = id
+    give back te
+}
+
+-- drag_value.rs select_all_text: the edit's state gets a selection of all of `text`.
+task te_select_all(id: int, text: word) -> void {
+    ts_load(id)
+    cr_two(0, cc(char_count(text), false))
+    ts_has_range = true
+    ts_store(id)
 }
 
 task te_interactive(te: TextEdit, v: bool) -> TextEdit {
@@ -611,12 +628,16 @@ task te_show(u: Ui, te: TextEdit) -> Response {
     pilot rows = emax(te.desired_rows.to_num(), 1.0)
     pilot min_inner_height = fmul(rows, line_height)
     pilot mut id = 0
-    if te.has_id_salt {
-        id = ui_make_persistent_id(u, te.id_salt)
+    if te.has_id {
+        id = te.explicit_id
     } else {
-        id = ui_next_auto_id(u)
-        -- skip_ahead_auto_ids(1).
-        u.next_auto = u.next_auto.wrapping_add(1)
+        if te.has_id_salt {
+            id = ui_make_persistent_id(u, te.id_salt)
+        } else {
+            id = ui_next_auto_id(u)
+            -- skip_ahead_auto_ids(1).
+            u.next_auto = u.next_auto.wrapping_add(1)
+        }
     }
     pilot mut sense = SENSE_HOVER
     if te.interactive { sense = SENSE_CLICK | SENSE_DRAG | SENSE_FOCUSABLE }
