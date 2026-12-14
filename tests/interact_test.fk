@@ -33,6 +33,15 @@
 --   p270: the popup fully shown; p270/soft8.png is the Rust frame,
 --   p282: the pointer on "Horizontal",
 --   p286: "Horizontal" clicked: the popup closes and the symmetry is horizontal.
+--   p305: File clicked in the menu bar: the menu's sizing pass,
+--   p306: the File menu shown (menus don't fade in),
+--   p330: still open; p330/soft8.png is the Rust frame,
+--   p341: the pointer on "Open Recent": its submenu's sizing pass,
+--   p342: the submenu fading in to the right ("No recent files", disabled),
+--   p360: the submenu shown; p360/soft8.png is the Rust frame,
+--   p382: the pointer on the next item down: the submenu closes,
+--   p405: a click on the empty menu bar (the menu closes after this pass is drawn),
+--   p406: the File menu closed.
 use std::test::{test_assert, test_assert_int}
 use self::atlas::{TF_TWO_COVERAGE, at_new}
 use self::font::{fn_forget_allocations}
@@ -47,7 +56,7 @@ use self::image::{img_get}
 use self::png::{png_decode}
 use self::iofile::{io_read_file}
 
-pilot SCRIPT = "12 move 40 109; 16 press 0; 18 release 0; 24 move 345 603; 26 press 0; 28 release 0; 34 move 20 86; 36 press 0; 38 release 0; 40 move 400 150; 42 press 0; 44 move 500 200; 46 move 600 300; 48 release 0; 52 wheel line 0 1; 58 press 2; 60 move 620 340; 62 release 2; 70 move 40 132; 124 move 1025 678; 166 press 0; 168 release 0; 176 move 1022 593; 178 press 0; 180 release 0; 200 move 1180 89; 202 press 0; 204 release 0; 208 mods 10; 208 key A 1; 209 key A 0; 210 mods 0; 212 text ff0000; 214 key Enter 1; 215 key Enter 0; 220 move 1110 122; 222 press 0; 224 release 0; 228 text 128; 230 key Enter 1; 231 key Enter 0; 240 move 1040 628; 242 press 0; 244 release 0; 280 move 1040 484; 282 press 0; 284 release 0"
+pilot SCRIPT = "12 move 40 109; 16 press 0; 18 release 0; 24 move 345 603; 26 press 0; 28 release 0; 34 move 20 86; 36 press 0; 38 release 0; 40 move 400 150; 42 press 0; 44 move 500 200; 46 move 600 300; 48 release 0; 52 wheel line 0 1; 58 press 2; 60 move 620 340; 62 release 2; 70 move 40 132; 124 move 1025 678; 166 press 0; 168 release 0; 176 move 1022 593; 178 press 0; 180 release 0; 200 move 1180 89; 202 press 0; 204 release 0; 208 mods 10; 208 key A 1; 209 key A 0; 210 mods 0; 212 text ff0000; 214 key Enter 1; 215 key Enter 0; 220 move 1110 122; 222 press 0; 224 release 0; 228 text 128; 230 key Enter 1; 231 key Enter 0; 240 move 1040 628; 242 press 0; 244 release 0; 280 move 1040 484; 282 press 0; 284 release 0; 300 move 20 16; 302 press 0; 304 release 0; 340 move 100 125; 380 move 100 160; 400 move 600 16; 402 press 0; 404 release 0"
 pilot DIR = "tests/samples/screens/interact/"
 
 pilot mut pass = 0
@@ -126,4 +135,19 @@ task main() {
     test_assert("p270: at least 99.9% of the Rust frame", popup * 1000 >= 1280 * 800 * 999)
     check_at(282, "combo item hovered")
     check_at(286, "combo item picked")
+    check_at(305, "File menu sizing pass")
+    check_at(306, "File menu shown")
+    check_at(330, "File menu still open")
+    pilot menu = sc_paint(DIR + "p330/soft8.png")
+    say "p330 pixels like Rust: {menu} of 1024000"
+    test_assert("p330: at least 99.9% of the Rust frame", menu * 1000 >= 1280 * 800 * 999)
+    check_at(341, "submenu sizing pass")
+    check_at(342, "submenu fades in")
+    check_at(360, "submenu shown")
+    pilot submenu = sc_paint(DIR + "p360/soft8.png")
+    say "p360 pixels like Rust: {submenu} of 1024000"
+    test_assert("p360: at least 99.9% of the Rust frame", submenu * 1000 >= 1280 * 800 * 999)
+    check_at(382, "submenu closed by hovering another item")
+    check_at(405, "click outside the menu")
+    check_at(406, "File menu closed")
 }
