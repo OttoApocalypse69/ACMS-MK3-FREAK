@@ -41,7 +41,9 @@
 --   p360: the submenu shown; p360/soft8.png is the Rust frame,
 --   p382: the pointer on the next item down: the submenu closes,
 --   p405: a click on the empty menu bar (the menu closes after this pass is drawn),
---   p406: the File menu closed.
+--   p406: the File menu closed,
+--   p423: X pressed: the keymap runs color.swap,
+--   p434: Alt+N pressed: frame.new (a third frame).
 use std::test::{test_assert, test_assert_int}
 use self::atlas::{TF_TWO_COVERAGE, at_new}
 use self::font::{fn_forget_allocations}
@@ -56,7 +58,7 @@ use self::image::{img_get}
 use self::png::{png_decode}
 use self::iofile::{io_read_file}
 
-pilot SCRIPT = "12 move 40 109; 16 press 0; 18 release 0; 24 move 345 603; 26 press 0; 28 release 0; 34 move 20 86; 36 press 0; 38 release 0; 40 move 400 150; 42 press 0; 44 move 500 200; 46 move 600 300; 48 release 0; 52 wheel line 0 1; 58 press 2; 60 move 620 340; 62 release 2; 70 move 40 132; 124 move 1025 678; 166 press 0; 168 release 0; 176 move 1022 593; 178 press 0; 180 release 0; 200 move 1180 89; 202 press 0; 204 release 0; 208 mods 10; 208 key A 1; 209 key A 0; 210 mods 0; 212 text ff0000; 214 key Enter 1; 215 key Enter 0; 220 move 1110 122; 222 press 0; 224 release 0; 228 text 128; 230 key Enter 1; 231 key Enter 0; 240 move 1040 628; 242 press 0; 244 release 0; 280 move 1040 484; 282 press 0; 284 release 0; 300 move 20 16; 302 press 0; 304 release 0; 340 move 100 125; 380 move 100 160; 400 move 600 16; 402 press 0; 404 release 0"
+pilot SCRIPT = "12 move 40 109; 16 press 0; 18 release 0; 24 move 345 603; 26 press 0; 28 release 0; 34 move 20 86; 36 press 0; 38 release 0; 40 move 400 150; 42 press 0; 44 move 500 200; 46 move 600 300; 48 release 0; 52 wheel line 0 1; 58 press 2; 60 move 620 340; 62 release 2; 70 move 40 132; 124 move 1025 678; 166 press 0; 168 release 0; 176 move 1022 593; 178 press 0; 180 release 0; 200 move 1180 89; 202 press 0; 204 release 0; 208 mods 10; 208 key A 1; 209 key A 0; 210 mods 0; 212 text ff0000; 214 key Enter 1; 215 key Enter 0; 220 move 1110 122; 222 press 0; 224 release 0; 228 text 128; 230 key Enter 1; 231 key Enter 0; 240 move 1040 628; 242 press 0; 244 release 0; 280 move 1040 484; 282 press 0; 284 release 0; 300 move 20 16; 302 press 0; 304 release 0; 340 move 100 125; 380 move 100 160; 400 move 600 16; 402 press 0; 404 release 0; 420 key X 1; 421 key X 0; 430 mods 1; 430 key N 1; 431 key N 0; 432 mods 0"
 pilot DIR = "tests/samples/screens/interact/"
 
 pilot mut pass = 0
@@ -150,4 +152,6 @@ task main() {
     check_at(382, "submenu closed by hovering another item")
     check_at(405, "click outside the menu")
     check_at(406, "File menu closed")
+    check_at(423, "X swaps the colours")
+    check_at(434, "Alt+N adds a frame")
 }
