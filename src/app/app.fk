@@ -26,7 +26,7 @@ use self::color_picker::{show_color_at}
 use self::context::{SENSE_HOVER}
 use self::containers::{panel_top, panel_bottom, panel_begin, panel_end, central_begin, central_end, frame_new, frame_fill}
 use self::menus::{menus_show}
-use self::keymap::{km_triggered, km_command}
+use self::keymap::{km_triggered, km_command, km_args}
 use self::text_edit::{text_edit_focused}
 use self::dock::{SPLIT_LEFT, SPLIT_RIGHT, SPLIT_BELOW, ds_a, ds_b, dock_new, dock_split, dock_tabs1, dock_tabs2, dock_tabs4, dock_tab_info, dock_tab_body_override, acms_dock_style, dock_begin, dock_next, dock_tab, dock_tab_ui, dock_leaf_end, dock_end}
 use self::appstate::{AppState, DLG_NONE, app_state_new, st_open_document, st_document_title, st_title_of}
@@ -209,7 +209,13 @@ task app_frame_at(w: num, h: num, time: num) -> void {
     -- A dialog is modal: shortcuts wait until it is closed.
     if app_flags.dlg_kind == DLG_NONE {
         pilot b = km_triggered(text_edit_focused())
-        if b >= 0 { cmd_run0(app_reg, app_flags, km_command(b)) }
+        if b >= 0 {
+            if km_args(b) == 0 {
+                cmd_run0(app_reg, app_flags, km_command(b))
+            } else {
+                cmd_run(app_reg, app_flags, km_command(b), km_args(b))
+            }
+        }
     }
     pilot top = panel_begin(root, panel_top("menu_bar"))
     menus_show(top.content, app_reg, app_flags)
