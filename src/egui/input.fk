@@ -774,10 +774,30 @@ task input_begin_pass(time: num, dt: num, viewport_h: num) -> void {
 }
 
 
--- InputState::count_and_consume_key with Modifiers::NONE (matches_logically: no Ctrl or
--- Command; Shift and Alt don't matter): how many presses of the key this pass had, and
--- they are gone from this pass's events.
+-- Modifiers::matches_logically: the pattern's Shift and Alt must be held (extra ones don't
+-- matter); Ctrl/Command as cmd_ctrl_matches (off the Mac).
+task mods_match_logically(held: int, pattern: int) -> bool {
+    if (pattern & MOD_ALT) != 0 and (held & MOD_ALT) == 0 { give back false }
+    if (pattern & MOD_SHIFT) != 0 and (held & MOD_SHIFT) == 0 { give back false }
+    if (pattern & (MOD_CTRL | MOD_COMMAND)) == 0 { give back (held & (MOD_CTRL | MOD_COMMAND)) == 0 }
+    if (pattern & MOD_CTRL) != 0 and (held & MOD_CTRL) == 0 { give back false }
+    if (pattern & MOD_COMMAND) != 0 and (held & MOD_COMMAND) == 0 { give back false }
+    give back true
+}
+
+-- InputState::count_and_consume_key with Modifiers::NONE.
 task consume_key_plain(key: int) -> int {
+    give back count_and_consume_key(0, key)
+}
+
+-- InputState::consume_shortcut.
+task consume_shortcut(mods: int, key: int) -> bool {
+    give back count_and_consume_key(mods, key) > 0
+}
+
+-- InputState::count_and_consume_key: how many presses of the key with these modifiers
+-- (matches_logically) this pass had; they are gone from this pass's events.
+task count_and_consume_key(mods: int, key: int) -> int {
     pilot mut count = 0
     pilot mut k_kind: List<int> = []
     pilot mut k_a: List<num> = []
@@ -787,7 +807,7 @@ task consume_key_plain(key: int) -> int {
     pilot mut k_text: List<word> = []
     for each i in 0..ie_kind.length() {
         pilot m = ie_c[i].to_int()
-        pilot hit = ie_kind[i] == EV_KEY and ie_a[i].to_int() == key and ie_b[i] > 0.5 and (m & (MOD_CTRL | MOD_COMMAND)) == 0
+        pilot hit = ie_kind[i] == EV_KEY and ie_a[i].to_int() == key and ie_b[i] > 0.5 and mods_match_logically(m, mods)
         if hit {
             count = count + 1
         } else {
@@ -811,7 +831,7 @@ task consume_key_plain(key: int) -> int {
     pilot mut n_repeat: List<bool> = []
     pilot mut n_mods: List<int> = []
     for each i in 0..ke_key.length() {
-        pilot hit = ke_key[i] == key and ke_pressed[i] and (ke_mods[i] & (MOD_CTRL | MOD_COMMAND)) == 0
+        pilot hit = ke_key[i] == key and ke_pressed[i] and mods_match_logically(ke_mods[i], mods)
         if not hit {
             n_key.push(ke_key[i])
             n_pressed.push(ke_pressed[i])
