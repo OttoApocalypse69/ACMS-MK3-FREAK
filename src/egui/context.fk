@@ -486,8 +486,71 @@ task area_visible_last_frame(l: int) -> bool {
     give back false
 }
 
--- Memory::layer_id_at: the top visible, interactable area under (x, y); -1 if none.
+-- Memory::layer_id_at: the top visible, interactable area under (x, y); -1 if none. Below
+-- the top modal layer that is the modal layer itself.
 task layer_id_at(x: num, y: num) -> int {
+    pilot l = areas_layer_id_at(x, y)
+    if l < 0 or is_above_modal_layer(l) { give back l }
+    give back md_top_modal
+}
+
+-- ---------------------------------------------------------------------------
+-- Modal layers (Memory::set_modal_layer, top_modal_layer: last pass's, or -1).
+
+pilot mut md_top_modal = -1
+pilot mut md_top_modal_cur = -1
+
+task set_modal_layer(l: int) -> void {
+    if md_top_modal_cur >= 0 and layer_paint_rank(l) < layer_paint_rank(md_top_modal_cur) { give back }
+    md_top_modal_cur = l
+}
+
+task top_modal_layer() -> int {
+    give back md_top_modal
+}
+
+-- The layer is the top modal layer or above it, or there is none.
+task is_above_modal_layer(l: int) -> bool {
+    if md_top_modal < 0 { give back true }
+    give back layer_paint_rank(l) >= layer_paint_rank(md_top_modal)
+}
+
+-- Every Order allows interaction in egui 0.36, so this is the modal check alone.
+task allows_interaction(l: int) -> bool {
+    give back is_above_modal_layer(l)
+}
+
+-- ---------------------------------------------------------------------------
+-- Discarding a pass (Context::request_discard / will_discard): the frame runs once more,
+-- with the same time and no new events, up to Options::max_passes (2) passes a frame.
+
+pilot MAX_PASSES = 2
+pilot mut dc_requested = false
+-- Passes this frame has completed.
+pilot mut dc_completed = 0
+
+task request_discard() -> void {
+    dc_requested = true
+}
+
+task will_discard() -> bool {
+    give back dc_requested and dc_completed + 1 < MAX_PASSES
+}
+
+-- After a pass: whether the frame should run another (and counts it); call ctx_frame_done
+-- when it doesn't.
+task ctx_another_pass() -> bool {
+    dc_completed = dc_completed + 1
+    if dc_requested and dc_completed < MAX_PASSES {
+        dc_requested = false
+        give back true
+    }
+    dc_requested = false
+    dc_completed = 0
+    give back false
+}
+
+task areas_layer_id_at(x: num, y: num) -> int {
     pilot mut best = -1
     for each i in 0..ar_layer.length() {
         if ar_interactable[i] and ar_shown[i] >= pass_nr - 1 {
@@ -988,6 +1051,8 @@ task ctx_begin_pass(w: num, h: num, time: num) -> void {
 task ctx_end_pass() -> void {
     drain_layers()
     focus_end_pass()
+    md_top_modal = md_top_modal_cur
+    md_top_modal_cur = -1
     popup_mem_end_pass()
     -- Swap this pass's widget lists in as last pass's (lists are references), then
     -- empty the old ones for the next pass.
