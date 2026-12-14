@@ -43,7 +43,16 @@
 --   p405: a click on the empty menu bar (the menu closes after this pass is drawn),
 --   p406: the File menu closed,
 --   p423: X pressed: the keymap runs color.swap,
---   p434: Alt+N pressed: frame.new (a third frame).
+--   p434: Alt+N pressed: frame.new (a third frame),
+--   p441: Ctrl+N pressed: the New Sprite dialog's sizing pass (a Modal with a Grid),
+--   p442, p443: the dialog and its backdrop fading in,
+--   p460: the dialog shown; p460/soft8.png is the Rust frame,
+--   p476: its Width clicked: a text field with all of "32" selected,
+--   p482: "48" typed and Enter: Width is 48,
+--   p496: Create clicked: the dialog closes and a 48 x 32 sprite opens in a second tab;
+--         p496/soft8.png is the Rust frame,
+--   p520: Ctrl+N again, p532: Escape closes it,
+--   p550: Ctrl+N again, p566: a click on the backdrop closes it (and reaches nothing below).
 use std::test::{test_assert, test_assert_int}
 use self::atlas::{TF_TWO_COVERAGE, at_new}
 use self::font::{fn_forget_allocations}
@@ -58,7 +67,7 @@ use self::image::{img_get}
 use self::png::{png_decode}
 use self::iofile::{io_read_file}
 
-pilot SCRIPT = "12 move 40 109; 16 press 0; 18 release 0; 24 move 345 603; 26 press 0; 28 release 0; 34 move 20 86; 36 press 0; 38 release 0; 40 move 400 150; 42 press 0; 44 move 500 200; 46 move 600 300; 48 release 0; 52 wheel line 0 1; 58 press 2; 60 move 620 340; 62 release 2; 70 move 40 132; 124 move 1025 678; 166 press 0; 168 release 0; 176 move 1022 593; 178 press 0; 180 release 0; 200 move 1180 89; 202 press 0; 204 release 0; 208 mods 10; 208 key A 1; 209 key A 0; 210 mods 0; 212 text ff0000; 214 key Enter 1; 215 key Enter 0; 220 move 1110 122; 222 press 0; 224 release 0; 228 text 128; 230 key Enter 1; 231 key Enter 0; 240 move 1040 628; 242 press 0; 244 release 0; 280 move 1040 484; 282 press 0; 284 release 0; 300 move 20 16; 302 press 0; 304 release 0; 340 move 100 125; 380 move 100 160; 400 move 600 16; 402 press 0; 404 release 0; 420 key X 1; 421 key X 0; 430 mods 1; 430 key N 1; 431 key N 0; 432 mods 0"
+pilot SCRIPT = "12 move 40 109; 16 press 0; 18 release 0; 24 move 345 603; 26 press 0; 28 release 0; 34 move 20 86; 36 press 0; 38 release 0; 40 move 400 150; 42 press 0; 44 move 500 200; 46 move 600 300; 48 release 0; 52 wheel line 0 1; 58 press 2; 60 move 620 340; 62 release 2; 70 move 40 132; 124 move 1025 678; 166 press 0; 168 release 0; 176 move 1022 593; 178 press 0; 180 release 0; 200 move 1180 89; 202 press 0; 204 release 0; 208 mods 10; 208 key A 1; 209 key A 0; 210 mods 0; 212 text ff0000; 214 key Enter 1; 215 key Enter 0; 220 move 1110 122; 222 press 0; 224 release 0; 228 text 128; 230 key Enter 1; 231 key Enter 0; 240 move 1040 628; 242 press 0; 244 release 0; 280 move 1040 484; 282 press 0; 284 release 0; 300 move 20 16; 302 press 0; 304 release 0; 340 move 100 125; 380 move 100 160; 400 move 600 16; 402 press 0; 404 release 0; 420 key X 1; 421 key X 0; 430 mods 1; 430 key N 1; 431 key N 0; 432 mods 0; 440 mods 10; 440 key N 1; 441 key N 0; 442 mods 0; 470 move 567 376; 472 press 0; 474 release 0; 478 text 48; 480 key Enter 1; 481 key Enter 0; 490 move 520 456; 492 press 0; 494 release 0; 510 mods 10; 510 key N 1; 511 key N 0; 512 mods 0; 530 key Escape 1; 531 key Escape 0; 540 mods 10; 540 key N 1; 541 key N 0; 542 mods 0; 560 move 100 700; 562 press 0; 564 release 0"
 pilot DIR = "tests/samples/screens/interact/"
 
 pilot mut pass = 0
@@ -154,4 +163,21 @@ task main() {
     check_at(406, "File menu closed")
     check_at(423, "X swaps the colours")
     check_at(434, "Alt+N adds a frame")
+    check_at(441, "Ctrl+N: New Sprite sizing pass")
+    check_at(442, "New Sprite fades in")
+    check_at(443, "New Sprite still fading in")
+    check_at(460, "New Sprite shown")
+    pilot dialog = sc_paint(DIR + "p460/soft8.png")
+    say "p460 pixels like Rust: {dialog} of 1024000"
+    test_assert("p460: at least 99.9% of the Rust frame", dialog * 1000 >= 1280 * 800 * 999)
+    check_at(476, "New Sprite width in edit mode")
+    check_at(482, "New Sprite width typed")
+    check_at(496, "Create opens a 48 x 32 sprite")
+    pilot created = sc_paint(DIR + "p496/soft8.png")
+    say "p496 pixels like Rust: {created} of 1024000"
+    test_assert("p496: at least 99.9% of the Rust frame", created * 1000 >= 1280 * 800 * 999)
+    check_at(520, "New Sprite again")
+    check_at(532, "Escape closes it")
+    check_at(550, "New Sprite once more")
+    check_at(566, "a backdrop click closes it")
 }
