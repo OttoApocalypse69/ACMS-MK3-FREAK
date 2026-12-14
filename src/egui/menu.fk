@@ -1,0 +1,235 @@
+-- acms::menu: egui's menus (egui 0.36.2 containers/menu.rs) without closures.
+--
+--     pilot mb = menubar_begin(ui)                 -- MenuBar::ui
+--     if menu_begin(mb.content, "File") {          -- ui.menu_button("File", ..)
+--         pilot m = menu_ui()
+--         ... buttons on m ...
+--         if menu_begin(m, "Open Recent") {        -- in a menu: a submenu (SubMenuButton)
+--             ... buttons on menu_ui() ...
+--             menu_end(m)
+--         }
+--         menu_end(mb.content)
+--     }
+--     menubar_end(ui, mb)
+--
+-- menu_begin gives back true when the menu is open: add its contents to menu_ui() and finish
+-- with menu_end on the same Ui. menu_resp() is the button's response either way. The
+-- MenuConfig is always the default one (close on click, menu_style).
+use self::fmath::{fadd, fsub, fmul, fdiv}
+use self::emath::{ERect, ALIGN_MIN, rect, contains, expand2}
+use self::style::{Style, wv_clone}
+use self::input::{ps_has_latest, ps_latest_x, ps_latest_y, ps_velocity_x, ps_velocity_y, ps_direction_x, ps_direction_y, ps_any_click}
+use self::context::{id_with_word, layer_id_at, layer_move_to_top}
+use self::ui::{Ui, Response, UK_POPUP, UK_MENU, MENU_TAG_NONE, ui_stk, ui_next_auto_id, ui_style_mut, read_response, rr_found, layout_top_down_justified}
+use self::widgets::{wt, button_new, button_ui, button_right_text}
+use self::containers::{is_in_menu}
+use self::popup::{PopupOpts, OK_OPEN, CB_IGNORE, RA_RIGHT_START, popup_menu, popup_from_response, popup_begin, popup_ui, popup_end, popup_request_close, menu_has_open_item, menu_open_item, menu_set_open_item, menu_is_deepest_open}
+
+-- The button responses of the open menu_begin calls, innermost last, and of the last one.
+pilot mut mn_resp: List<Response> = []
+pilot mut mn_last: List<Response> = []
+-- Per open menu: is it a submenu, and what the submenu needs at menu_end.
+pilot mut mn_sub: List<bool> = []
+pilot mut mn_root: List<int> = []
+pilot mut mn_was_open: List<bool> = []
+pilot mut mn_hovered: List<bool> = []
+pilot mut mn_hovering_menu: List<bool> = []
+pilot mut mn_resp_ex: List<Response> = []
+
+task menu_resp() -> Response {
+    give back mn_last[mn_last.length() - 1]
+}
+
+task menu_ui() -> Ui {
+    give back popup_ui()
+}
+
+-- menu::find_menu_root: the nearest Ui that is the root, a popup or menu, or tagged.
+task find_menu_root(u: Ui) -> Ui {
+    pilot mut d = u.depth
+    while d > 0 {
+        pilot s = ui_stk[d]
+        if s.kind == UK_POPUP or s.kind == UK_MENU or s.menu_tag != MENU_TAG_NONE { give back s }
+        d = d - 1
+    }
+    give back ui_stk[0]
+}
+
+task set_last(resp: Response) -> void {
+    mn_last.clear()
+    mn_last.push(resp)
+}
+
+-- Ui::menu_button up to the contents.
+task menu_begin(u: Ui, title: word) -> bool {
+    if is_in_menu(u) { give back submenu_begin(u, title) }
+    -- MenuButton::ui.
+    pilot resp = button_ui(u, button_new(wt(title)))
+    set_last(resp)
+    if not popup_begin(u, popup_menu(resp)) { give back false }
+    mn_resp.push(resp)
+    mn_sub.push(false)
+    mn_root.push(0)
+    mn_was_open.push(false)
+    mn_hovered.push(false)
+    mn_hovering_menu.push(false)
+    mn_resp_ex.push(resp)
+    give back true
+}
+
+-- Frame::menu's total margin on one side: inner margin plus the stroke.
+task menu_frame_margin(s: Style) -> num {
+    give back fadd(s.menu_margin.to_num(), s.window_stroke_w)
+}
+
+-- Rect::intersects_ray.
+task rect_intersects_ray(r: ERect, ox: num, oy: num, dx: num, dy: num) -> bool {
+    pilot mut tmin = 0.0 - 1.0 / 0.0
+    pilot mut tmax = 1.0 / 0.0
+    if dx != 0.0 {
+        pilot tx1 = fdiv(fsub(r.x0, ox), dx)
+        pilot tx2 = fdiv(fsub(r.x1, ox), dx)
+        if tx1 < tx2 {
+            if tx1 > tmin { tmin = tx1 }
+            if tx2 < tmax { tmax = tx2 }
+        } else {
+            if tx2 > tmin { tmin = tx2 }
+            if tx1 < tmax { tmax = tx1 }
+        }
+    }
+    if dy != 0.0 {
+        pilot ty1 = fdiv(fsub(r.y0, oy), dy)
+        pilot ty2 = fdiv(fsub(r.y1, oy), dy)
+        if ty1 < ty2 {
+            if ty1 > tmin { tmin = ty1 }
+            if ty2 < tmax { tmax = ty2 }
+        } else {
+            if ty2 > tmin { tmin = ty2 }
+            if ty1 < tmax { tmax = ty1 }
+        }
+    }
+    give back 0.0 <= tmax and tmin <= tmax
+}
+
+-- PointerState::is_moving_towards_rect.
+task moving_towards(r: ERect) -> bool {
+    if ps_velocity_x == 0.0 and ps_velocity_y == 0.0 { give back false }
+    if not ps_has_latest { give back false }
+    if ps_direction_x == 0.0 and ps_direction_y == 0.0 { give back false }
+    give back rect_intersects_ray(r, ps_latest_x, ps_latest_y, ps_direction_x, ps_direction_y)
+}
+
+-- SubMenuButton::ui + SubMenu::show up to the contents.
+task submenu_begin(u: Ui, title: word) -> bool {
+    pilot my_id = ui_next_auto_id(u)
+    pilot root = find_menu_root(u)
+    pilot menu_id = root.id
+    pilot sub_id = id_with_word(my_id, "submenu")
+    pilot open0 = menu_has_open_item(menu_id) and menu_open_item(menu_id) == sub_id
+    pilot s = ui_style_mut(u)
+    pilot inactive = s.w_inactive
+    if open0 { s.w_inactive = wv_clone(s.w_open) }
+    pilot resp = button_ui(u, button_right_text(button_new(wt(title)), wt("⏵")))
+    s.w_inactive = inactive
+    set_last(resp)
+    -- SubMenu::show.
+    pilot id = id_with_word(resp.id, "submenu")
+    pilot is_any_open = menu_has_open_item(menu_id)
+    pilot mut is_open = is_any_open and menu_open_item(menu_id) == id
+    pilot was_open = is_open
+    pilot root_resp = read_response(menu_id)
+    pilot fm = menu_frame_margin(u.style)
+    pilot menu_rect = rect(fadd(root_resp.rect.x0, fm), fadd(root_resp.rect.y0, fm), fsub(root_resp.rect.x1, fm), fsub(root_resp.rect.y1, fm))
+    pilot mut is_hovering_menu = false
+    if ps_has_latest {
+        is_hovering_menu = layer_id_at(ps_latest_x, ps_latest_y) == root_resp.layer and contains(menu_rect, ps_latest_x, ps_latest_y)
+    }
+    pilot button_rect = expand2(resp.rect, fdiv(u.style.item_x, 2.0), fdiv(u.style.item_y, 2.0))
+    pilot is_hovered = ps_has_latest and contains(button_rect, ps_latest_x, ps_latest_y)
+    pilot clicked = resp.clicked
+    pilot by_keyboard = resp.fake_clicked
+    pilot mut has_set = false
+    pilot mut set_open = false
+    if u.enabled and is_open and by_keyboard {
+        has_set = true
+        set_open = false
+        is_open = false
+    }
+    pilot should_open = u.enabled and ((not was_open and clicked) or (is_hovered and not is_any_open))
+    if should_open {
+        has_set = true
+        set_open = true
+        is_open = true
+        menu_set_open_item(menu_id, false, 0)
+    }
+    pilot gap = fadd(fdiv(fmul(fm, 2.0), 2.0), 2.0)
+    pilot ex = resp
+    ex.interact_rect = expand2(resp.interact_rect, 0.0, fdiv(fmul(fm, 2.0), 2.0))
+    pilot mut shown = false
+    if is_open {
+        pilot p = popup_from_response(ex)
+        p.id = id
+        p.open_kind = OK_OPEN
+        p.rect_align = RA_RIGHT_START
+        p.layout = layout_top_down_justified(ALIGN_MIN)
+        p.gap = gap
+        p.menu_style = true
+        p.close_behavior = CB_IGNORE
+        shown = popup_begin(u, p)
+    }
+    if not shown {
+        if has_set { menu_set_open_item(menu_id, set_open, id) }
+        give back false
+    }
+    -- Keep this layer on top while its button is clicked.
+    if clicked or resp.pointer_down_on { layer_move_to_top(popup_ui().painter.layer) }
+    mn_resp.push(resp)
+    mn_sub.push(true)
+    mn_root.push(menu_id)
+    mn_was_open.push(has_set and set_open)
+    mn_hovered.push(is_hovered)
+    mn_hovering_menu.push(is_hovering_menu)
+    mn_resp_ex.push(ex)
+    -- mn_was_open holds "set_open = Some(true)"; has_set without it is a close, which can't
+    -- happen while shown.
+    give back true
+}
+
+task menu_end(u: Ui) -> void {
+    pilot resp = mn_resp.pop()
+    pilot sub = mn_sub.pop()
+    pilot menu_id = mn_root.pop()
+    pilot opened = mn_was_open.pop()
+    pilot is_hovered = mn_hovered.pop()
+    pilot is_hovering_menu = mn_hovering_menu.pop()
+    pilot ex = mn_resp_ex.pop()
+    pilot pr = popup_end(u)
+    if not sub { give back }
+    pilot id = id_with_word(resp.id, "submenu")
+    pilot mut has_set = opened
+    pilot mut set_open = opened
+    pilot root_resp = read_response(menu_id)
+    pilot is_deepest = menu_is_deepest_open(id)
+    pilot mut clicked_elsewhere_popup = false
+    pilot mut clicked_elsewhere_root = false
+    if ps_any_click() and ps_has_latest {
+        clicked_elsewhere_popup = not contains(pr.interact_rect, ps_latest_x, ps_latest_y)
+        clicked_elsewhere_root = not contains(root_resp.interact_rect, ps_latest_x, ps_latest_y)
+    }
+    pilot clicked_outside = is_deepest and clicked_elsewhere_popup and clicked_elsewhere_root
+    pilot clicked_inside = is_deepest and not resp.clicked and ps_any_click() and ps_has_latest and contains(pr.interact_rect, ps_latest_x, ps_latest_y)
+    -- MenuConfig::default closes on click.
+    if clicked_outside or clicked_inside {
+        has_set = true
+        set_open = false
+        popup_request_close()
+    }
+    pilot towards = moving_towards(pr.rect)
+    pilot hovering_other = not is_hovered and not pr.contains_pointer and not towards and is_hovering_menu
+    if pr.close { popup_request_close() }
+    if hovering_other {
+        has_set = true
+        set_open = false
+    }
+    if has_set { menu_set_open_item(menu_id, set_open, id) }
+}
