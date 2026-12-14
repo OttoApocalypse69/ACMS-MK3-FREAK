@@ -1,0 +1,525 @@
+-- acms::settings: what the app remembers between runs (preferences, recent files, the panel
+-- layout) and the commands that change them and the keymap (acms-app settings.rs).
+--
+-- Each lives in its own small JSON file in the user's configuration folder (the AppState's
+-- p_* paths; "" = no place for it, which is how the tests run). A missing or broken file is
+-- never fatal: the defaults are used and the Log panel says why.
+--
+--     settings_load(st)            -- once, at start
+--     settings_note_recent(st, p)  -- a file was opened or saved
+--     settings_set_layout(st, LAYOUT_DRAWING)
+use self::table::{wt_new, wt_get, wt_free}
+use self::heap::{hp_len, hp_get, hp_push, hp_insert, hp_remove, hp_truncate, hp_clear}
+use self::json::{JS_NULL, JS_INT, JS_NUMBER, JS_STRING, JS_ARRAY, JS_OBJECT, js_parse, js_error, js_kind, js_len, js_at, js_get, js_int, js_text, js_free, js_node, js_new_null, js_new_int, js_new_text, js_new_array, js_new_object, js_set, js_push, jw_reset, jw_node}
+use self::iofile::{io_read_file, io_status, io_reason, io_message, io_write_atomically}
+use self::fmath::{f32r}
+use self::style::{THEME_DARK, THEME_LIGHT}
+use self::command::{PARAM_TEXT, PARAM_FLOAT, PARAM_INT, ce_failed, cmd_new, cmd_param, cmd_optional_param, cmd_enabled_when, reg_register, params_has, params_text, params_float, params_int, params_kind_at, params_find}
+use self::document::{doc_set_history_limit}
+use self::editor::{ed_document_count, ed_document_at}
+use self::dock::{dock_find_tab, dock_busy}
+use self::dock_json::{dock_to_json, dock_from_json, dj_why, json_float_text, exact_decimals, json_number}
+use self::layouts::{P_CANVAS, PANEL_NAMES, layout_default, layout_animation, layout_drawing}
+use self::keymap::{parse_chord}
+use self::appstate::{AppState, DLG_PREFERENCES, DLG_KEYMAP, KC_BIND, KC_UNBIND, KC_CLEAR, KC_RESET, KC_RESET_ALL, dlg_clear, kc_push, log_push}
+
+-- Most files the Open Recent list holds.
+pilot MAX_RECENT = 10
+
+-- Preferences' ranges.
+pilot UI_SCALE_LOW = 0.75
+pilot UI_SCALE_HIGH = 2.0
+pilot HISTORY_MB_LOW = 16
+pilot HISTORY_MB_HIGH = 4096
+pilot AUTOSAVE_MINUTES_HIGH = 120
+-- u32::MAX: what a whole-number preference too large for a u32 becomes.
+pilot U32_MAX = 4294967295
+
+-- The layouts settings_set_layout puts up.
+pilot LAYOUT_DEFAULT = 0
+pilot LAYOUT_ANIMATION = 1
+pilot LAYOUT_DRAWING = 2
+
+pilot A_APP_PREFERENCES = 801
+pilot A_PREFS_SET = 802
+pilot A_LAYOUT_ANIMATION = 803
+pilot A_LAYOUT_DRAWING = 804
+pilot A_CLEAR_RECENT = 805
+pilot A_KEYMAP_EDIT = 806
+pilot A_KEYMAP_BIND = 807
+pilot A_KEYMAP_UNBIND = 808
+pilot A_KEYMAP_CLEAR = 809
+pilot A_KEYMAP_RESET = 810
+
+pilot EN_HAS_RECENT = 801
+
+task settings_owns(action: int) -> bool {
+    give back action >= 801 and action <= 810
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Paths.
+
+-- Paths::in_dir: everything inside one folder.
+task settings_paths_in_dir(st: AppState, dir: word) -> void {
+    st.p_keymap = dir + "/keymap.json"
+    st.p_scripts = dir + "/scripts"
+    st.p_prefs = dir + "/preferences.json"
+    st.p_session = dir + "/session.json"
+    st.p_recovery = dir + "/recovery"
+}
+
+-- config.rs config_dir: $XDG_CONFIG_HOME/acms, else ~/.config/acms (APPDATA\acms on
+-- Windows); "" when there is no home to keep files in.
+task settings_user_dir() -> word {
+    pilot xdg = process::env("XDG_CONFIG_HOME")
+    if xdg != "" { give back xdg + "/acms" }
+    pilot appdata = process::env("APPDATA")
+    if appdata != "" { give back appdata + "\\acms" }
+    pilot home = process::env("HOME")
+    if home != "" { give back home + "/.config/acms" }
+    give back ""
+}
+
+-- Paths::user: the files of the user who runs the app.
+task settings_paths_user(st: AppState) -> void {
+    pilot dir = settings_user_dir()
+    if dir != "" { settings_paths_in_dir(st, dir) }
+}
+
+-- The folder part of a path, or "".
+task parent_of(path: word) -> word {
+    pilot mut cut = -1
+    for each i in 0..path.length() {
+        pilot c = path.substring(i, 1)
+        if c == "/" or c == "\\" { cut = i }
+    }
+    if cut <= 0 { give back "" }
+    give back path.substring(0, cut)
+}
+
+-- std::fs::create_dir_all.
+task make_dirs(dir: word) -> bool {
+    if dir == "" or fs::exists(dir) { give back true }
+    if not make_dirs(parent_of(dir)) { give back false }
+    pilot made = fs::mkdir_checked(dir)
+    pilot good = fs::result_ok(made) or fs::exists(dir)
+    fs::result_release(made)
+    give back good
+}
+
+-- write_text: a small settings file, by way of a new temporary file so that a crash halfway
+-- leaves the old one. "" or why it could not be written.
+task settings_write_text(path: word, text: word) -> word {
+    if not make_dirs(parent_of(path)) { give back "could not write {path} (its folder could not be made)" }
+    pilot bytes = ByteBuffer::new()
+    bytes.write_word(text)
+    pilot r = io_write_atomically(path, bytes)
+    bytes.release()
+    if r < 0 {
+        pilot why = io_message(r)
+        give back "could not write {path} ({why})"
+    }
+    give back ""
+}
+
+-- The tree of a JSON file, 0 when there is none, or -1 with rj_why saying what is wrong.
+pilot mut rj_why: word = ""
+
+task read_json(path: word) -> int {
+    rj_why = ""
+    if not fs::exists(path) { give back 0 }
+    pilot bytes = io_read_file(path)
+    if io_status < 0 {
+        bytes.release()
+        pilot why = io_message(io_status)
+        rj_why = "could not read {path} ({why})"
+        give back -1
+    }
+    pilot root = js_parse(bytes, 0, bytes.length())
+    bytes.release()
+    if root <= 0 {
+        pilot why = js_error
+        rj_why = "{path} is not valid ({why})"
+        give back -1
+    }
+    give back root
+}
+
+task write_json(path: word, root: int) -> word {
+    pilot out = ByteBuffer::new()
+    jw_reset()
+    jw_node(out, root)
+    pilot text = out.to_word()
+    out.release()
+    js_free(root)
+    give back settings_write_text(path, text)
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Preferences.
+
+-- serde_json's text for an f32 (ryu): the fewest decimals (at least one) that read back as
+-- the same f32.
+task f32_text(v: num) -> word {
+    for each d in 1..12 {
+        pilot t = exact_decimals(v, d)
+        if f32r(t.to_num()) == v { give back t }
+    }
+    give back json_float_text(v)
+}
+
+-- Preferences::sanitized on the state's preferences.
+task sanitize_prefs(st: AppState) -> void {
+    pilot mut scale = st.ui_scale
+    if scale != scale or scale == 1.0 / 0.0 or scale == 0.0 - 1.0 / 0.0 { scale = 1.0 }
+    if scale < UI_SCALE_LOW { scale = UI_SCALE_LOW }
+    if scale > UI_SCALE_HIGH { scale = UI_SCALE_HIGH }
+    st.ui_scale = f32r(scale)
+    if st.history_mb < HISTORY_MB_LOW { st.history_mb = HISTORY_MB_LOW }
+    if st.history_mb > HISTORY_MB_HIGH { st.history_mb = HISTORY_MB_HIGH }
+    if st.autosave_minutes > AUTOSAVE_MINUTES_HIGH { st.autosave_minutes = AUTOSAVE_MINUTES_HIGH }
+}
+
+task theme_name(theme: int) -> word {
+    if theme == THEME_LIGHT { give back "light" }
+    give back "dark"
+}
+
+-- A u32 field: the value, or -1 (with pp_why) when serde would refuse it.
+pilot mut pp_why: word = ""
+
+task u32_field(root: int, name: word, current: int) -> int {
+    pilot n = js_get(root, name)
+    if n == 0 { give back current }
+    if js_kind(n) != JS_INT or js_int(n) < 0 or js_int(n) > U32_MAX {
+        pp_why = "invalid value for `{name}`, expected u32"
+        give back -1
+    }
+    give back js_int(n)
+}
+
+-- serde_json::from_str::<Preferences>, then sanitized, into the state. "" or why the file
+-- can't be used (the state is left as it was then).
+task prefs_from_json(st: AppState, root: int) -> word {
+    pp_why = ""
+    if js_kind(root) != JS_OBJECT { give back "invalid type, expected struct Preferences" }
+    pilot mut theme = THEME_DARK
+    pilot t = js_get(root, "theme")
+    if t != 0 {
+        pilot mut known = false
+        if js_kind(t) == JS_STRING {
+            if js_text(t) == "dark" { known = true }
+            if js_text(t) == "light" {
+                theme = THEME_LIGHT
+                known = true
+            }
+        }
+        if not known { give back "unknown variant for `theme`, expected `dark` or `light`" }
+    }
+    pilot mut scale = 1.0
+    pilot s = js_get(root, "ui_scale")
+    if s != 0 {
+        if js_kind(s) != JS_INT and js_kind(s) != JS_NUMBER { give back "invalid type for `ui_scale`, expected f32" }
+        scale = f32r(json_number(s, 1.0))
+    }
+    pilot history = u32_field(root, "history_mb", 256)
+    if history < 0 { give back pp_why }
+    pilot autosave = u32_field(root, "autosave_minutes", 5)
+    if autosave < 0 { give back pp_why }
+    st.theme = theme
+    st.ui_scale = scale
+    st.history_mb = history
+    st.autosave_minutes = autosave
+    sanitize_prefs(st)
+    give back ""
+}
+
+task prefs_to_json(st: AppState) -> int {
+    pilot o = js_new_object()
+    js_set(o, "theme", js_new_text(theme_name(st.theme)))
+    js_set(o, "ui_scale", js_node(JS_NUMBER, wt_new(f32_text(st.ui_scale)), 0))
+    js_set(o, "history_mb", js_new_int(st.history_mb))
+    js_set(o, "autosave_minutes", js_new_int(st.autosave_minutes))
+    give back o
+}
+
+-- save_preferences.
+task settings_save_preferences(st: AppState) -> void {
+    if st.p_prefs == "" { give back }
+    pilot why = write_json(st.p_prefs, prefs_to_json(st))
+    if why != "" { log_push("Preferences: {why}") }
+}
+
+-- apply_history_limit: every open sprite gets the undo memory the preferences allow.
+task settings_apply_history_limit(st: AppState) -> void {
+    pilot bytes = st.history_mb * 1024 * 1024
+    for each i in 0..ed_document_count(st.ed) { doc_set_history_limit(ed_document_at(st.ed, i), bytes) }
+}
+
+-- ---------------------------------------------------------------------------------------
+-- The session: recent files and the layout.
+
+task recent_count(st: AppState) -> int {
+    give back hp_len(st.recent)
+}
+
+task recent_at(st: AppState, i: int) -> word {
+    give back wt_get(hp_get(st.recent, i))
+}
+
+task recent_clear(st: AppState) -> void {
+    for each i in 0..hp_len(st.recent) { wt_free(hp_get(st.recent, i)) }
+    hp_clear(st.recent)
+}
+
+task recent_truncate(st: AppState) -> void {
+    while hp_len(st.recent) > MAX_RECENT { wt_free(hp_remove(st.recent, hp_len(st.recent) - 1)) }
+}
+
+-- save_session: the recent files and the layout as they are now.
+task settings_save_session(st: AppState) -> void {
+    if st.p_session == "" { give back }
+    pilot o = js_new_object()
+    pilot list = js_new_array()
+    for each i in 0..recent_count(st) { js_push(list, js_new_text(recent_at(st, i))) }
+    js_set(o, "recent", list)
+    js_set(o, "layout", dock_to_json(PANEL_NAMES))
+    pilot why = write_json(st.p_session, o)
+    if why != "" { log_push("Session: {why}") }
+}
+
+-- note_recent: puts a file at the top of the Open Recent list.
+task settings_note_recent(st: AppState, path: word) -> void {
+    pilot mut i = 0
+    while i < hp_len(st.recent) {
+        if recent_at(st, i) == path { wt_free(hp_remove(st.recent, i)) } else { i = i + 1 }
+    }
+    hp_insert(st.recent, 0, wt_new(path))
+    recent_truncate(st)
+    settings_save_session(st)
+}
+
+-- The recent list of a session file, or why it can't be read.
+task recent_from_json(st: AppState, root: int) -> word {
+    if js_kind(root) != JS_OBJECT { give back "invalid type, expected struct Session" }
+    pilot list = js_get(root, "recent")
+    if list == 0 { give back "" }
+    if js_kind(list) != JS_ARRAY { give back "invalid type for `recent`, expected a sequence" }
+    for each i in 0..js_len(list) {
+        if js_kind(js_at(list, i)) != JS_STRING { give back "invalid type in `recent`, expected a path" }
+    }
+    recent_clear(st)
+    for each i in 0..js_len(list) { hp_push(st.recent, wt_new(js_text(js_at(list, i)))) }
+    recent_truncate(st)
+    give back ""
+}
+
+-- The layout settings_set_layout could not put up while the dock was shown, or -1.
+pilot mut sg_pending = -1
+
+task build_layout(kind: int) -> void {
+    if kind == LAYOUT_ANIMATION {
+        layout_animation()
+    } else {
+        if kind == LAYOUT_DRAWING { layout_drawing() } else { layout_default() }
+    }
+}
+
+-- set_layout: the layout changes (once the dock is not being shown) and is remembered.
+task settings_set_layout(st: AppState, kind: int) -> void {
+    st.layout_generation = st.layout_generation + 1
+    if dock_busy() {
+        sg_pending = kind
+    } else {
+        build_layout(kind)
+        settings_save_session(st)
+    }
+}
+
+-- At the start of a frame: puts up a layout a command chose while the dock was shown.
+task settings_apply_pending(st: AppState) -> void {
+    if sg_pending < 0 or dock_busy() { give back }
+    build_layout(sg_pending)
+    sg_pending = -1
+    settings_save_session(st)
+}
+
+-- load: reads the preferences, the recent files and the layout. Called once, at start.
+task settings_load(st: AppState) -> void {
+    if st.p_prefs != "" {
+        pilot root = read_json(st.p_prefs)
+        if root < 0 {
+            log_push("Preferences: {rj_why}; using the defaults")
+        } else {
+            if root > 0 {
+                pilot why = prefs_from_json(st, root)
+                js_free(root)
+                if why != "" {
+                    pilot path = st.p_prefs
+                    log_push("Preferences: {path} is not valid ({why}); using the defaults")
+                }
+            }
+        }
+    }
+    if st.p_session != "" {
+        pilot root = read_json(st.p_session)
+        if root < 0 {
+            log_push("Session: {rj_why}; starting fresh")
+        } else {
+            if root > 0 {
+                pilot why = recent_from_json(st, root)
+                if why != "" {
+                    pilot path = st.p_session
+                    log_push("Session: {path} is not valid ({why}); starting fresh")
+                } else {
+                    load_layout(st, js_get(root, "layout"))
+                }
+                js_free(root)
+            }
+        }
+    }
+}
+
+-- A saved layout is used when it can be read and has the canvas in it, the one panel that
+-- cannot be brought back by hand; otherwise the one there was stays.
+task load_layout(st: AppState, layout: int) -> void {
+    if layout == 0 or js_kind(layout) == JS_NULL { give back }
+    -- Keep the current tree to go back to (dock_from_json replaces it).
+    pilot kept = dock_to_json(PANEL_NAMES)
+    if not dock_from_json(layout, PANEL_NAMES) {
+        js_free(kept)
+        log_push("Session: the saved layout was not used ({dj_why})")
+        give back
+    }
+    if dock_find_tab(P_CANVAS) < 0 {
+        dock_from_json(kept, PANEL_NAMES)
+        js_free(kept)
+        give back
+    }
+    js_free(kept)
+    st.layout_generation = st.layout_generation + 1
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Commands.
+
+-- prefs.set.
+task prefs_set(st: AppState, p: int) -> int {
+    pilot mut theme = st.theme
+    if params_has(p, "theme") {
+        pilot name = params_text(p, "theme", "")
+        if name == "dark" {
+            theme = THEME_DARK
+        } else {
+            if name == "light" { theme = THEME_LIGHT } else { give back ce_failed("The theme is \"dark\" or \"light\", not \"{name}\".") }
+        }
+    }
+    if params_has(p, "ui_scale") {
+        pilot i = params_find(p, "ui_scale")
+        if params_kind_at(p, i) == PARAM_INT { st.ui_scale = f32r(params_int(p, "ui_scale", 1).to_num()) } else { st.ui_scale = f32r(params_float(p, "ui_scale", 1.0)) }
+    }
+    st.history_mb = whole(p, "history_mb", st.history_mb)
+    st.autosave_minutes = whole(p, "autosave_minutes", st.autosave_minutes)
+    st.theme = theme
+    sanitize_prefs(st)
+    settings_apply_history_limit(st)
+    settings_save_preferences(st)
+    give back 0
+}
+
+-- A whole-number setting: below 0 is 0, past u32 is u32::MAX.
+task whole(p: int, name: word, current: int) -> int {
+    if not params_has(p, name) { give back current }
+    pilot v = params_int(p, name, current)
+    if v < 0 { give back 0 }
+    if v > U32_MAX { give back U32_MAX }
+    give back v
+}
+
+-- The keys of keymap.bind / keymap.unbind must be a chord.
+task chord_or_fail(keys: word) -> int {
+    if parse_chord(keys) < 0 { give back ce_failed("\"{keys}\" is not a key chord.") }
+    give back 0
+}
+
+task settings_enabled(st: AppState, code: int) -> bool {
+    if code == EN_HAS_RECENT { give back recent_count(st) > 0 }
+    give back false
+}
+
+task settings_run(st: AppState, action: int, p: int) -> int {
+    if action == A_APP_PREFERENCES {
+        dlg_clear(st)
+        st.dlg_kind = DLG_PREFERENCES
+        st.dlg_a = st.theme
+        st.dlg_b = st.history_mb
+        st.dlg_c = st.autosave_minutes
+        st.dlg_x = st.ui_scale
+        give back 0
+    }
+    if action == A_PREFS_SET { give back prefs_set(st, p) }
+    if action == A_LAYOUT_ANIMATION {
+        settings_set_layout(st, LAYOUT_ANIMATION)
+        give back 0
+    }
+    if action == A_LAYOUT_DRAWING {
+        settings_set_layout(st, LAYOUT_DRAWING)
+        give back 0
+    }
+    if action == A_CLEAR_RECENT {
+        recent_clear(st)
+        settings_save_session(st)
+        give back 0
+    }
+    if action == A_KEYMAP_EDIT {
+        -- Dialog::Keymap: the filter (dlg_text), no chord being captured (dlg_p), no note.
+        dlg_clear(st)
+        st.dlg_kind = DLG_KEYMAP
+        give back 0
+    }
+    if action == A_KEYMAP_BIND {
+        pilot keys = params_text(p, "keys", "")
+        pilot r = chord_or_fail(keys)
+        if r < 0 { give back r }
+        kc_push(KC_BIND, params_text(p, "command", ""), keys)
+        give back 0
+    }
+    if action == A_KEYMAP_UNBIND {
+        pilot keys = params_text(p, "keys", "")
+        pilot r = chord_or_fail(keys)
+        if r < 0 { give back r }
+        kc_push(KC_UNBIND, "", keys)
+        give back 0
+    }
+    if action == A_KEYMAP_CLEAR {
+        kc_push(KC_CLEAR, params_text(p, "command", ""), "")
+        give back 0
+    }
+    if action == A_KEYMAP_RESET {
+        if params_has(p, "command") { kc_push(KC_RESET, params_text(p, "command", ""), "") } else { kc_push(KC_RESET_ALL, "", "") }
+        give back 0
+    }
+    give back 0
+}
+
+-- register_commands.
+task settings_register(r: int) -> void {
+    reg_register(r, cmd_new("app.preferences", "Preferences…", A_APP_PREFERENCES))
+    pilot ps = cmd_new("prefs.set", "Set Preferences", A_PREFS_SET)
+    cmd_optional_param(ps, "theme", PARAM_TEXT)
+    cmd_optional_param(ps, "ui_scale", PARAM_FLOAT)
+    cmd_optional_param(ps, "history_mb", PARAM_INT)
+    cmd_optional_param(ps, "autosave_minutes", PARAM_INT)
+    reg_register(r, ps)
+    -- Layouts. view.reset_layout, the default one, is with the other view commands.
+    reg_register(r, cmd_new("view.layout_animation", "Layout: Animation", A_LAYOUT_ANIMATION))
+    reg_register(r, cmd_new("view.layout_drawing", "Layout: Drawing", A_LAYOUT_DRAWING))
+    reg_register(r, cmd_enabled_when(cmd_new("file.clear_recent", "Clear Recent Files", A_CLEAR_RECENT), EN_HAS_RECENT))
+    -- The keymap.
+    reg_register(r, cmd_new("keymap.edit", "Keyboard Shortcuts…", A_KEYMAP_EDIT))
+    reg_register(r, cmd_param(cmd_param(cmd_new("keymap.bind", "Bind Keys to a Command", A_KEYMAP_BIND), "command", PARAM_TEXT), "keys", PARAM_TEXT))
+    reg_register(r, cmd_param(cmd_new("keymap.unbind", "Unbind Keys", A_KEYMAP_UNBIND), "keys", PARAM_TEXT))
+    reg_register(r, cmd_param(cmd_new("keymap.clear", "Remove the Keys of a Command", A_KEYMAP_CLEAR), "command", PARAM_TEXT))
+    reg_register(r, cmd_optional_param(cmd_new("keymap.reset", "Reset Keyboard Shortcuts", A_KEYMAP_RESET), "command", PARAM_TEXT))
+}

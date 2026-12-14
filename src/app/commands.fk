@@ -31,6 +31,7 @@ use self::cmd_layer::{layer_owns, layer_run, layer_register, layer_enabled}
 use self::cmd_edit::{edit_owns, edit_run, edit_register, edit_enabled}
 use self::cmd_pixel::{pixel_owns, pixel_run, pixel_register, pixel_enabled}
 use self::cmd_tile::{tile_owns, tile_run, tile_register, tile_enabled}
+use self::settings::{LAYOUT_DEFAULT, settings_owns, settings_run, settings_register, settings_enabled, settings_set_layout, settings_save_preferences, settings_note_recent}
 
 -- Size offered by the New Sprite dialog.
 pilot DEFAULT_SPRITE_SIZE = 32
@@ -99,6 +100,7 @@ task cmd_enabled_for(st: AppState, code: int) -> bool {
     if code >= 300 and code < 400 { give back edit_enabled(st, code) }
     if code >= 400 and code < 500 { give back pixel_enabled(st, code) }
     if code >= 500 and code < 600 { give back tile_enabled(st, code) }
+    if code >= 800 and code < 900 { give back settings_enabled(st, code) }
     give back false
 }
 
@@ -165,6 +167,7 @@ task cmd_dispatch(st: AppState, action: int, p: int) -> int {
     if edit_owns(action) { give back edit_run(st, action, p) }
     if pixel_owns(action) { give back pixel_run(st, action, p) }
     if tile_owns(action) { give back tile_run(st, action, p) }
+    if settings_owns(action) { give back settings_run(st, action, p) }
     give back base_run(st, action, p)
 }
 
@@ -246,6 +249,7 @@ task file_open(st: AppState, p: int) -> int {
         give back ce_failed("Could not open {path}: {why}")
     }
     log_push("Opened {path}")
+    settings_note_recent(st, path)
     st_open_document(st, doc_new(s), path, true)
     give back 0
 }
@@ -262,6 +266,7 @@ task save_to(st: AppState, path: word) -> int {
     st.file_path = path
     st.has_path = true
     log_push("Saved {path}")
+    settings_note_recent(st, path)
     give back 0
 }
 
@@ -512,11 +517,11 @@ task base_run(st: AppState, action: int, p: int) -> int {
     }
     if action == A_VIEW_TOGGLE_THEME {
         st.theme = 1 - st.theme
+        settings_save_preferences(st)
         give back 0
     }
     if action == A_VIEW_RESET_LAYOUT {
-        -- The app puts the default layout back when the generation goes up.
-        st.layout_generation = st.layout_generation + 1
+        settings_set_layout(st, LAYOUT_DEFAULT)
         give back 0
     }
     if action == A_VIEW_CLEAR_LOG {
@@ -572,6 +577,7 @@ task commands_new() -> int {
         cm_tool_ids.push(id)
         reg_register(r, cmd_new("tool.{id}", "Tool: {name}", A_TOOL_FIRST + i))
     }
+    settings_register(r)
     reg_register(r, cmd_optional_param(cmd_new("file.import_aseprite", "Import Aseprite File…", A_IMPORT_ASEPRITE), "path", PARAM_TEXT))
     reg_register(r, cmd_optional_param(cmd_new("file.import_netpbm", "Import PBM / PGM / PPM / PAM Image…", A_IMPORT_NETPBM), "path", PARAM_TEXT))
     reg_register(r, cmd_enabled_when(cmd_optional_param(cmd_new("file.export_netpbm", "Export PBM / PGM / PPM / PAM Image…", A_EXPORT_NETPBM), "path", PARAM_TEXT), EN_HAS_DOCUMENT))
