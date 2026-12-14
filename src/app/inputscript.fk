@@ -5,6 +5,8 @@
 --     move x y | press b | release b (b: 0 primary, 1 secondary, 2 middle; at the last
 --     pointer position) | gone | wheel line|point|page dx dy | key <Key name> 0|1
 --     | text <chars> | mods <bits: 1 alt, 2 ctrl, 4 shift, 8 command>
+--     | run <command id> (sc_run gets it: the caller runs it before the pass, like a menu
+--       click)
 --
 --     script_load("12 move 40 109; 14 press 0; 16 release 0")
 --     for each i in 0..24 { script_queue(i); app_frame(i.to_num() / 60.0) }
@@ -17,6 +19,8 @@ pilot mut sc_pass: List<int> = []
 pilot mut sc_x = 0.0
 pilot mut sc_y = 0.0
 pilot mut sc_mods = 0
+-- Commands to run before the pass just queued (run items).
+pilot mut sc_run: List<word> = []
 -- Script items that could not be read.
 pilot mut sc_errors = 0
 
@@ -40,6 +44,7 @@ task script_load(script: word) -> void {
 
 -- Queues the raw events of pass `pass`, in script order.
 task script_queue(pass: int) -> void {
+    sc_run.clear()
     for each i in 0..sc_items.length() {
         if sc_pass[i] == pass { script_item(sc_items[i].split(" ")) }
     }
@@ -81,6 +86,10 @@ task script_item(w: List<word>) -> void {
         pilot mut t = w[2]
         for each i in 3..w.length() { t = t + " " + w[i] }
         raw_text(t)
+        give back
+    }
+    if ev == "run" {
+        sc_run.push(w[2])
         give back
     }
     if ev == "mods" {

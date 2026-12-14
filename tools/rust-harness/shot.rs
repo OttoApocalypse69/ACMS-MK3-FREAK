@@ -269,15 +269,22 @@ mod shot {
         //   move x y | press b | release b (b: 0 primary, 1 secondary, 2 middle; at the
         //   last pointer position) | gone | wheel line|point|page dx dy | key <Key name> 0|1
         //   | text <chars> | mods <alt ctrl shift command bits>
+        //   | run <command id> (run without params before the pass, like a menu click)
         let script = std::env::var("SHOT_EVENTS").unwrap_or_default();
         let mut pointer = Pos2::ZERO;
         let mut mods = egui::Modifiers::default();
         let mut events_at: Vec<Vec<egui::Event>> = Vec::new();
+        let mut commands_at: Vec<Vec<String>> = Vec::new();
         for item in script.split(';').map(str::trim).filter(|s| !s.is_empty()) {
             let w: Vec<&str> = item.split_whitespace().collect();
             let pass: usize = w[0].parse().unwrap();
             let num = |k: usize| -> f32 { w[k].parse().unwrap() };
             let button = |k: usize| match w[k] { "0" => egui::PointerButton::Primary, "1" => egui::PointerButton::Secondary, _ => egui::PointerButton::Middle };
+            if w[1] == "run" {
+                if commands_at.len() <= pass { commands_at.resize_with(pass + 1, Vec::new); }
+                commands_at[pass].push(w[2].to_owned());
+                continue;
+            }
             let ev = match w[1] {
                 "move" => { pointer = egui::pos2(num(2), num(3)); egui::Event::PointerMoved(pointer) }
                 "press" | "release" => egui::Event::PointerButton { pos: pointer, button: button(2), pressed: w[1] == "press", modifiers: mods },
@@ -309,6 +316,9 @@ mod shot {
         let passes: usize = std::env::var("SHOT_PASSES").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
         let mut last = None;
         for i in 0..passes {
+            for id in commands_at.get(i).cloned().unwrap_or_default() {
+                app.run_command(&id, &Params::new());
+            }
             let output = ctx.run_ui(input(i), |ui| app.frame(ui));
             apply(&mut textures, &output.textures_delta);
             last = Some(output);
