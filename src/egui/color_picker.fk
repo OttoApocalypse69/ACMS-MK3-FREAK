@@ -5,15 +5,16 @@
 -- (the clipboard button shows), the Blending radio buttons of Alpha::BlendOrAdditive,
 -- color_edit_button_* (needs popups) and the colour cache.
 use self::fmath::{fround, f32r, fadd, fsub, fmul, fdiv, to_u8, c32, c32_r, c32_g, c32_b, c32_a}
-use self::emath::{ERect, rect, rect_from_min_size, width, height, shrink, is_positive, center_x, center_y, remap_clamp, lerp, round_ui}
-use self::style::{Style, WV, style_wv}
-use self::context::{en_add, in_px, in_py, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, SENSE_FOCUSABLE}
+use self::emath::{ERect, rect, rect_from_min_size, width, height, shrink, expand, is_positive, center_x, center_y, remap_clamp, lerp, round_ui}
+use self::style::{Style, WV, WS_OPEN, style_wv}
+use self::context::{en_add, in_px, in_py, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, SENSE_FOCUSABLE, id_with_word, popup_is_open}
 use self::shapes::{sh_d, sh_begin, sh_int, sh_end, SH_MESH, SK_INSIDE, SK_MIDDLE}
 use self::mesh::{TEX_FONT, sm_vertex, sm_index, sm_vertex_count, sm_index_count}
-use self::ui::{Ui, Painter, Response, response_state, ui_allocate_response, ui_is_rect_visible, ui_horizontal_begin, ui_vertical_begin, ui_scope_end, painter_rect_filled, painter_rect_stroke, painter_circle, painter_path, painter_skip, pc}
+use self::ui::{Ui, Painter, Response, response_state, ui_allocate_response, ui_is_rect_visible, ui_horizontal_begin, ui_vertical_begin, ui_scope_end, painter_rect_filled, painter_rect_stroke, painter_circle, painter_path, painter_skip, pc, ui_allocate_exact_size, ae_rect, ui_next_auto_id, ui_style_mut}
 use self::widgets::{ui_button}
+use self::popup::{popup_menu, popup_begin, popup_ui, popup_end, CB_CLICK_OUTSIDE}
 use self::drag_value::{DragValue, dv_int, dv_speed, dv_prefix, dv_show}
-use self::ecolor::{Hsva, hsva, hsva_copy, hsva_eq, hsva_from_hsvag, hsvag_from_hsva, hsva_to_srgba_unmultiplied, hsva_from_srgba_unmultiplied, hsvag_to_color32, color32_from_rgba_unmultiplied, color32_intensity, color32_to_opaque}
+use self::ecolor::{Hsva, hsva, hsva_copy, hsva_eq, hsva_from_hsvag, hsvag_from_hsva, hsva_to_srgba_unmultiplied, hsva_from_srgba_unmultiplied, hsvag_to_color32, color32_from_rgba_unmultiplied, color32_intensity, color32_to_opaque, rgba_from_color32, hsva_from_rgba_premultiplied, hsva_to_color32, color32_to_srgba_unmultiplied, rg_r, rg_g, rg_b, rg_a}
 
 -- Alpha.
 pilot ALPHA_OPAQUE = 0
@@ -297,4 +298,111 @@ task color_picker_hsva_2d(u: Ui, c: Hsva, alpha: int) -> bool {
     c.v = n.v
     c.a = n.a
     give back true
+}
+
+-- ---------------------------------------------------------------------------
+-- The colour button that opens a picker (color_edit_button_hsva and friends).
+
+-- color_button: a swatch of the colour (0xRRGGBBAA unmultiplied), drawn open while its
+-- picker shows.
+task color_button(u: Ui, srgba: int, open: bool) -> Response {
+    pilot s = u.style
+    pilot r0 = ui_allocate_exact_size(u, s.interact_x, s.interact_y, SENSE_CLICK | SENSE_FOCUSABLE)
+    pilot resp = r0
+    pilot ar = ae_rect
+    if ui_is_rect_visible(u, ar) {
+        pilot mut v = style_wv(s, response_state(resp))
+        if open { v = style_wv(s, WS_OPEN) }
+        pilot r = expand(ar, v.expansion)
+        pilot stroke_w = 1.0
+        show_srgba_unmultiplied_at(u.painter, srgba, shrink(r, stroke_w))
+        pilot mut radius = v.cr_nw
+        if radius > 2 { radius = 2 }
+        -- The fill as the stroke is intended: the default style has no border.
+        painter_rect_stroke(u.painter, r, radius, stroke_w, v.bg_fill, SK_INSIDE)
+    }
+    give back resp
+}
+
+-- The colour cache (Rgba -> Hsva), so a grey keeps its hue while it is edited. egui's is a
+-- 10-slot hash table; this keeps the last 10 colours set.
+pilot mut cc_r: List<num> = []
+pilot mut cc_g: List<num> = []
+pilot mut cc_b: List<num> = []
+pilot mut cc_a: List<num> = []
+pilot mut cc_hsva: List<Hsva> = []
+
+task color_cache_find() -> int {
+    for each i in 0..cc_r.length() {
+        if cc_r[i] == rg_r and cc_g[i] == rg_g and cc_b[i] == rg_b and cc_a[i] == rg_a { give back i }
+    }
+    give back -1
+}
+
+-- The cached Hsva for the colour in rg_*, or the colour as Hsva.
+task color_cache_get() -> Hsva {
+    pilot at = color_cache_find()
+    if at >= 0 { give back hsva_copy(cc_hsva[at]) }
+    give back hsva_from_rgba_premultiplied(rg_r, rg_g, rg_b, rg_a)
+}
+
+task color_cache_set(c: Hsva) -> void {
+    pilot at = color_cache_find()
+    if at >= 0 {
+        cc_hsva[at] = hsva_copy(c)
+        give back
+    }
+    if cc_r.length() >= 10 {
+        -- The oldest goes (lists have no remove_at: shift down and drop the last).
+        for each i in 1..cc_r.length() {
+            cc_r[i - 1] = cc_r[i]
+            cc_g[i - 1] = cc_g[i]
+            cc_b[i - 1] = cc_b[i]
+            cc_a[i - 1] = cc_a[i]
+            cc_hsva[i - 1] = cc_hsva[i]
+        }
+        cc_r.pop()
+        cc_g.pop()
+        cc_b.pop()
+        cc_a.pop()
+        cc_hsva.pop()
+    }
+    cc_r.push(rg_r)
+    cc_g.push(rg_g)
+    cc_b.push(rg_b)
+    cc_a.push(rg_a)
+    cc_hsva.push(hsva_copy(c))
+}
+
+-- color_edit_button_hsva: changes c in place; the response is changed when it did.
+task color_edit_button_hsva(u: Ui, c: Hsva, alpha: int) -> Response {
+    pilot popup_id = id_with_word(ui_next_auto_id(u), "popup")
+    pilot open = popup_is_open(popup_id)
+    pilot resp = color_button(u, hsva_to_srgba_unmultiplied(c), open)
+    pilot mut p = popup_menu(resp)
+    p.id = popup_id
+    p.close_behavior = CB_CLICK_OUTSIDE
+    if popup_begin(u, p) {
+        pilot pu = popup_ui()
+        pilot ps = ui_style_mut(pu)
+        ps.slider_width = 275.0
+        if color_picker_hsva_2d(pu, c, alpha) { resp.changed = true }
+        popup_end(u)
+    }
+    give back resp
+}
+
+-- Ui::color_edit_button_srgba_unmultiplied: the colour (0xRRGGBBAA unmultiplied) goes in,
+-- the edited one comes out in ce_color.
+pilot mut ce_color = 0
+
+task color_edit_button_srgba_unmultiplied(u: Ui, srgba: int) -> Response {
+    rgba_from_color32(color32_from_rgba_unmultiplied(c32_r(srgba), c32_g(srgba), c32_b(srgba), c32_a(srgba)))
+    pilot c = color_cache_get()
+    pilot resp = color_edit_button_hsva(u, c, ALPHA_ONLY_BLEND)
+    -- Rgba::from(hsva), cached, then Rgba::to_srgba_unmultiplied.
+    pilot c32v = hsva_to_color32(c)
+    color_cache_set(c)
+    ce_color = color32_to_srgba_unmultiplied(c32v)
+    give back resp
 }
