@@ -5,18 +5,28 @@
 -- dialog task draws the form, writes the edited values back into the state and says what
 -- happened in dg_outcome (Rust's Outcome).
 
-use self::ui::{Ui, ui_set_min_width, ui_add_space, ui_horizontal_begin, ui_scope_end, ui_end_row}
-use self::widgets::{ui_label, ui_button, ui_heading, label, rich}
+use self::fmath::{f32r, fmul, fdiv, fround}
+use self::heap::{hp_get, hp_len}
+use self::ui::{Ui, Response, ui_set_min_width, ui_add_space, ui_horizontal_begin, ui_scope_end, ui_end_row}
+use self::widgets::{ui_label, ui_button, ui_heading, label, rich, wt, wt_weak, checkbox, selectable_label}
+use self::style::{THEME_DARK, THEME_LIGHT}
+use self::text_edit::{te_singleline, te_show}
+use self::combo_box::{combo_begin, combo_ui, combo_end}
+use self::color_picker::{color_edit_button_srgba_unmultiplied, ce_color}
+use self::color::{color_to_hex}
 use self::context::{id_word}
-use self::popup::{modal_begin, modal_end, mo_should_close}
+use self::popup::{modal_begin, modal_end, mo_should_close, on_hover_text}
 use self::grid::{grid_begin, grid_end}
-use self::drag_value::{dv_int, dv_suffix, dv_show}
-use self::sprite::{MAX_SPRITE_SIZE, sprite_width, sprite_height}
+use self::drag_value::{dv_new, dv_int, dv_suffix, dv_prefix, dv_speed, dv_range, dv_show}
+use self::sprite::{MAX_SPRITE_SIZE, MAX_FRAME_MS, sprite_width, sprite_height, sprite_frame_count, sprite_tags, tag_name, dir_name, dir_id}
+use self::palette::{MAX_RAMP_STEPS}
 use self::png::{MAX_EXPORT_SCALE}
-use self::document::{doc_sprite}
-use self::editor::{ed_document}
-use self::command::{params_new, params_free, params_with_int}
-use self::appstate::{AppState, DLG_NONE, DLG_NEW_SPRITE, DLG_EXPORT_PNG, DLG_CONFIRM_DISCARD, DLG_MESSAGE, dlg_clear, st_document_title}
+use self::export::{SHEET_ROWS, SHEET_PACKED, SHEET_LAYOUT_COUNT, sheet_layout_name, sheet_layout_id}
+use self::document::{doc_sprite, doc_history_cursor}
+use self::editor::{ed_document, ed_primary, ed_secondary}
+use self::command::{params_new, params_free, params_with_int, params_with_text, params_with_bool, params_with_float, params_with_color}
+use self::settings::{UI_SCALE_LOW, UI_SCALE_HIGH, HISTORY_MB_LOW, HISTORY_MB_HIGH, AUTOSAVE_MINUTES_HIGH}
+use self::appstate::{AppState, DLG_NONE, DLG_NEW_SPRITE, DLG_EXPORT_PNG, DLG_CONFIRM_DISCARD, DLG_MESSAGE, DLG_SIZE, DLG_RAMP, DLG_TAG, DLG_FRAME_DURATION, DLG_PREFERENCES, DLG_TIMELAPSE, DLG_SLICE, DLG_EXPORT, SIZE_CANVAS, SIZE_SPRITE, SIZE_SCALE_SELECTION, SIZE_NEW_TILEMAP, EXPORT_GIF, EXPORT_SHEET, EXPORT_SEQUENCE, ANCHORS, dlg_clear, st_document_title}
 use self::commands::{cmd_run}
 
 -- Outcome.
@@ -48,6 +58,14 @@ task dialogs_show(root: Ui, reg: int, st: AppState) -> void {
     if kind == DLG_EXPORT_PNG { export_png(u, st) }
     if kind == DLG_CONFIRM_DISCARD { confirm_discard(u, st) }
     if kind == DLG_MESSAGE { message(u, st) }
+    if kind == DLG_SIZE { size_dialog(u, st) }
+    if kind == DLG_RAMP { ramp(u, st) }
+    if kind == DLG_TAG { tag_dialog(u, st) }
+    if kind == DLG_FRAME_DURATION { frame_duration(u, st) }
+    if kind == DLG_PREFERENCES { preferences(u, st) }
+    if kind == DLG_TIMELAPSE { timelapse(u, st) }
+    if kind == DLG_SLICE { slice_dialog(u, st) }
+    if kind == DLG_EXPORT { export_dialog(u, st) }
     modal_end(root)
     -- Clicking outside the dialog or pressing Escape is the same as Cancel.
     pilot dismissed = mo_should_close
@@ -154,4 +172,423 @@ task message(u: Ui, st: AppState) -> void {
     label(u, rich(st.dlg_text))
     ui_add_space(u, 8.0)
     if ui_button(u, "OK").clicked { dg_outcome = OC_DISMISSED }
+}
+
+-- A weak line of explanation.
+task weak(u: Ui, text: word) -> Response {
+    give back label(u, wt_weak(rich(text)))
+}
+
+-- Dialog::Size { width: dlg_a, height: dlg_b, purpose: dlg_c, anchor: dlg_d }: a canvas
+-- resize, a sprite resize, scaling the selection or a new tilemap's tile size.
+task size_dialog(u: Ui, st: AppState) -> void {
+    pilot purpose = st.dlg_c
+    pilot mut title = "Canvas Size"
+    pilot mut command = "sprite.canvas_size"
+    pilot mut confirm = "Resize"
+    if purpose == SIZE_SPRITE {
+        title = "Sprite Size"
+        command = "sprite.size"
+        confirm = "Scale"
+    }
+    if purpose == SIZE_SCALE_SELECTION {
+        title = "Scale Selection"
+        command = "selection.scale"
+        confirm = "Scale"
+    }
+    if purpose == SIZE_NEW_TILEMAP {
+        title = "New Tilemap Layer: Tile Size"
+        command = "layer.new_tilemap"
+        confirm = "Create"
+    }
+    ui_heading(u, title)
+    pilot g = grid_begin(u, "size", 2)
+    st.dlg_a = int_row(g, "Width", st.dlg_a, 1, MAX_SPRITE_SIZE, " px")
+    st.dlg_b = int_row(g, "Height", st.dlg_b, 1, MAX_SPRITE_SIZE, " px")
+    if purpose == SIZE_CANVAS {
+        ui_label(g, "Keep the picture at")
+        if combo_begin(g, id_word("anchor"), wt(ANCHORS[st.dlg_d]), g.style.combo_width) {
+            pilot cu = combo_ui()
+            for each a in 0..ANCHORS.length() {
+                if selectable_label(cu, st.dlg_d == a, ANCHORS[a]).clicked { st.dlg_d = a }
+            }
+            combo_end(g)
+        }
+        ui_end_row(g)
+    }
+    grid_end(u, g)
+    if purpose == SIZE_NEW_TILEMAP { weak(u, "The layer gets a tileset of its own. Draw on it to make tiles.") }
+    if purpose == SIZE_SPRITE or purpose == SIZE_SCALE_SELECTION { weak(u, "Pixels are repeated or dropped, never blended.") }
+    buttons(u, confirm)
+    if bt_confirmed {
+        pilot mut params = params_with_int(params_with_int(params_new(), "width", st.dlg_a), "height", st.dlg_b)
+        if purpose == SIZE_CANVAS { params = params_with_text(params, "anchor", ANCHORS[st.dlg_d]) }
+        dg_run(command, params)
+    } else if bt_cancelled {
+        dg_outcome = OC_DISMISSED
+    }
+}
+
+-- Dialog::Tag { index: dlg_a (-1 = a new tag), from: dlg_b, to: dlg_c, direction: dlg_d,
+-- color: dlg_e, name: dlg_text }. Frames are shown counting from 1.
+task tag_dialog(u: Ui, st: AppState) -> void {
+    pilot index = st.dlg_a
+    pilot d = ed_document(st.ed)
+    pilot mut frames = 1
+    if d != 0 { frames = sprite_frame_count(doc_sprite(d)) }
+    if index >= 0 { ui_heading(u, "Edit Tag") } else { ui_heading(u, "New Tag") }
+    pilot g = grid_begin(u, "tag", 2)
+    ui_label(g, "Name")
+    pilot field = te_singleline(st.dlg_text)
+    te_show(g, field)
+    st.dlg_text = field.text
+    ui_end_row(g)
+
+    ui_label(g, "Frames")
+    pilot h = ui_horizontal_begin(g)
+    pilot first = dv_int(st.dlg_b + 1, 1, frames)
+    dv_show(h, first)
+    ui_label(h, "to")
+    pilot last = dv_int(st.dlg_c + 1, 1, frames)
+    dv_show(h, last)
+    st.dlg_b = first.value.to_int() - 1
+    st.dlg_c = last.value.to_int() - 1
+    if st.dlg_c < st.dlg_b { st.dlg_c = st.dlg_b }
+    ui_scope_end(g, h)
+    ui_end_row(g)
+
+    ui_label(g, "Direction")
+    if combo_begin(g, id_word("tag_direction"), wt(dir_name(st.dlg_d)), g.style.combo_width) {
+        pilot cu = combo_ui()
+        for each choice in 0..3 {
+            if selectable_label(cu, st.dlg_d == choice, dir_name(choice)).clicked { st.dlg_d = choice }
+        }
+        combo_end(g)
+    }
+    ui_end_row(g)
+
+    ui_label(g, "Colour")
+    if color_edit_button_srgba_unmultiplied(g, st.dlg_e).changed { st.dlg_e = ce_color }
+    ui_end_row(g)
+    grid_end(u, g)
+    pilot mut delete = false
+    if index >= 0 { delete = ui_button(u, "Delete Tag").clicked }
+
+    pilot mut confirm = "Create"
+    if index >= 0 { confirm = "Change" }
+    buttons(u, confirm)
+    if delete {
+        pilot mut at = index
+        if at < 0 { at = 0 }
+        dg_run("tag.delete", params_with_int(params_new(), "tag", at))
+    } else if bt_confirmed {
+        pilot params = params_with_color(params_with_text(params_with_int(params_with_int(params_with_text(params_new(), "name", st.dlg_text), "from", st.dlg_b), "to", st.dlg_c), "direction", dir_id(st.dlg_d)), "color", st.dlg_e)
+        if index >= 0 { dg_run("tag.edit", params_with_int(params, "tag", index)) } else { dg_run("tag.new", params) }
+    } else if bt_cancelled {
+        dg_outcome = OC_DISMISSED
+    }
+}
+
+-- Dialog::FrameDuration { ms: dlg_a }.
+task frame_duration(u: Ui, st: AppState) -> void {
+    ui_heading(u, "Frame Duration")
+    pilot g = grid_begin(u, "frame_duration", 2)
+    st.dlg_a = int_row(g, "Shown for", st.dlg_a, 1, MAX_FRAME_MS, " ms")
+    grid_end(u, g)
+    weak(u, "Applies to the frames selected in the timeline.")
+    buttons(u, "Set")
+    if bt_confirmed {
+        dg_run("frame.set_duration", params_with_int(params_new(), "ms", st.dlg_a))
+    } else if bt_cancelled {
+        dg_outcome = OC_DISMISSED
+    }
+}
+
+-- Dialog::Ramp { steps: dlg_a }: how many colours the ramp from the primary to the
+-- secondary colour gets.
+task ramp(u: Ui, st: AppState) -> void {
+    ui_heading(u, "Generate Ramp")
+    pilot from = color_to_hex(ed_primary(st.ed))
+    pilot to = color_to_hex(ed_secondary(st.ed))
+    ui_label(u, "From {from} to {to}. The colours are added to the palette.")
+    pilot g = grid_begin(u, "ramp", 2)
+    ui_label(g, "Colours")
+    pilot d = dv_int(st.dlg_a, 2, MAX_RAMP_STEPS)
+    dv_show(g, d)
+    st.dlg_a = d.value.to_int()
+    ui_end_row(g)
+    grid_end(u, g)
+    buttons(u, "Generate")
+    if bt_confirmed {
+        dg_run("palette.generate_ramp", params_with_int(params_new(), "steps", st.dlg_a))
+    } else if bt_cancelled {
+        dg_outcome = OC_DISMISSED
+    }
+}
+
+-- A label with a tooltip.
+task hint_label(u: Ui, text: word, hint: word) -> void {
+    on_hover_text(u, ui_label(u, text), hint)
+}
+
+-- A whole number field with a drag speed and suffix.
+task int_field(u: Ui, value: int, lo: int, hi: int, speed: num, suffix: word) -> int {
+    pilot d = dv_suffix(dv_speed(dv_int(value, lo, hi), speed), suffix)
+    dv_show(u, d)
+    give back d.value.to_int()
+}
+
+-- Dialog::Preferences { theme: dlg_a, history_mb: dlg_b, autosave_minutes: dlg_c,
+-- ui_scale: dlg_x }.
+task preferences(u: Ui, st: AppState) -> void {
+    ui_heading(u, "Preferences")
+    pilot g = grid_begin(u, "preferences", 2)
+    ui_label(g, "Theme")
+    pilot mut shown = "Dark"
+    if st.dlg_a == THEME_LIGHT { shown = "Light" }
+    if combo_begin(g, id_word("preferences_theme"), wt(shown), g.style.combo_width) {
+        pilot cu = combo_ui()
+        if selectable_label(cu, st.dlg_a == THEME_DARK, "Dark").clicked { st.dlg_a = THEME_DARK }
+        if selectable_label(cu, st.dlg_a == THEME_LIGHT, "Light").clicked { st.dlg_a = THEME_LIGHT }
+        combo_end(g)
+    }
+    ui_end_row(g)
+
+    hint_label(g, "Interface size", "How large text and controls are drawn. The sprite is not affected.")
+    pilot percent = dv_suffix(dv_speed(dv_range(dv_new(fround(fmul(st.dlg_x, 100.0))), fmul(UI_SCALE_LOW, 100.0), fmul(UI_SCALE_HIGH, 100.0)), 5.0), " %")
+    dv_show(g, percent)
+    -- Whole steps of 5 %, so that the number shown is the number used.
+    st.dlg_x = fdiv(fmul(fround(fdiv(f32r(percent.value), 5.0)), 5.0), 100.0)
+    ui_end_row(g)
+
+    hint_label(g, "Undo memory", "How much memory the undo history of one sprite may use. The oldest steps are forgotten first.")
+    st.dlg_b = int_field(g, st.dlg_b, HISTORY_MB_LOW, HISTORY_MB_HIGH, 8.0, " MB")
+    ui_end_row(g)
+
+    hint_label(g, "Autosave every", "Sprites with unsaved changes are copied to a recovery folder, and offered back after a crash. 0 turns this off.")
+    st.dlg_c = int_field(g, st.dlg_c, 0, AUTOSAVE_MINUTES_HIGH, 0.2, " min")
+    ui_end_row(g)
+    grid_end(u, g)
+
+    buttons(u, "OK")
+    if bt_confirmed {
+        pilot mut theme = "dark"
+        if st.dlg_a == THEME_LIGHT { theme = "light" }
+        pilot params = params_with_int(params_with_int(params_with_float(params_with_text(params_new(), "theme", theme), "ui_scale", st.dlg_x), "history_mb", st.dlg_b), "autosave_minutes", st.dlg_c)
+        dg_run("prefs.set", params)
+    } else if bt_cancelled {
+        dg_outcome = OC_DISMISSED
+    }
+}
+
+-- Dialog::Timelapse { scale: dlg_a, step_ms: dlg_b }.
+task timelapse(u: Ui, st: AppState) -> void {
+    ui_heading(u, "Export Timelapse")
+    ui_label(u, "How the sprite was made, replayed from the undo history as a GIF.")
+    pilot g = grid_begin(u, "timelapse", 2)
+    st.dlg_a = int_row(g, "Scale", st.dlg_a, 1, MAX_EXPORT_SCALE, "×")
+    ui_label(g, "Time per step")
+    st.dlg_b = int_field(g, st.dlg_b, 10, 2000, 5.0, " ms")
+    ui_end_row(g)
+    pilot d = ed_document(st.ed)
+    if d != 0 {
+        ui_label(g, "Steps")
+        pilot steps = doc_history_cursor(d)
+        hint_label(g, "{steps}", "Undo steps since the sprite was opened. A very long history is thinned out to 400 pictures.")
+        ui_end_row(g)
+    }
+    grid_end(u, g)
+    buttons(u, "Export…")
+    if bt_confirmed {
+        dg_run("file.export_timelapse", params_with_int(params_with_int(params_new(), "scale", st.dlg_a), "step_ms", st.dlg_b))
+    } else if bt_cancelled {
+        dg_outcome = OC_DISMISSED
+    }
+}
+
+-- A whole number field with a prefix ("x ").
+task prefixed(u: Ui, value: int, lo: int, hi: int, prefix: word) -> int {
+    pilot d = dv_prefix(dv_int(value, lo, hi), prefix)
+    dv_show(u, d)
+    give back d.value.to_int()
+}
+
+-- The x, y, w, h fields of a rectangle (rf_x.. in and out).
+pilot mut rf_x = 0
+pilot mut rf_y = 0
+pilot mut rf_w = 0
+pilot mut rf_h = 0
+
+task rect_fields(u: Ui) -> void {
+    pilot h = ui_horizontal_begin(u)
+    rf_x = prefixed(h, rf_x, I32_MIN, I32_MAX, "x ")
+    rf_y = prefixed(h, rf_y, I32_MIN, I32_MAX, "y ")
+    rf_w = prefixed(h, rf_w, 1, MAX_SPRITE_SIZE, "w ")
+    rf_h = prefixed(h, rf_h, 1, MAX_SPRITE_SIZE, "h ")
+    ui_scope_end(u, h)
+}
+
+pilot I32_MIN = -2147483648
+pilot I32_MAX = 2147483647
+
+-- Dialog::Slice { rect: dlg_a..dlg_d, center: dlg_p with dlg_e..dlg_h, pivot: dlg_q with
+-- dlg_i, dlg_j, name: dlg_text }: the selected slice.
+task slice_dialog(u: Ui, st: AppState) -> void {
+    ui_heading(u, "Edit Slice")
+    pilot g = grid_begin(u, "slice", 2)
+    ui_label(g, "Name")
+    pilot field = te_singleline(st.dlg_text)
+    te_show(g, field)
+    st.dlg_text = field.text
+    ui_end_row(g)
+
+    ui_label(g, "Area")
+    rf_x = st.dlg_a
+    rf_y = st.dlg_b
+    rf_w = st.dlg_c
+    rf_h = st.dlg_d
+    rect_fields(g)
+    st.dlg_a = rf_x
+    st.dlg_b = rf_y
+    st.dlg_c = rf_w
+    st.dlg_d = rf_h
+    ui_end_row(g)
+
+    pilot mut nine = st.dlg_p
+    pilot nr = checkbox(g, nine, "9-slice centre")
+    on_hover_text(g, nr, "The part that stretches, measured from the slice's corner")
+    if nr.clicked { nine = not nine }
+    if nine and st.dlg_p {
+        rf_x = st.dlg_e
+        rf_y = st.dlg_f
+        rf_w = st.dlg_g
+        rf_h = st.dlg_h
+        rect_fields(g)
+        st.dlg_e = rf_x
+        st.dlg_f = rf_y
+        st.dlg_g = rf_w
+        st.dlg_h = rf_h
+    } else if nine {
+        -- Switched on: start with the middle third.
+        st.dlg_e = st.dlg_c / 3
+        st.dlg_f = st.dlg_d / 3
+        st.dlg_g = st.dlg_c / 3
+        if st.dlg_g < 1 { st.dlg_g = 1 }
+        st.dlg_h = st.dlg_d / 3
+        if st.dlg_h < 1 { st.dlg_h = 1 }
+    }
+    st.dlg_p = nine
+    ui_end_row(g)
+
+    pilot mut has_pivot = st.dlg_q
+    pilot pr = checkbox(g, has_pivot, "Pivot")
+    on_hover_text(g, pr, "A point to hold the slice by, measured from its corner")
+    if pr.clicked { has_pivot = not has_pivot }
+    if has_pivot and st.dlg_q {
+        pilot h = ui_horizontal_begin(g)
+        st.dlg_i = prefixed(h, st.dlg_i, I32_MIN, I32_MAX, "x ")
+        st.dlg_j = prefixed(h, st.dlg_j, I32_MIN, I32_MAX, "y ")
+        ui_scope_end(g, h)
+    } else if has_pivot {
+        st.dlg_i = st.dlg_c / 2
+        st.dlg_j = st.dlg_d / 2
+    }
+    st.dlg_q = has_pivot
+    ui_end_row(g)
+    grid_end(u, g)
+
+    buttons(u, "Change")
+    if bt_confirmed {
+        pilot mut params = params_with_int(params_with_int(params_with_int(params_with_int(params_with_text(params_new(), "name", st.dlg_text), "x", st.dlg_a), "y", st.dlg_b), "width", st.dlg_c), "height", st.dlg_d)
+        params = params_with_bool(params_with_bool(params, "nine", st.dlg_p), "pivot", st.dlg_q)
+        if st.dlg_p {
+            params = params_with_int(params_with_int(params_with_int(params_with_int(params, "center_x", st.dlg_e), "center_y", st.dlg_f), "center_width", st.dlg_g), "center_height", st.dlg_h)
+        }
+        if st.dlg_q { params = params_with_int(params_with_int(params, "pivot_x", st.dlg_i), "pivot_y", st.dlg_j) }
+        dg_run("slice.edit", params)
+    } else if bt_cancelled {
+        dg_outcome = OC_DISMISSED
+    }
+}
+
+-- Dialog::Export { kind: dlg_a, scale: dlg_b, tag: dlg_c (-1 = all frames), sheet layout:
+-- dlg_d, per_line: dlg_e, padding: dlg_f, trim: dlg_p, json: dlg_q }: a GIF, spritesheet
+-- or PNG sequence export.
+task export_dialog(u: Ui, st: AppState) -> void {
+    pilot kind = st.dlg_a
+    pilot mut title = "Export GIF"
+    pilot mut command = "file.export_gif"
+    if kind == EXPORT_SHEET {
+        title = "Export Spritesheet"
+        command = "file.export_sheet"
+    }
+    if kind == EXPORT_SEQUENCE {
+        title = "Export PNG Sequence"
+        command = "file.export_sequence"
+    }
+    pilot d = ed_document(st.ed)
+    pilot mut tags = 0
+    if d != 0 { tags = sprite_tags(doc_sprite(d)) }
+    pilot mut count = 0
+    if tags != 0 { count = hp_len(tags) }
+    -- The tag may have been deleted since the dialog was filled in.
+    if st.dlg_c >= count { st.dlg_c = -1 }
+
+    ui_heading(u, title)
+    pilot g = grid_begin(u, "export", 2)
+    ui_label(g, "Frames")
+    pilot mut shown = "All frames"
+    if st.dlg_c >= 0 { shown = tag_name(hp_get(tags, st.dlg_c)) }
+    if combo_begin(g, id_word("export_tag"), wt(shown), g.style.combo_width) {
+        pilot cu = combo_ui()
+        if selectable_label(cu, st.dlg_c == -1, "All frames").clicked { st.dlg_c = -1 }
+        for each at in 0..count {
+            if selectable_label(cu, st.dlg_c == at, tag_name(hp_get(tags, at))).clicked { st.dlg_c = at }
+        }
+        combo_end(g)
+    }
+    ui_end_row(g)
+
+    if kind == EXPORT_SHEET {
+        ui_label(g, "Layout")
+        if combo_begin(g, id_word("export_layout"), wt(sheet_layout_name(st.dlg_d)), g.style.combo_width) {
+            pilot cu = combo_ui()
+            for each choice in 0..SHEET_LAYOUT_COUNT {
+                if selectable_label(cu, st.dlg_d == choice, sheet_layout_name(choice)).clicked { st.dlg_d = choice }
+            }
+            combo_end(g)
+        }
+        ui_end_row(g)
+        if st.dlg_d != SHEET_PACKED {
+            if st.dlg_d == SHEET_ROWS { ui_label(g, "Frames per row") } else { ui_label(g, "Frames per column") }
+            pilot pl = dv_int(st.dlg_e, 0, 1024)
+            on_hover_text(g, dv_show(g, pl), "0 puts every frame in one line")
+            st.dlg_e = pl.value.to_int()
+            ui_end_row(g)
+        }
+        st.dlg_f = int_row(g, "Padding", st.dlg_f, 0, 64, " px")
+        ui_label(g, "")
+        if checkbox(g, st.dlg_p, "Trim frames to what is drawn").clicked { st.dlg_p = not st.dlg_p }
+        ui_end_row(g)
+        ui_label(g, "")
+        if checkbox(g, st.dlg_q, "Write metadata (.json)").clicked { st.dlg_q = not st.dlg_q }
+        ui_end_row(g)
+    } else {
+        st.dlg_b = int_row(g, "Scale", st.dlg_b, 1, MAX_EXPORT_SCALE, "×")
+    }
+    grid_end(u, g)
+    if kind == EXPORT_GIF { weak(u, "A GIF has no half-transparent pixels: they become solid.") }
+
+    buttons(u, "Export…")
+    if bt_confirmed {
+        pilot mut params = params_with_int(params_new(), "tag", st.dlg_c)
+        if kind == EXPORT_SHEET {
+            params = params_with_bool(params_with_bool(params_with_int(params_with_int(params_with_text(params, "layout", sheet_layout_id(st.dlg_d)), "per_line", st.dlg_e), "padding", st.dlg_f), "trim", st.dlg_p), "json", st.dlg_q)
+        } else {
+            params = params_with_int(params, "scale", st.dlg_b)
+        }
+        dg_run(command, params)
+    } else if bt_cancelled {
+        dg_outcome = OC_DISMISSED
+    }
 }
