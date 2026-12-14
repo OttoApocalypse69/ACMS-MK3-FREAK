@@ -23,7 +23,7 @@ use self::style::{Style, TRANSPARENT, Tokens, tokens, text_color, strong_text_co
 use self::context::{id_new, id_with, id_word, id_with_word, in_ppp, in_has_pointer, in_px, in_py, in_released, in_scroll_x, in_scroll_y, in_dx, in_dy, layer_id_at, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, SENSE_FOCUSABLE}
 use self::input::{ps_any_released, ps_any_click, ps_has_latest, ps_latest_x, ps_latest_y}
 use self::shapes::{SK_INSIDE, SK_OUTSIDE}
-use self::heap::{hp_new, hp_len, hp_get, hp_push, hp_with_capacity}
+use self::heap::{hp_new, hp_len, hp_get, hp_push, hp_remove, hp_with_capacity}
 use self::ui::{Ui, Response, layout_top_down_justified, layout_left_to_right, ui_child, ui_end, ui_new, ui_stk_set, ub_new, ub_max_rect, ub_layout, ub_id_salt, ub_layer, ui_style_mut, ui_set_clip_rect, ui_clip, ui_layer, ui_available_width, ui_available_height, ui_available_rect_before_wrap, ui_expand_to_include_rect, ui_allocate_exact_size, ae_rect, ui_allocate_space, ui_allocate_rect, ui_interact, painter_rect_at, painter_hline, painter_line_segment, painter_galley, galley_w, galley_h}
 use self::widgets::{wt, wt_galley}
 use self::containers::{Frame, FramePrep, frame_new, frame_inner_margin, frame_begin, frame_end}
@@ -214,6 +214,11 @@ pilot mut dk_tabs: List<int> = [0]
 pilot mut dk_active: List<int> = [0]
 pilot mut dk_scroll: List<num> = [0.0]
 pilot mut dk_focused = -1
+-- Whether the dock is being shown (between dock_begin and dock_end): the tree must not be
+-- replaced then.
+pilot mut da_showing = false
+-- DockState::focused_surface: the main surface once a split or a click focused it.
+pilot mut dk_surface_focused = false
 
 task dk_clear() -> void {
     dk_kind.clear()
@@ -299,6 +304,7 @@ task dock_new(tabs: int) -> void {
     dk_tabs[0] = tabs
     dk_active[0] = 0
     dk_focused = -1
+    dk_surface_focused = false
     dk_close.clear()
 }
 
@@ -478,6 +484,7 @@ task dock_begin(u: Ui, style: DockStyle) -> void {
     da_id = id_word("egui_dock::DockArea")
     da_next = 0
     da_new_focused = -1
+    da_showing = true
     if not ps_any_released() {
         da_has_last_hover = ps_has_latest
         da_last_hover_x = ps_latest_x
@@ -589,7 +596,11 @@ task dock_end(u: Ui) -> void {
     for each i in 0..dk_len() {
         if dk_is_parent(i) { show_separator(u, i) }
     }
-    if da_new_focused >= 0 { dk_focused = da_new_focused }
+    if da_new_focused >= 0 {
+        dk_focused = da_new_focused
+        dk_surface_focused = true
+    }
+    da_showing = false
 }
 
 -- tab_bar: the bar's outer rect.
@@ -843,4 +854,238 @@ task show_separator(u: Ui, i: int) -> void {
         if f > hi { f = hi }
         dk_frac[i] = f
     }
+}
+
+-- ---------------------------------------------------------------------------
+-- Reading and changing the tree from outside (DockState::find_tab, remove_tab, iter_all_tabs),
+-- and what acms::dock_json needs to write and read it.
+
+
+task dock_busy() -> bool {
+    give back da_showing
+}
+
+task dock_node_count() -> int {
+    give back dk_len()
+}
+
+task dock_node_kind(i: int) -> int {
+    give back dk_kind[i]
+}
+
+task dock_node_fraction(i: int) -> num {
+    give back dk_frac[i]
+}
+
+task dock_node_rect(i: int) -> ERect {
+    give back dk_rect(i)
+}
+
+task dock_node_scroll(i: int) -> num {
+    give back dk_scroll[i]
+}
+
+-- Tree::focused_node, or -1.
+task dock_focused_node() -> int {
+    give back dk_focused
+}
+
+task dock_focused_surface() -> bool {
+    give back dk_surface_focused
+}
+
+-- The tab's leaf, or -1; its place in the leaf goes to df_index.
+pilot mut df_index = 0
+
+task dock_find_tab(tab: int) -> int {
+    for each i in 0..dk_len() {
+        if dk_kind[i] == NK_LEAF {
+            pilot tabs = dk_tabs[i]
+            for each k in 0..hp_len(tabs) {
+                if hp_get(tabs, k) == tab {
+                    df_index = k
+                    give back i
+                }
+            }
+        }
+    }
+    give back -1
+}
+
+-- Every tab, leaf by leaf (DockState::iter_all_tabs on the main surface).
+task dock_all_tabs() -> List<int> {
+    pilot mut out: List<int> = []
+    for each i in 0..dk_len() {
+        if dk_kind[i] == NK_LEAF {
+            pilot tabs = dk_tabs[i]
+            for each k in 0..hp_len(tabs) { out.push(hp_get(tabs, k)) }
+        }
+    }
+    give back out
+}
+
+-- LeafNode::remove_tab, then Tree::remove_leaf when the leaf is left without tabs.
+task dock_remove_tab(node: int, index: int) -> void {
+    pilot tabs = dk_tabs[node]
+    if index <= dk_active[node] and dk_active[node] > 0 { dk_active[node] = dk_active[node] - 1 }
+    hp_remove(tabs, index)
+    if hp_len(tabs) == 0 { dock_remove_leaf(node) }
+}
+
+-- Tree::first_leaf.
+task dk_first_leaf(top: int) -> int {
+    pilot left = 2 * top + 1
+    pilot right = left + 1
+    if left < dk_len() and dk_kind[left] == NK_LEAF { give back left }
+    if right < dk_len() and dk_kind[right] == NK_LEAF { give back right }
+    pilot lp = dk_is_parent(left)
+    pilot rp = dk_is_parent(right)
+    if lp {
+        pilot found = dk_first_leaf(left)
+        if found >= 0 or not rp { give back found }
+    }
+    if rp { give back dk_first_leaf(right) }
+    give back -1
+}
+
+task dk_set_empty(i: int) -> void {
+    dk_kind[i] = NK_EMPTY
+    dk_frac[i] = 0.5
+    dk_tabs[i] = -1
+    dk_active[i] = 0
+    dk_scroll[i] = 0.0
+    dk_set_rect(i, rect(inf(), inf(), 0.0 - inf(), 0.0 - inf()))
+}
+
+-- Moves node src into dst, leaving src empty.
+task dk_move(src: int, dst: int) -> void {
+    dk_kind[dst] = dk_kind[src]
+    dk_frac[dst] = dk_frac[src]
+    dk_tabs[dst] = dk_tabs[src]
+    dk_active[dst] = dk_active[src]
+    dk_scroll[dst] = dk_scroll[src]
+    dk_set_rect(dst, dk_rect(src))
+    dk_set_empty(src)
+}
+
+-- Tree::remove_leaf: the sibling's subtree moves up into the parent's place.
+task dock_remove_leaf(node: int) -> void {
+    if node == 0 {
+        dk_clear()
+        dk_focused = -1
+        give back
+    }
+    pilot parent = (node - 1) / 2
+    pilot is_left = node % 2 == 1
+    if node == dk_focused {
+        dk_focused = -1
+        pilot mut n = node
+        pilot mut looking = true
+        while looking and n > 0 {
+            pilot p = (n - 1) / 2
+            pilot mut next = 2 * p + 1
+            if n % 2 == 1 { next = 2 * p + 2 }
+            if next < dk_len() and dk_kind[next] == NK_LEAF {
+                dk_focused = next
+                looking = false
+            } else {
+                pilot first = dk_first_leaf(next)
+                if first >= 0 {
+                    dk_focused = first
+                    looking = false
+                }
+            }
+            n = p
+        }
+    }
+    dk_set_empty(parent)
+    dk_set_empty(node)
+    pilot mut level = 0
+    pilot mut going = true
+    while going {
+        pilot base = 1 << level
+        pilot dst = (parent + 1) * base - 1
+        pilot count = base
+        pilot sbase = 1 << (level + 1)
+        -- The sibling's half of the next level down.
+        pilot mut src = (parent + 1) * sbase + sbase / 2 - 1
+        if not is_left { src = (parent + 1) * sbase - 1 }
+        for each k in 0..count {
+            if going {
+                if src + k >= dk_len() {
+                    going = false
+                } else {
+                    if src + k == dk_focused { dk_focused = dst + k }
+                    dk_move(src + k, dst + k)
+                }
+            }
+        }
+        level = level + 1
+    }
+    -- No trailing empty nodes under a node that is not a parent.
+    pilot mut trimming = true
+    while trimming and dk_len() > 0 {
+        pilot last = dk_len() - 1
+        if dk_kind[last] == NK_EMPTY and last > 0 and not dk_is_parent((last - 1) / 2) {
+            dk_pop()
+        } else {
+            trimming = false
+        }
+    }
+}
+
+task dk_pop() -> void {
+    pilot n = dk_len() - 1
+    pilot mut kind: List<int> = []
+    pilot mut frac: List<num> = []
+    pilot mut x0: List<num> = []
+    pilot mut y0: List<num> = []
+    pilot mut x1: List<num> = []
+    pilot mut y1: List<num> = []
+    pilot mut tabs: List<int> = []
+    pilot mut active: List<int> = []
+    pilot mut scroll: List<num> = []
+    for each i in 0..n {
+        kind.push(dk_kind[i])
+        frac.push(dk_frac[i])
+        x0.push(dk_x0[i])
+        y0.push(dk_y0[i])
+        x1.push(dk_x1[i])
+        y1.push(dk_y1[i])
+        tabs.push(dk_tabs[i])
+        active.push(dk_active[i])
+        scroll.push(dk_scroll[i])
+    }
+    dk_kind = kind
+    dk_frac = frac
+    dk_x0 = x0
+    dk_y0 = y0
+    dk_x1 = x1
+    dk_y1 = y1
+    dk_tabs = tabs
+    dk_active = active
+    dk_scroll = scroll
+}
+
+-- Building a tree node by node (acms::dock_json reading a saved layout).
+task dock_load_begin() -> void {
+    dk_clear()
+    dk_focused = -1
+    dk_surface_focused = false
+    dk_close.clear()
+}
+
+task dock_load_node(kind: int, fraction: num, tabs: int, active: int, scroll: num) -> void {
+    dk_push_empty()
+    pilot i = dk_len() - 1
+    dk_kind[i] = kind
+    if kind != NK_EMPTY { dk_frac[i] = f32r(fraction) }
+    dk_tabs[i] = tabs
+    dk_active[i] = active
+    dk_scroll[i] = f32r(scroll)
+}
+
+task dock_load_end(focused: int, surface_focused: bool) -> void {
+    dk_focused = focused
+    dk_surface_focused = surface_focused
 }
