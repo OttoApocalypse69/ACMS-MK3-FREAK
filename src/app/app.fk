@@ -32,7 +32,7 @@ use self::settings::{settings_paths_user, settings_paths_in_dir, settings_load, 
 use self::iofile::{io_read_file, io_status, io_message}
 use self::text_edit::{text_edit_focused}
 use self::layouts::{P_CANVAS, P_TOOLS, P_TOOL_OPTIONS, P_COLOUR, P_PALETTE, P_LAYERS, P_TIMELINE, P_TILESET, P_HISTORY, P_PREVIEW, P_SCRIPT_CONSOLE, P_LOG, layout_default}
-use self::dock::{dock_tab_info, acms_dock_style, dock_begin, dock_next, dock_tab, dock_tab_ui, dock_leaf_end, dock_end}
+use self::dock::{dock_tab_info, dock_tab_body_override, acms_dock_style, dock_begin, dock_next, dock_tab, dock_tab_ui, dock_leaf_end, dock_end}
 use self::appstate::{AppState, DLG_NONE, KC_BIND, KC_UNBIND, KC_CLEAR, KC_RESET, kc_kind, kc_command, kc_keys, kc_clear, log_push, app_state_new, st_open_document, st_document_title, st_title_of}
 use self::commands::{commands_new, cmd_run, cmd_run0}
 use self::command::{params_new, params_with_int, params_free}
@@ -261,6 +261,8 @@ task app_pass_at(w: num, h: num, time: num) -> void {
     pilot cp = central_begin(root, frame_fill(frame_new(), tokens(app_theme).surface))
     pilot du = cp.content
     dock_tab_info(P_CANVAS, document_title(), false, false, false)
+    -- PanelViewer::tab_style_override: the canvas sits on the theme's surface colour.
+    dock_tab_body_override(P_CANVAS, 0.0, tokens(app_flags.theme).surface)
     dock_begin(du, acms_dock_style(du.style, app_theme))
     pilot has_doc = ed_document(app_ed) != 0
     while dock_next(du) {
