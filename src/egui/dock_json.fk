@@ -1,0 +1,256 @@
+-- acms::dock_json: the dock tree (acms::dock) as egui_dock 0.21's DockState serde JSON, so a
+-- layout one app saves the other can read.
+--
+--     pilot node = dock_to_json(names)        -- a json tree (acms::json); names[tab] = its name
+--     dock_from_json(node, names)             -- false when it can't be read: the tree is kept
+--
+-- dock_to_json writes what serde_json::to_value gives: object keys sorted (a serde_json Value
+-- has no field order), f32 values widened to f64, rects that were never laid out (infinite)
+-- as null. Only the main surface is written and read; windows are not ported. A leaf's
+-- viewport is not kept: it is written as never laid out, and both are worked out again when
+-- the dock is shown.
+use self::table::{wt_new, wt_get}
+use self::heap::{hp_with_capacity, hp_push, hp_len, hp_get, hp_free}
+use self::json::{JS_NULL, JS_BOOL, JS_INT, JS_NUMBER, JS_STRING, JS_ARRAY, JS_OBJECT, js_node, js_new_null, js_new_bool, js_new_int, js_new_text, js_new_array, js_new_object, js_set, js_push, js_kind, js_len, js_at, js_key_at, js_get, js_int, js_bool, js_text}
+use self::emath::{ERect, rect}
+use self::drag_value::{format_decimals}
+use self::dock::{NK_EMPTY, NK_LEAF, NK_HORIZONTAL, NK_VERTICAL, dock_node_count, dock_node_kind, dock_node_fraction, dock_node_rect, dock_node_scroll, dock_leaf_tabs, dock_leaf_active, dock_focused_node, dock_focused_surface, dock_load_begin, dock_load_node, dock_load_end}
+
+-- serde_json's text for an f64 (ryu): the fewest decimals (at least one) that read back as
+-- the same number. The decimals are worked out exactly (num's own text has only 10 digits).
+-- (ryu's exponent form for huge and tiny values is not reproduced.)
+task json_float_text(v: num) -> word {
+    for each d in 1..25 {
+        pilot t = exact_decimals(v, d)
+        if t.to_num() == v { give back t }
+    }
+    give back format_decimals(v, 17)
+}
+
+-- v rounded to `decimals` places (half away from zero), from its exact binary value. Values
+-- whose fraction needs more than 59 bits fall back to format_decimals.
+task exact_decimals(v: num, decimals: int) -> word {
+    if v != v or v == 1.0 / 0.0 or v == 0.0 - 1.0 / 0.0 { give back format_decimals(v, decimals) }
+    pilot neg = v < 0.0
+    pilot mut a = v
+    if neg { a = 0.0 - v }
+    if a >= 4000000000000000000.0 { give back format_decimals(v, decimals) }
+    pilot ip = math::floor(a)
+    pilot mut frac = a - ip
+    pilot mut k = 0
+    while frac != math::floor(frac) and k < 60 {
+        frac = frac * 2.0
+        k = k + 1
+    }
+    if frac != math::floor(frac) { give back format_decimals(v, decimals) }
+    pilot den = 1 << k
+    pilot mut n = frac.to_int()
+    pilot mut digits: List<int> = []
+    for each i in 0..decimals {
+        n = n * 10
+        digits.push(n / den)
+        n = n % den
+    }
+    -- Round half away from zero on what is left.
+    pilot mut whole = ip.to_int()
+    if n * 2 >= den {
+        pilot mut i = decimals - 1
+        pilot mut carry = true
+        while carry and i >= 0 {
+            if digits[i] == 9 {
+                digits[i] = 0
+                i = i - 1
+            } else {
+                digits[i] = digits[i] + 1
+                carry = false
+            }
+        }
+        if carry { whole = whole + 1 }
+    }
+    pilot mut out = whole.to_word()
+    if decimals > 0 {
+        out = out + "."
+        for each i in 0..decimals { out = out + digits[i].to_word() }
+    }
+    if neg { out = "-" + out }
+    give back out
+}
+
+-- A number node, or null for a value JSON can't hold (serde_json writes those as null).
+task json_float(v: num) -> int {
+    if v != v or v == 1.0 / 0.0 or v == 0.0 - 1.0 / 0.0 { give back js_new_null() }
+    give back js_node(JS_NUMBER, wt_new(json_float_text(v)), 0)
+}
+
+-- A number from a number node, or `fallback` for anything else.
+task json_number(n: int, fallback: num) -> num {
+    if n == 0 { give back fallback }
+    pilot kind = js_kind(n)
+    if kind == JS_INT { give back js_int(n).to_num() }
+    if kind == JS_NUMBER { give back wt_get(hp_get(n, 1)).to_num() }
+    give back fallback
+}
+
+task dj_pos(x: num, y: num) -> int {
+    pilot o = js_new_object()
+    js_set(o, "x", json_float(x))
+    js_set(o, "y", json_float(y))
+    give back o
+}
+
+task dj_rect(r: ERect) -> int {
+    pilot o = js_new_object()
+    js_set(o, "max", dj_pos(r.x1, r.y1))
+    js_set(o, "min", dj_pos(r.x0, r.y0))
+    give back o
+}
+
+task dj_unset_rect() -> int {
+    pilot big = 1.0 / 0.0
+    give back dj_rect(rect(big, big, 0.0 - big, 0.0 - big))
+}
+
+task dj_node(i: int, names: List<word>) -> int {
+    pilot kind = dock_node_kind(i)
+    if kind == NK_EMPTY { give back js_new_text("Empty") }
+    pilot body = js_new_object()
+    if kind == NK_LEAF {
+        js_set(body, "active", js_new_int(dock_leaf_active(i)))
+        js_set(body, "collapsed", js_new_bool(false))
+        js_set(body, "rect", dj_rect(dock_node_rect(i)))
+        js_set(body, "scroll", json_float(dock_node_scroll(i)))
+        js_set(body, "tab_bar_hidden", js_new_bool(false))
+        pilot tabs = js_new_array()
+        pilot h = dock_leaf_tabs(i)
+        for each k in 0..hp_len(h) { js_push(tabs, js_new_text(names[hp_get(h, k)])) }
+        js_set(body, "tabs", tabs)
+        js_set(body, "viewport", dj_unset_rect())
+    } else {
+        js_set(body, "collapsed_leaf_count", js_new_int(0))
+        js_set(body, "fraction", json_float(dock_node_fraction(i)))
+        js_set(body, "fully_collapsed", js_new_bool(false))
+        js_set(body, "rect", dj_rect(dock_node_rect(i)))
+    }
+    pilot out = js_new_object()
+    if kind == NK_LEAF { js_set(out, "Leaf", body) }
+    if kind == NK_HORIZONTAL { js_set(out, "Horizontal", body) }
+    if kind == NK_VERTICAL { js_set(out, "Vertical", body) }
+    give back out
+}
+
+-- serde_json::to_value(&dock_state).
+task dock_to_json(names: List<word>) -> int {
+    pilot nodes = js_new_array()
+    for each i in 0..dock_node_count() { js_push(nodes, dj_node(i, names)) }
+    pilot tree = js_new_object()
+    js_set(tree, "collapsed", js_new_bool(false))
+    js_set(tree, "collapsed_leaf_count", js_new_int(0))
+    if dock_focused_node() >= 0 { js_set(tree, "focused_node", js_new_int(dock_focused_node())) } else { js_set(tree, "focused_node", js_new_null()) }
+    js_set(tree, "nodes", nodes)
+    pilot main = js_new_object()
+    js_set(main, "Main", tree)
+    pilot surfaces = js_new_array()
+    js_push(surfaces, main)
+    pilot root = js_new_object()
+    if dock_focused_surface() { js_set(root, "focused_surface", js_new_int(0)) } else { js_set(root, "focused_surface", js_new_null()) }
+    js_set(root, "surfaces", surfaces)
+    give back root
+}
+
+-- What the last dock_from_json found wrong.
+pilot mut dj_why: word = ""
+
+-- The node's one "Leaf" / "Horizontal" / "Vertical" field, or -1 when it is none of them.
+task dj_kind_of(n: int) -> int {
+    if js_kind(n) == JS_STRING {
+        if js_text(n) == "Empty" { give back NK_EMPTY }
+        give back -1
+    }
+    if js_kind(n) != JS_OBJECT or js_len(n) != 1 { give back -1 }
+    pilot k = js_key_at(n, 0)
+    if js_kind(js_at(n, 0)) != JS_OBJECT { give back -1 }
+    if k == "Leaf" { give back NK_LEAF }
+    if k == "Horizontal" { give back NK_HORIZONTAL }
+    if k == "Vertical" { give back NK_VERTICAL }
+    give back -1
+}
+
+task dj_tab_of(name: word, names: List<word>) -> int {
+    for each t in 0..names.length() {
+        if names[t] == name { give back t }
+    }
+    give back -1
+}
+
+task dj_fail(why: word) -> bool {
+    dj_why = why
+    give back false
+}
+
+-- serde_json::from_value::<DockState<Tab>>: replaces the tree with the one in `root`. Fields
+-- left out take egui_dock's defaults (serde(default)), as in Rust.
+task dock_from_json(root: int, names: List<word>) -> bool {
+    dj_why = ""
+    if root == 0 or js_kind(root) != JS_OBJECT { give back dj_fail("the layout is not an object") }
+    pilot surfaces = js_get(root, "surfaces")
+    if surfaces == 0 or js_kind(surfaces) != JS_ARRAY or js_len(surfaces) == 0 { give back dj_fail("the layout has no surfaces") }
+    pilot main = js_at(surfaces, 0)
+    if js_kind(main) != JS_OBJECT or js_len(main) != 1 or js_key_at(main, 0) != "Main" { give back dj_fail("the first surface is not the main one") }
+    pilot tree = js_at(main, 0)
+    if js_kind(tree) != JS_OBJECT { give back dj_fail("the main surface is not a tree") }
+    pilot nodes = js_get(tree, "nodes")
+    if nodes != 0 and js_kind(nodes) != JS_ARRAY { give back dj_fail("the nodes are not a list") }
+    -- Check everything before the tree is touched.
+    pilot mut kinds: List<int> = []
+    pilot mut count = 0
+    if nodes != 0 { count = js_len(nodes) }
+    for each i in 0..count {
+        pilot n = js_at(nodes, i)
+        pilot kind = dj_kind_of(n)
+        if kind < 0 { give back dj_fail("node {i} is not a node") }
+        if kind == NK_LEAF {
+            pilot tabs = js_get(js_at(n, 0), "tabs")
+            if tabs != 0 {
+                if js_kind(tabs) != JS_ARRAY { give back dj_fail("the tabs of node {i} are not a list") }
+                for each k in 0..js_len(tabs) {
+                    pilot t = js_at(tabs, k)
+                    if js_kind(t) != JS_STRING { give back dj_fail("a tab of node {i} is not a name") }
+                    if dj_tab_of(js_text(t), names) < 0 {
+                        pilot bad = js_text(t)
+                        give back dj_fail("unknown tab `{bad}`")
+                    }
+                }
+            }
+        }
+        kinds.push(kind)
+    }
+    pilot focused = js_get(tree, "focused_node")
+    pilot mut focus = -1
+    if focused != 0 and js_kind(focused) == JS_INT { focus = js_int(focused) }
+    pilot fs = js_get(root, "focused_surface")
+    pilot surface_focused = fs != 0 and js_kind(fs) == JS_INT
+    dock_load_begin()
+    for each i in 0..count {
+        pilot body = js_at(js_at(nodes, i), 0)
+        pilot kind = kinds[i]
+        if kind == NK_EMPTY {
+            dock_load_node(NK_EMPTY, 0.5, -1, 0, 0.0)
+        } else {
+            if kind == NK_LEAF {
+                pilot h = hp_with_capacity(4)
+                pilot tabs = js_get(body, "tabs")
+                if tabs != 0 {
+                    for each k in 0..js_len(tabs) { hp_push(h, dj_tab_of(js_text(js_at(tabs, k)), names)) }
+                }
+                pilot mut active = 0
+                pilot a = js_get(body, "active")
+                if a != 0 and js_kind(a) == JS_INT { active = js_int(a) }
+                dock_load_node(NK_LEAF, 0.5, h, active, json_number(js_get(body, "scroll"), 0.0))
+            } else {
+                dock_load_node(kind, json_number(js_get(body, "fraction"), 0.5), -1, 0, 0.0)
+            }
+        }
+    }
+    dock_load_end(focus, surface_focused)
+    give back true
+}

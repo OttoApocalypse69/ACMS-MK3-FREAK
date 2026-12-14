@@ -10,7 +10,7 @@ use self::json::{JS_NULL, JS_BOOL, JS_INT, JS_NUMBER, JS_STRING, JS_ARRAY, JS_OB
 use self::table::{wt_new, wt_get}
 use self::heap::{hp_get}
 use self::color::{color_to_hex}
-use self::drag_value::{format_decimals}
+use self::dock_json::{json_float_text}
 
 pilot KM_DEFAULTS = "Ctrl+N file.new|Ctrl+O file.open|Ctrl+S file.save|Ctrl+Shift+S file.save_as|Ctrl+E file.export_png|Ctrl+W file.close|Ctrl+Tab doc.next|Ctrl+Shift+Tab doc.previous|Ctrl+Q app.quit|Ctrl+X edit.cut|Ctrl+C edit.copy|Ctrl+V edit.paste|Delete edit.clear|Ctrl+A select.all|Ctrl+D select.none|Ctrl+Shift+I select.invert|Ctrl+Z edit.undo|Ctrl+Shift+Z edit.redo|Ctrl+Y edit.redo|B tool.pencil|E tool.eraser|I tool.eyedropper|L tool.line|U tool.rectangle|Shift+U tool.ellipse|G tool.bucket|Shift+G tool.gradient|V tool.move|M tool.select_rectangle|Q tool.lasso|W tool.magic_wand|X color.swap|Ctrl+Shift+N layer.new|Ctrl+B brush.from_selection|Alt+N frame.new|Alt+D frame.duplicate|Period frame.next|Comma frame.previous|Home frame.first|End frame.last|Enter playback.toggle|F3 onion.toggle|T tool.tile_stamp|C tool.slice|F2 layer.rename|Ctrl+Plus view.zoom_in|Ctrl+Equals view.zoom_in|Ctrl+Minus view.zoom_out|Ctrl+0 view.zoom_fit|Ctrl+G view.toggle_grid|Ctrl+Shift+P view.command_palette|Ctrl+K view.command_palette|Ctrl+Shift+T view.toggle_theme|Ctrl+Shift+R view.reset_layout"
 
@@ -424,22 +424,11 @@ task params_to_json(p: int) -> int {
         pilot raw = params_raw_at(p, i)
         if kind == PARAM_BOOL { js_set(obj, name, js_new_bool(raw != 0)) }
         if kind == PARAM_INT { js_set(obj, name, js_new_int(raw)) }
-        if kind == PARAM_FLOAT { js_set(obj, name, js_node(JS_NUMBER, wt_new(float_text(cf_get(raw))), 0)) }
+        if kind == PARAM_FLOAT { js_set(obj, name, js_node(JS_NUMBER, wt_new(json_float_text(cf_get(raw))), 0)) }
         if kind == PARAM_TEXT { js_set(obj, name, js_new_text(wt_get(raw))) }
         if kind == PARAM_COLOR { js_set(obj, name, js_new_text(color_to_hex(raw))) }
     }
     give back obj
-}
-
--- serde_json's float text, for the values a keymap file holds: the fewest decimals (at least
--- one) that read back as the same number. (ryu's exponent form for huge and tiny values is
--- not reproduced.)
-task float_text(v: num) -> word {
-    for each d in 1..18 {
-        pilot t = format_decimals(v, d)
-        if t.to_num() == v { give back t }
-    }
-    give back "{v}"
 }
 
 -- Whether binding i of the keymap and the default binding hold the same action.
@@ -526,7 +515,7 @@ task km_line(i: int) -> word {
             t = t + params_name_at(p, k) + "="
             if kind == PARAM_BOOL { t = t + "Bool({raw})" }
             if kind == PARAM_INT { t = t + "Int({raw})" }
-            if kind == PARAM_FLOAT { t = t + "Float(" + float_text(cf_get(raw)) + ")" }
+            if kind == PARAM_FLOAT { t = t + "Float(" + json_float_text(cf_get(raw)) + ")" }
             if kind == PARAM_TEXT { t = t + "Text(" + wt_get(raw) + ")" }
             if kind == PARAM_COLOR { t = t + "Color(" + color_to_hex(raw) + ")" }
         }
