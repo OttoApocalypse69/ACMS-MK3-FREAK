@@ -28,6 +28,11 @@
 --         all of its text selected,
 --   p229: "128" typed over it; p229/soft8.png is the Rust frame,
 --   p233: Enter: the field closes and red becomes 128.
+--   p245: the Symmetry combo clicked: its menu popup's sizing pass (invisible),
+--   p246, p250: the popup fading in, above the button (no room below),
+--   p270: the popup fully shown; p270/soft8.png is the Rust frame,
+--   p282: the pointer on "Horizontal",
+--   p286: "Horizontal" clicked: the popup closes and the symmetry is horizontal.
 use std::test::{test_assert, test_assert_int}
 use self::atlas::{TF_TWO_COVERAGE, at_new}
 use self::font::{fn_forget_allocations}
@@ -42,7 +47,7 @@ use self::image::{img_get}
 use self::png::{png_decode}
 use self::iofile::{io_read_file}
 
-pilot SCRIPT = "12 move 40 109; 16 press 0; 18 release 0; 24 move 345 603; 26 press 0; 28 release 0; 34 move 20 86; 36 press 0; 38 release 0; 40 move 400 150; 42 press 0; 44 move 500 200; 46 move 600 300; 48 release 0; 52 wheel line 0 1; 58 press 2; 60 move 620 340; 62 release 2; 70 move 40 132; 124 move 1025 678; 166 press 0; 168 release 0; 176 move 1022 593; 178 press 0; 180 release 0; 200 move 1180 89; 202 press 0; 204 release 0; 208 mods 10; 208 key A 1; 209 key A 0; 210 mods 0; 212 text ff0000; 214 key Enter 1; 215 key Enter 0; 220 move 1110 122; 222 press 0; 224 release 0; 228 text 128; 230 key Enter 1; 231 key Enter 0"
+pilot SCRIPT = "12 move 40 109; 16 press 0; 18 release 0; 24 move 345 603; 26 press 0; 28 release 0; 34 move 20 86; 36 press 0; 38 release 0; 40 move 400 150; 42 press 0; 44 move 500 200; 46 move 600 300; 48 release 0; 52 wheel line 0 1; 58 press 2; 60 move 620 340; 62 release 2; 70 move 40 132; 124 move 1025 678; 166 press 0; 168 release 0; 176 move 1022 593; 178 press 0; 180 release 0; 200 move 1180 89; 202 press 0; 204 release 0; 208 mods 10; 208 key A 1; 209 key A 0; 210 mods 0; 212 text ff0000; 214 key Enter 1; 215 key Enter 0; 220 move 1110 122; 222 press 0; 224 release 0; 228 text 128; 230 key Enter 1; 231 key Enter 0; 240 move 1040 628; 242 press 0; 244 release 0; 280 move 1040 484; 282 press 0; 284 release 0"
 pilot DIR = "tests/samples/screens/interact/"
 
 pilot mut pass = 0
@@ -112,4 +117,13 @@ task main() {
     say "p229 pixels like Rust: {edited} of 1024000"
     test_assert("p229: at least 99.9% of the Rust frame", edited * 1000 >= 1280 * 800 * 999)
     check_at(233, "R value applied with Enter")
+    check_at(245, "combo popup sizing pass")
+    check_at(246, "combo popup fades in")
+    check_at(250, "combo popup still fading in")
+    check_at(270, "combo popup shown")
+    pilot popup = sc_paint(DIR + "p270/soft8.png")
+    say "p270 pixels like Rust: {popup} of 1024000"
+    test_assert("p270: at least 99.9% of the Rust frame", popup * 1000 >= 1280 * 800 * 999)
+    check_at(282, "combo item hovered")
+    check_at(286, "combo item picked")
 }
