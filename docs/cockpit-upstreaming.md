@@ -32,7 +32,7 @@ to OpenGL. Its pixels and shapes are checked against Rust egui pass by pass.
 | Containers | `src/egui/containers.fk` (Frame, panels, menu bar), `scroll.fk` (ScrollArea) | egui containers | done | none |
 | Areas, popups, tooltips | `src/egui/popup.fk` (+ Memory's open popup in `context.fk`) | egui Area, Popup (memory open state, close on click/Escape), Tooltip, MenuState | done | none |
 | Menus | `src/egui/menu.fk` (+ menu bar in `containers.fk`) | egui MenuBar, MenuButton, SubMenuButton/SubMenu | done 2026-12-14 (default MenuConfig only) | none; ACMS's menu lists live in `src/app/menus.fk` |
-| Dock | `src/egui/dock.fk` | egui_dock 0.21 | done for ACMS layouts | none |
+| Dock | `src/egui/dock.fk`, `src/egui/dock_json.fk` | egui_dock 0.21 (DockState, Tree::split/remove_leaf, DockArea, serde JSON) | done for ACMS layouts; find/remove tab and save/load as egui_dock's JSON 2026-12-14 (checked byte for byte against Rust dumps) | tab names come in as a list; `exact_decimals`/`json_float_text` in `dock_json.fk` are general JSON helpers that belong next to acms::json |
 | Shape compare / test harness | `src/app/shapecmp.fk`, `src/app/inputscript.fk`, `tools/rust-harness` | | done | `app_frame` driver: make it take any frame task |
 
 ## How it lands in cockpit
