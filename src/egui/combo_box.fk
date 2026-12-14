@@ -1,15 +1,24 @@
--- acms::combo_box: egui's ComboBox (egui 0.36.2 containers/combo_box.rs), closed.
+-- acms::combo_box: egui's ComboBox (egui 0.36.2 containers/combo_box.rs).
 --
---     combo_box(u, id_word("play_tag"), wt("All frames"), 96.0)
+--     if combo_begin(u, id_word("play_tag"), wt("All frames"), 96.0) {
+--         pilot cu = combo_ui()
+--         if selectable_label(cu, ...).clicked { ... }
+--         combo_end(u)
+--     }
+--     pilot resp = cb_resp
 --
--- A button with the selected text and a downward triangle, in its own horizontal Ui. The
--- popup with the choices is not ported yet (popups come with menus), so it never opens.
+-- A button with the selected text and a downward triangle, in its own horizontal Ui; a click
+-- opens a menu popup (Popup::menu) with a vertical ScrollArea for the choices. When
+-- combo_begin gives back false everything is finished already; when true, add the choices to
+-- combo_ui() and finish with combo_end. combo_box() is the closed-only shortcut.
 use self::fmath::{fadd, fsub, fmul}
 use self::emath::{ERect, ALIGN_MIN, ALIGN_MAX, ALIGN_CENTER, rect_from_center_size, center_x, center_y, width, height, at_least, emax, shrink2, expand, expand2, align_size_within_rect}
 use self::style::{TS_BUTTON, WRAP_EXTEND, TRANSPARENT, style_wv}
-use self::context::{SENSE_CLICK, SENSE_FOCUSABLE}
+use self::popup::{popup_menu, popup_begin, popup_ui, popup_end}
+use self::scroll::{ScrollPrep, scroll_begin, scroll_end, scroll_vertical, scroll_max_height}
+use self::context::{SENSE_CLICK, SENSE_FOCUSABLE, id_with_word, popup_is_open}
 use self::shapes::{SK_INSIDE, SK_MIDDLE}
-use self::ui::{Ui, Response, ui_horizontal_begin, ui_scope_end, ui_make_persistent_id, ui_child, ui_end, ui_stk_set, ub_new, ub_max_rect, ui_available_rect_before_wrap, ui_available_width, ui_allocate_space, ui_interact, ui_is_rect_visible, ui_advance_cursor_after_rect, ui_wrap_mode, painter_noop, painter_rect_at, painter_path, painter_galley, galley_w, galley_h, response_state}
+use self::ui::{Ui, Response, ui_horizontal_begin, ui_scope_end, ui_set_min_width, ui_style_mut, ui_make_persistent_id, ui_child, ui_end, ui_stk_set, ub_new, ub_max_rect, ui_available_rect_before_wrap, ui_available_width, ui_allocate_space, ui_interact, ui_is_rect_visible, ui_advance_cursor_after_rect, ui_wrap_mode, painter_noop, painter_rect_at, painter_path, painter_galley, galley_w, galley_h, response_state}
 use self::widgets::{WText, wt_galley}
 
 -- The triangle (paint_default_icon) in the icon's rect.
@@ -26,7 +35,7 @@ task paint_default_icon(u: Ui, r: ERect, color: int) -> void {
 }
 
 -- combo_box_dyn with the popup closed: button_frame around the text and the icon.
-task combo_button(u: Ui, button_id: int, text: WText, min_width: num) -> Response {
+task combo_button(u: Ui, button_id: int, text: WText, min_width: num, is_open: bool) -> Response {
     pilot s = u.style
     pilot bg = painter_noop(u.painter)
     pilot mx = s.button_pad_x
@@ -51,7 +60,8 @@ task combo_button(u: Ui, button_id: int, text: WText, min_width: num) -> Respons
     pilot r = ui_allocate_space(content, actual_w, actual_h)
     pilot inner_resp = ui_interact(content, expand2(content.min_rect, mx, my), button_id, SENSE_CLICK | SENSE_FOCUSABLE)
     if ui_is_rect_visible(content, r) {
-        pilot v = style_wv(content.style, response_state(inner_resp))
+        pilot mut v = style_wv(content.style, response_state(inner_resp))
+        if is_open { v = content.style.w_open }
         pilot icon = align_size_within_rect(ALIGN_MAX, ALIGN_CENTER, icon_w, icon_w, r)
         paint_default_icon(content, expand(icon, v.expansion), v.fg_stroke_c)
         pilot tr = align_size_within_rect(ALIGN_MIN, ALIGN_CENTER, galley_w(g), galley_h(g), r)
@@ -62,7 +72,8 @@ task combo_button(u: Ui, button_id: int, text: WText, min_width: num) -> Respons
     pilot outer = ERect { x0: m.x0, y0: m.y0, x1: m.x1, y1: fadd(m.y0, at_least(height(m), s.interact_y)) }
     pilot resp = ui_interact(u, outer, button_id, SENSE_CLICK | SENSE_FOCUSABLE)
     if ui_is_rect_visible(u, outer) {
-        pilot v = style_wv(s, response_state(resp))
+        pilot mut v = style_wv(s, response_state(resp))
+        if is_open { v = s.w_open }
         painter_rect_at(u.painter, bg, expand(outer, v.expansion), v.cr_nw, v.cr_ne, v.cr_sw, v.cr_se, v.weak_bg_fill, v.bg_stroke_w, v.bg_stroke_c, SK_INSIDE)
     }
     ui_advance_cursor_after_rect(u, outer)
@@ -71,11 +82,64 @@ task combo_button(u: Ui, button_id: int, text: WText, min_width: num) -> Respons
     give back resp
 }
 
--- ComboBox::from_id_salt(salt).selected_text(text).width(w).show_ui(...), closed.
-task combo_box(u: Ui, salt: int, text: WText, min_width: num) -> Response {
+-- ComboBox::widget_to_popup_id.
+task combo_popup_id(button_id: int) -> int {
+    give back id_with_word(button_id, "popup")
+}
+
+-- The button's response of the last combo_begin / combo_box: combo_resp().
+pilot mut cb_last: List<Response> = []
+
+task combo_resp() -> Response {
+    give back cb_last[cb_last.length() - 1]
+}
+
+-- Open combos: their horizontal Ui and scroll area.
+pilot mut cb_h: List<Ui> = []
+pilot mut cb_sp: List<ScrollPrep> = []
+-- ComboBox::from_id_salt(salt).selected_text(text).width(w).show_ui(...) up to the contents.
+task combo_begin(u: Ui, salt: int, text: WText, min_width: num) -> bool {
     pilot button_id = ui_make_persistent_id(u, salt)
+    pilot popup_id = combo_popup_id(button_id)
     pilot h = ui_horizontal_begin(u)
-    pilot resp = combo_button(h, button_id, text, min_width)
+    pilot is_open = popup_is_open(popup_id)
+    pilot resp = combo_button(h, button_id, text, min_width, is_open)
+    cb_last.clear()
+    cb_last.push(resp)
+    pilot mut p = popup_menu(resp)
+    p.id = popup_id
+    p.width = width(resp.rect)
+    -- ComboBox's popup_style (default: no change) replaces Popup::menu's menu_style.
+    p.menu_style = false
+    if not popup_begin(h, p) {
+        ui_scope_end(u, h)
+        give back false
+    }
+    pilot pu = popup_ui()
+    ui_set_min_width(pu, ui_available_width(pu))
+    pilot sp = scroll_begin(pu, scroll_max_height(scroll_vertical(), u.style.combo_height))
+    pilot ss = ui_style_mut(sp.inner)
+    ss.wrap_mode = WRAP_EXTEND
+    cb_h.push(h)
+    cb_sp.push(sp)
+    give back true
+}
+
+-- The Ui the choices go in.
+task combo_ui() -> Ui {
+    give back cb_sp[cb_sp.length() - 1].inner
+}
+
+task combo_end(u: Ui) -> void {
+    pilot sp = cb_sp.pop()
+    pilot h = cb_h.pop()
+    scroll_end(popup_ui(), sp)
+    popup_end(h)
     ui_scope_end(u, h)
-    give back resp
+}
+
+-- The closed-only shortcut: a combo whose choices are not shown (a popup it opens stays empty).
+task combo_box(u: Ui, salt: int, text: WText, min_width: num) -> Response {
+    if combo_begin(u, salt, text, min_width) { combo_end(u) }
+    give back combo_resp()
 }
