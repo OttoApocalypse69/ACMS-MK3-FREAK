@@ -1,0 +1,85 @@
+-- acms::layouts: the panels and the dock layouts the app offers (panels.rs Panel,
+-- default_layout, animation_layout, drawing_layout).
+--
+--     layout_default()      -- the dock (acms::dock) gets the default layout
+--     layout_drawing()      -- as much canvas as possible
+--     dock_find_tab(P_LOG)  -- where a panel is, -1 when it is closed
+use self::style::{THEME_DARK, tokens}
+use self::dock::{SPLIT_LEFT, SPLIT_RIGHT, SPLIT_BELOW, ds_a, ds_b, dock_new, dock_split, dock_tabs1, dock_tabs2, dock_tabs4, dock_tab_info, dock_tab_body_override}
+
+-- The panels (acms-app Panel, in its order).
+pilot P_CANVAS = 0
+pilot P_TOOLS = 1
+pilot P_TOOL_OPTIONS = 2
+pilot P_COLOUR = 3
+pilot P_PALETTE = 4
+pilot P_LAYERS = 5
+pilot P_TIMELINE = 6
+pilot P_TILESET = 7
+pilot P_HISTORY = 8
+pilot P_PREVIEW = 9
+pilot P_SCRIPT_CONSOLE = 10
+pilot P_LOG = 11
+pilot TITLES: List<word> = ["Canvas", "Tools", "Tool Options", "Colour", "Palette", "Layers", "Timeline", "Tileset", "History", "Preview", "Script Console", "Log"]
+-- Their names in a saved layout (serde's names for the Panel variants).
+pilot PANEL_NAMES: List<word> = ["Canvas", "Tools", "ToolOptions", "Colour", "Palette", "Layers", "Timeline", "Tileset", "History", "Preview", "ScriptConsole", "Log"]
+
+-- What the PanelViewer says about each tab, which is the same in every layout.
+task layout_tab_infos() -> void {
+    for each t in 0..TITLES.length() {
+        pilot open = t != P_CANVAS and t != P_SCRIPT_CONSOLE
+        dock_tab_info(t, TITLES[t], t != P_CANVAS, open, open)
+    }
+    dock_tab_body_override(P_CANVAS, 0.0, tokens(THEME_DARK).surface)
+}
+
+-- panels.rs default_layout. A fraction is the share of the left / top side of the split.
+task layout_default() -> void {
+    dock_new(dock_tabs1(P_CANVAS))
+    dock_split(0, SPLIT_RIGHT, 0.77, dock_tabs1(P_COLOUR))
+    pilot main = ds_a
+    pilot colour = ds_b
+    dock_split(colour, SPLIT_BELOW, 0.5, dock_tabs1(P_PALETTE))
+    pilot palette = ds_b
+    dock_split(palette, SPLIT_BELOW, 0.37, dock_tabs2(P_LAYERS, P_HISTORY))
+    dock_split(main, SPLIT_BELOW, 0.7, dock_tabs4(P_TIMELINE, P_TILESET, P_SCRIPT_CONSOLE, P_LOG))
+    pilot main2 = ds_a
+    dock_split(main2, SPLIT_LEFT, 0.17, dock_tabs1(P_TOOLS))
+    pilot tools = ds_b
+    dock_split(tools, SPLIT_BELOW, 0.76, dock_tabs2(P_TOOL_OPTIONS, P_PREVIEW))
+    layout_tab_infos()
+}
+
+-- panels.rs animation_layout: the timeline gets a third of the window, and the preview sits
+-- where the animation can be watched while drawing.
+task layout_animation() -> void {
+    dock_new(dock_tabs1(P_CANVAS))
+    dock_split(0, SPLIT_RIGHT, 0.77, dock_tabs1(P_PREVIEW))
+    pilot main = ds_a
+    pilot right = ds_b
+    dock_split(right, SPLIT_BELOW, 0.3, dock_tabs2(P_COLOUR, P_PALETTE))
+    pilot colour = ds_b
+    dock_split(colour, SPLIT_BELOW, 0.5, dock_tabs2(P_LAYERS, P_HISTORY))
+    dock_split(main, SPLIT_BELOW, 0.6, dock_tabs4(P_TIMELINE, P_TILESET, P_SCRIPT_CONSOLE, P_LOG))
+    pilot main2 = ds_a
+    dock_split(main2, SPLIT_LEFT, 0.17, dock_tabs1(P_TOOLS))
+    pilot tools = ds_b
+    dock_split(tools, SPLIT_BELOW, 0.88, dock_tabs1(P_TOOL_OPTIONS))
+    layout_tab_infos()
+}
+
+-- panels.rs drawing_layout: as much canvas as possible, with only what a single picture
+-- needs around it.
+task layout_drawing() -> void {
+    dock_new(dock_tabs1(P_CANVAS))
+    dock_split(0, SPLIT_RIGHT, 0.8, dock_tabs1(P_COLOUR))
+    pilot main = ds_a
+    pilot colour = ds_b
+    dock_split(colour, SPLIT_BELOW, 0.5, dock_tabs1(P_PALETTE))
+    pilot palette = ds_b
+    dock_split(palette, SPLIT_BELOW, 0.4, dock_tabs2(P_LAYERS, P_HISTORY))
+    dock_split(main, SPLIT_LEFT, 0.15, dock_tabs1(P_TOOLS))
+    pilot tools = ds_b
+    dock_split(tools, SPLIT_BELOW, 0.7, dock_tabs1(P_TOOL_OPTIONS))
+    layout_tab_infos()
+}

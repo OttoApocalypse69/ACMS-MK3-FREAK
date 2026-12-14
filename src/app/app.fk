@@ -26,10 +26,13 @@ use self::color_picker::{show_color_at}
 use self::context::{SENSE_HOVER}
 use self::containers::{panel_top, panel_bottom, panel_begin, panel_end, central_begin, central_end, frame_new, frame_fill}
 use self::menus::{menus_show}
-use self::keymap::{km_triggered, km_command, km_args}
+use self::keymap::{km_triggered, km_command, km_args, km_defaults, km_apply_user_json, km_skipped, km_bind, km_unbind, km_clear, km_reset, km_to_user_json, parse_chord, pc_mods}
+use self::settings::{settings_paths_user, settings_paths_in_dir, settings_load, settings_apply_pending, settings_save_session, settings_write_text}
+use self::iofile::{io_read_file, io_status, io_message}
 use self::text_edit::{text_edit_focused}
-use self::dock::{SPLIT_LEFT, SPLIT_RIGHT, SPLIT_BELOW, ds_a, ds_b, dock_new, dock_split, dock_tabs1, dock_tabs2, dock_tabs4, dock_tab_info, dock_tab_body_override, acms_dock_style, dock_begin, dock_next, dock_tab, dock_tab_ui, dock_leaf_end, dock_end}
-use self::appstate::{AppState, DLG_NONE, app_state_new, st_open_document, st_document_title, st_title_of}
+use self::layouts::{P_CANVAS, P_TOOLS, P_TOOL_OPTIONS, P_COLOUR, P_PALETTE, P_LAYERS, P_TIMELINE, P_TILESET, P_HISTORY, P_PREVIEW, P_SCRIPT_CONSOLE, P_LOG, layout_default}
+use self::dock::{dock_tab_info, acms_dock_style, dock_begin, dock_next, dock_tab, dock_tab_ui, dock_leaf_end, dock_end}
+use self::appstate::{AppState, DLG_NONE, KC_BIND, KC_UNBIND, KC_CLEAR, KC_RESET, kc_kind, kc_command, kc_keys, kc_clear, log_push, app_state_new, st_open_document, st_document_title, st_title_of}
 use self::commands::{commands_new, cmd_run, cmd_run0}
 use self::command::{params_new, params_with_int, params_free}
 use self::editor::{ed_document_id_at}
@@ -38,22 +41,6 @@ use self::canvas::{CanvasView, canvas_view_new, canvas}
 use self::layers::{LayersUi, layers_ui_new, layers}
 use self::appstate::{view_zoom}
 use self::panels::{ColourUi, colour_ui_new, palette_panel, no_sprite, tools, tool_options, colour, canvas_empty}
-
--- The panels (acms-app Panel, in its order).
-pilot P_CANVAS = 0
-pilot P_TOOLS = 1
-pilot P_TOOL_OPTIONS = 2
-pilot P_COLOUR = 3
-pilot P_PALETTE = 4
-pilot P_LAYERS = 5
-pilot P_TIMELINE = 6
-pilot P_TILESET = 7
-pilot P_HISTORY = 8
-pilot P_PREVIEW = 9
-pilot P_SCRIPT_CONSOLE = 10
-pilot P_LOG = 11
-pilot TITLES: List<word> = ["Canvas", "Tools", "Tool Options", "Colour", "Palette", "Layers", "Timeline", "Tileset", "History", "Preview", "Script Console", "Log"]
-
 
 -- AppState.
 pilot mut app_ed = 0
@@ -65,27 +52,6 @@ pilot mut app_timeline = timeline_ui_new()
 pilot mut app_canvas = canvas_view_new()
 pilot mut app_layers = layers_ui_new()
 
--- panels.rs default_layout.
-task default_layout() -> void {
-    dock_new(dock_tabs1(P_CANVAS))
-    dock_split(0, SPLIT_RIGHT, 0.77, dock_tabs1(P_COLOUR))
-    pilot main = ds_a
-    pilot colour_node = ds_b
-    dock_split(colour_node, SPLIT_BELOW, 0.5, dock_tabs1(P_PALETTE))
-    pilot palette = ds_b
-    dock_split(palette, SPLIT_BELOW, 0.37, dock_tabs2(P_LAYERS, P_HISTORY))
-    dock_split(main, SPLIT_BELOW, 0.7, dock_tabs4(P_TIMELINE, P_TILESET, P_SCRIPT_CONSOLE, P_LOG))
-    pilot main2 = ds_a
-    dock_split(main2, SPLIT_LEFT, 0.17, dock_tabs1(P_TOOLS))
-    pilot tools_node = ds_b
-    dock_split(tools_node, SPLIT_BELOW, 0.76, dock_tabs2(P_TOOL_OPTIONS, P_PREVIEW))
-    for each t in 0..TITLES.length() {
-        pilot open = t != P_CANVAS and t != P_SCRIPT_CONSOLE
-        dock_tab_info(t, TITLES[t], t != P_CANVAS, open, open)
-    }
-    dock_tab_body_override(P_CANVAS, 0.0, tokens(THEME_DARK).surface)
-}
-
 task app_init() -> void {
     app_theme = THEME_DARK
     app_colour = colour_ui_new()
@@ -95,7 +61,67 @@ task app_init() -> void {
     app_timeline = timeline_ui_new()
     app_canvas = canvas_view_new()
     app_layers = layers_ui_new()
-    default_layout()
+    layout_default()
+}
+
+-- AcmsApp::new with files to remember things in: the preferences, the session and then the
+-- keymap. dir = "" for the user's configuration folder.
+task app_use_files(dir: word) -> void {
+    if dir == "" { settings_paths_user(app_flags) } else { settings_paths_in_dir(app_flags, dir) }
+    settings_load(app_flags)
+    app_theme = app_flags.theme
+    km_defaults()
+    pilot path = app_flags.p_keymap
+    if path == "" { give back }
+    if not fs::exists(path) {
+        log_push("Keymap: using the defaults (no file at {path})")
+        give back
+    }
+    pilot bytes = io_read_file(path)
+    if io_status < 0 {
+        pilot why = io_message(io_status)
+        bytes.release()
+        log_push("Keymap: could not read {path}, using the defaults ({why})")
+        give back
+    }
+    pilot text = bytes.to_word()
+    bytes.release()
+    if km_apply_user_json(text) {
+        log_push("Keymap: loaded {path}")
+        for each i in 0..km_skipped.length() { log_push("Keymap: " + km_skipped[i]) }
+    } else {
+        km_defaults()
+        log_push("Keymap: {path} is not a valid keymap file, using the defaults")
+    }
+}
+
+-- apply_keymap_changes: what the keymap.* commands asked for, then the user's keymap file.
+task app_apply_keymap_changes() -> void {
+    if kc_kind.length() == 0 { give back }
+    for each i in 0..kc_kind.length() {
+        pilot kind = kc_kind[i]
+        if kind == KC_BIND {
+            pilot key = parse_chord(kc_keys[i])
+            if key >= 0 { km_bind(key, pc_mods, kc_command[i]) }
+        }
+        if kind == KC_UNBIND {
+            pilot key = parse_chord(kc_keys[i])
+            if key >= 0 { km_unbind(key, pc_mods) }
+        }
+        if kind == KC_CLEAR { km_clear(kc_command[i]) }
+        if kind == KC_RESET { km_reset(kc_command[i]) }
+        if kind > KC_RESET { km_defaults() }
+    }
+    kc_clear()
+    if app_flags.p_keymap != "" {
+        pilot why = settings_write_text(app_flags.p_keymap, km_to_user_json())
+        if why != "" { log_push("Keymap: {why}") }
+    }
+}
+
+-- What has to happen when the app closes normally.
+task app_exit() -> void {
+    settings_save_session(app_flags)
 }
 
 -- AppState::open_document.
@@ -205,6 +231,8 @@ task app_frame_at(w: num, h: num, time: num) -> void {
     ctx_begin_pass(w, h, time)
     tl_reset()
     sm_reset()
+    app_apply_keymap_changes()
+    settings_apply_pending(app_flags)
     pilot root = ui_new_root(id_word("root"), theme_style(app_theme))
     -- A dialog is modal: shortcuts wait until it is closed.
     if app_flags.dlg_kind == DLG_NONE {
