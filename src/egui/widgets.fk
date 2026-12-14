@@ -376,6 +376,13 @@ task button_shortcut(b: Button, w: WText) -> Button {
     give back b
 }
 
+-- Button::right_text: a grow atom, then the text as it is.
+task button_right_text(b: Button, w: WText) -> Button {
+    b.shortcut = w
+    b.has_shortcut = true
+    give back b
+}
+
 task button_selected(b: Button, selected: bool) -> Button {
     if selected { b.selected = 1 } else { b.selected = 0 }
     give back b
