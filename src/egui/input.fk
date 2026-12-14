@@ -772,3 +772,56 @@ task input_begin_pass(time: num, dt: num, viewport_h: num) -> void {
     rq_text = t
     rq_text.clear()
 }
+
+
+-- InputState::count_and_consume_key with Modifiers::NONE (matches_logically: no Ctrl or
+-- Command; Shift and Alt don't matter): how many presses of the key this pass had, and
+-- they are gone from this pass's events.
+task consume_key_plain(key: int) -> int {
+    pilot mut count = 0
+    pilot mut k_kind: List<int> = []
+    pilot mut k_a: List<num> = []
+    pilot mut k_b: List<num> = []
+    pilot mut k_c: List<num> = []
+    pilot mut k_d: List<num> = []
+    pilot mut k_text: List<word> = []
+    for each i in 0..ie_kind.length() {
+        pilot m = ie_c[i].to_int()
+        pilot hit = ie_kind[i] == EV_KEY and ie_a[i].to_int() == key and ie_b[i] > 0.5 and (m & (MOD_CTRL | MOD_COMMAND)) == 0
+        if hit {
+            count = count + 1
+        } else {
+            k_kind.push(ie_kind[i])
+            k_a.push(ie_a[i])
+            k_b.push(ie_b[i])
+            k_c.push(ie_c[i])
+            k_d.push(ie_d[i])
+            k_text.push(ie_text[i])
+        }
+    }
+    if count == 0 { give back 0 }
+    ie_kind = k_kind
+    ie_a = k_a
+    ie_b = k_b
+    ie_c = k_c
+    ie_d = k_d
+    ie_text = k_text
+    pilot mut n_key: List<int> = []
+    pilot mut n_pressed: List<bool> = []
+    pilot mut n_repeat: List<bool> = []
+    pilot mut n_mods: List<int> = []
+    for each i in 0..ke_key.length() {
+        pilot hit = ke_key[i] == key and ke_pressed[i] and (ke_mods[i] & (MOD_CTRL | MOD_COMMAND)) == 0
+        if not hit {
+            n_key.push(ke_key[i])
+            n_pressed.push(ke_pressed[i])
+            n_repeat.push(ke_repeat[i])
+            n_mods.push(ke_mods[i])
+        }
+    }
+    ke_key = n_key
+    ke_pressed = n_pressed
+    ke_repeat = n_repeat
+    ke_mods = n_mods
+    give back count
+}
