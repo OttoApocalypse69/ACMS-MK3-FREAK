@@ -4,13 +4,17 @@
 --
 -- DragValue is a shape holding the value: dv_show changes dv.value when the user drags it.
 -- Shown as a Button of the prefix and value atoms (gap 0, wrap Extend, min size
--- interact_size). Not ported yet: keyboard editing (the TextEdit mode a click switches to),
--- arrow keys, suffixes, custom formatters, shift for slow speed.
+-- interact_size). A click focuses it and switches it to a TextEdit with all of the number
+-- selected (keyboard editing: typing updates the value as it goes, Up/Down step it, Enter
+-- or a click elsewhere ends it, Escape drops a half-typed number). Shift while dragging
+-- is the slow speed. Not ported yet: custom formatters and parsers.
 use std::math
 use self::fmath::{f32r, fadd, fsub, fmul, fdiv, ffloor, fceil, fabs}
-use self::context::{id_with, mem_get_or_insert, mem_find, mem_remove, md_d, in_ppp, in_dx, in_dy, in_pressed, in_released, SENSE_CLICK, SENSE_DRAG, SENSE_FOCUSABLE}
+use self::context::{id_with, mem_get_or_insert, mem_find, mem_remove, md_d, in_ppp, in_dx, in_dy, in_pressed, in_released, SENSE_CLICK, SENSE_DRAG, SENSE_FOCUSABLE, interested_in_focus, has_focus, gained_focus, lost_focus, request_focus, sn_has_dragged, sn_dragged}
+use self::input::{is_mods, key_pressed, consume_key_plain, MOD_SHIFT, MOD_ALT, MOD_COMMAND, KEY_ESCAPE, KEY_ARROW_UP, KEY_ARROW_DOWN}
+use self::text_edit::{TextEdit, te_singleline, te_font, te_desired_width, te_id, te_show, te_select_all}
 use self::style::{WRAP_EXTEND}
-use self::ui::{Ui, Response, ui_next_auto_id}
+use self::ui::{Ui, Response, Layout, ui_next_auto_id, DIR_LEFT_TO_RIGHT, DIR_RIGHT_TO_LEFT}
 use self::widgets::{WText, wt, rich, wt_text_style, Button, button_new, button_prefix, button_suffix, button_gap, button_wrap, button_sense, button_min_size, button_ui}
 
 shape DragValue {
@@ -295,21 +299,225 @@ task dv_precise_key(id: int) -> int {
     give back id_with(id, 0x6472616776616C75)
 }
 
+-- EditState of each DragValue being typed in: its text and the value it was for.
+pilot mut es_id: List<int> = []
+pilot mut es_text: List<word> = []
+pilot mut es_value: List<num> = []
+
+task es_find(id: int) -> int {
+    for each i in 0..es_id.length() {
+        if es_id[i] == id { give back i }
+    }
+    give back -1
+}
+
+task es_remove(id: int) -> void {
+    pilot at = es_find(id)
+    if at < 0 { give back }
+    pilot mut ni: List<int> = []
+    pilot mut nt: List<word> = []
+    pilot mut nv: List<num> = []
+    for each i in 0..es_id.length() {
+        if i != at {
+            ni.push(es_id[i])
+            nt.push(es_text[i])
+            nv.push(es_value[i])
+        }
+    }
+    es_id = ni
+    es_text = nt
+    es_value = nv
+}
+
+-- remove_temp::<EditState> filtered on its value: es_found and es_got_text.
+pilot mut es_found = false
+pilot mut es_got_text = ""
+
+task es_take(id: int, value: num) -> void {
+    pilot at = es_find(id)
+    es_found = false
+    if at >= 0 {
+        if es_value[at] == value {
+            es_found = true
+            es_got_text = es_text[at]
+        }
+        es_remove(id)
+    }
+}
+
+task es_insert(id: int, text: word, value: num) -> void {
+    es_remove(id)
+    es_id.push(id)
+    es_text.push(text)
+    es_value.push(value)
+}
+
+-- default_parser: whitespace ignored, U+2212 as '-', then f64's FromStr. ps_ok is false when
+-- the text is not a number.
+pilot mut ps_ok = false
+
+-- ASCII lowercase (word has no to_lower).
+task lower_ascii(w: word) -> word {
+    pilot upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    pilot lower = "abcdefghijklmnopqrstuvwxyz"
+    pilot mut out = ""
+    pilot mut i = 0
+    while i < w.byte_length() {
+        pilot b = w.byte_at(i)
+        if b >= 65 and b <= 90 {
+            out = out + lower.substring(b - 65, 1)
+        } else {
+            out = out + w.substring(i, 1)
+        }
+        i = i + 1
+    }
+    give back out
+}
+
+task parse_number(text: word) -> num {
+    ps_ok = false
+    pilot mut s = ""
+    pilot mut at = 0
+    pilot len = text.byte_length()
+    while at < len {
+        pilot b = text.byte_at(at)
+        if b == 0xE2 and at + 2 < len and text.byte_at(at + 1) == 0x88 and text.byte_at(at + 2) == 0x92 {
+            s = s + "-"
+            at = at + 3
+        } else {
+            if not (b == 32 or (b >= 9 and b <= 13)) { s = s + text.substring(at, 1) }
+            at = at + 1
+        }
+    }
+    -- [+-] (inf | infinity | nan | digits [. digits] [e [+-] digits])
+    pilot n = s.byte_length()
+    pilot mut i = 0
+    pilot mut negative = false
+    if i < n and (s.byte_at(i) == 43 or s.byte_at(i) == 45) {
+        negative = s.byte_at(i) == 45
+        i = i + 1
+    }
+    pilot rest = lower_ascii(s.substring(i, n - i))
+    if rest == "inf" or rest == "infinity" {
+        ps_ok = true
+        if negative { give back 0.0 - 1.0 / 0.0 }
+        give back 1.0 / 0.0
+    }
+    pilot mut digits = 0
+    while i < n and s.byte_at(i) >= 48 and s.byte_at(i) <= 57 {
+        i = i + 1
+        digits = digits + 1
+    }
+    if i < n and s.byte_at(i) == 46 {
+        i = i + 1
+        while i < n and s.byte_at(i) >= 48 and s.byte_at(i) <= 57 {
+            i = i + 1
+            digits = digits + 1
+        }
+    }
+    if digits == 0 { give back 0.0 }
+    if i < n and (s.byte_at(i) == 101 or s.byte_at(i) == 69) {
+        i = i + 1
+        if i < n and (s.byte_at(i) == 43 or s.byte_at(i) == 45) { i = i + 1 }
+        pilot mut ed = 0
+        while i < n and s.byte_at(i) >= 48 and s.byte_at(i) <= 57 {
+            i = i + 1
+            ed = ed + 1
+        }
+        if ed == 0 { give back 0.0 }
+    }
+    if i != n { give back 0.0 }
+    ps_ok = true
+    give back s.to_num()
+}
+
+-- Layout::horizontal_align / vertical_align.
+task layout_halign(l: Layout) -> int {
+    if l.main_dir == DIR_LEFT_TO_RIGHT or l.main_dir == DIR_RIGHT_TO_LEFT { give back l.main_align }
+    give back l.cross_align
+}
+
+task layout_valign(l: Layout) -> int {
+    if l.main_dir == DIR_LEFT_TO_RIGHT or l.main_dir == DIR_RIGHT_TO_LEFT { give back l.cross_align }
+    give back l.main_align
+}
+
 task dv_show(u: Ui, d: DragValue) -> Response {
+    pilot m = is_mods
+    pilot shift = (m & MOD_SHIFT) != 0 and (m & (MOD_ALT | MOD_COMMAND)) == 0
     pilot id = ui_next_auto_id(u)
+    pilot is_slow = shift and sn_has_dragged and sn_dragged == id
+    pilot mut is_kb = false
+    if u.enabled {
+        interested_in_focus(id)
+        is_kb = has_focus(id)
+    }
+    if gained_focus(id) { es_remove(id) }
     pilot old_value = d.value
     pilot mut value = old_value
     pilot aim_rad = 1.0 / in_ppp
     pilot mut auto_d = math::ceil(log10(aim_rad / fabs(d.speed))).to_int()
     if auto_d < 0 { auto_d = 0 }
     if auto_d > 15 { auto_d = 15 }
+    if is_slow { auto_d = auto_d + 1 }
     pilot mut max_d = d.max_decimals
     if max_d < 0 { max_d = auto_d + 2 }
     if max_d < d.min_decimals { max_d = d.min_decimals }
     if auto_d < d.min_decimals { auto_d = d.min_decimals }
     if auto_d > max_d { auto_d = max_d }
+    pilot mut change = 0.0
+    if is_kb { change = (consume_key_plain(KEY_ARROW_UP) - consume_key_plain(KEY_ARROW_DOWN)).to_num() }
     if d.clamp_existing { value = clamp_to_range(value, d.lo, d.hi) }
+    if change != 0.0 {
+        value = value + d.speed * change
+        value = round_to_decimals(value, auto_d)
+    }
+    if old_value != value {
+        d.value = value
+        es_remove(id)
+    }
     dv_text = format_with_decimals_in_range(value, auto_d, max_d)
+    if lost_focus(id) and not key_pressed(KEY_ESCAPE) {
+        es_take(id, old_value)
+        if es_found {
+            pilot parsed = parse_number(es_got_text)
+            if ps_ok { d.value = clamp_to_range(parsed, d.lo, d.hi) }
+        }
+    }
+    pilot mut resp = dv_widget(u, d, id, value, auto_d, is_slow, is_kb, old_value)
+    if d.value != old_value { resp.changed = true }
+    give back resp
+}
+
+-- The keyboard-edit TextEdit, or the button.
+task dv_widget(u: Ui, d: DragValue, id: int, value: num, auto_d: int, is_slow: bool, is_kb: bool, old_value: num) -> Response {
+    if not is_kb { give back dv_button(u, d, id, value, auto_d, is_slow) }
+    es_take(id, old_value)
+    pilot mut text = dv_text
+    if es_found { text = es_got_text }
+    pilot s = u.style
+    pilot te = te_id(te_font(te_desired_width(te_singleline(text), s.interact_x - 2.0 * s.button_pad_x), s.drag_value_text_style), id)
+    te.clip_text = false
+    te.align_x = layout_halign(u.layout)
+    te.align_y = layout_valign(u.layout)
+    te.margin_x = s.button_pad_x
+    te.margin_y = s.button_pad_y
+    te.min_w = s.interact_x
+    te.min_h = s.interact_y
+    pilot resp = te_show(u, te)
+    text = te.text
+    if gained_focus(id) { te_select_all(id, text) }
+    -- update_while_editing (the default): every change goes in at once.
+    if resp.changed {
+        pilot parsed = parse_number(text)
+        if ps_ok { d.value = clamp_to_range(parsed, d.lo, d.hi) }
+    }
+    es_insert(id, text, d.value)
+    give back resp
+}
+
+-- The button DragValue shows when not typed in: dragging changes the value.
+task dv_button(u: Ui, d: DragValue, id: int, value0: num, auto_d: int, is_slow: bool) -> Response {
     pilot mut b = button_new(wt_text_style(rich(dv_text), u.style.drag_value_text_style))
     if d.has_prefix { b = button_prefix(b, wt(d.prefix)) }
     if d.has_suffix { b = button_suffix(b, wt(d.suffix)) }
@@ -319,24 +527,30 @@ task dv_show(u: Ui, d: DragValue) -> Response {
     pilot resp = button_ui(u, b)
     pilot key = dv_precise_key(id)
     if in_pressed or in_released { mem_remove(key) }
-    if resp.dragged and not resp.clicked {
-        pilot delta = in_dx - in_dy
-        pilot delta_value = delta * d.speed
-        if delta_value != 0.0 {
-            pilot rec = mem_find(key)
-            pilot mut precise = value
-            if rec >= 0 { precise = md_d[rec] }
-            precise = precise + delta_value
-            pilot aim_delta = aim_rad * d.speed
-            pilot mut nv = best_in_range(precise - aim_delta, precise + aim_delta)
-            nv = round_to_decimals(nv, auto_d)
-            nv = clamp_to_range(nv, d.lo, d.hi)
-            value = nv
-            pilot rec2 = mem_get_or_insert(key, 1)
-            md_d[rec2] = precise
+    if resp.clicked {
+        es_remove(id)
+        request_focus(id)
+        te_select_all(id, dv_text)
+    } else {
+        if resp.dragged {
+            pilot delta = in_dx - in_dy
+            pilot mut speed = d.speed
+            if is_slow { speed = speed / 10.0 }
+            pilot delta_value = delta * speed
+            if delta_value != 0.0 {
+                pilot rec = mem_find(key)
+                pilot mut precise = value0
+                if rec >= 0 { precise = md_d[rec] }
+                precise = precise + delta_value
+                pilot aim_delta = (1.0 / in_ppp) * speed
+                pilot mut nv = best_in_range(precise - aim_delta, precise + aim_delta)
+                nv = round_to_decimals(nv, auto_d)
+                nv = clamp_to_range(nv, d.lo, d.hi)
+                d.value = nv
+                pilot rec2 = mem_get_or_insert(key, 1)
+                md_d[rec2] = precise
+            }
         }
     }
-    d.value = value
-    if value != old_value { resp.changed = true }
     give back resp
 }
