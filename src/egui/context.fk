@@ -988,6 +988,7 @@ task ctx_begin_pass(w: num, h: num, time: num) -> void {
 task ctx_end_pass() -> void {
     drain_layers()
     focus_end_pass()
+    popup_mem_end_pass()
     -- Swap this pass's widget lists in as last pass's (lists are references), then
     -- empty the old ones for the next pass.
     pilot t_id = pw_id
@@ -1424,4 +1425,57 @@ task find_widget_in_direction() -> int {
         }
     }
     give back best
+}
+
+-- ---------------------------------------------------------------------------
+-- Memory's popup state (memory/mod.rs `popups`, one per viewport): which popup is open.
+
+pilot mut pm_has = false
+pilot mut pm_id = 0
+pilot mut pm_open_this_frame = false
+
+task popup_is_open(id: int) -> bool {
+    give back pm_has and pm_id == id
+}
+
+task popup_any_open() -> bool {
+    give back pm_has
+}
+
+-- open_popup: open this one, closing any other.
+task popup_open(id: int) -> void {
+    pm_has = true
+    pm_id = id
+    pm_open_this_frame = true
+}
+
+task popup_keep_open(id: int) -> void {
+    if pm_has and pm_id == id { pm_open_this_frame = true }
+}
+
+task popup_close(id: int) -> void {
+    if popup_is_open(id) { pm_has = false }
+}
+
+task popup_close_all() -> void {
+    pm_has = false
+}
+
+task popup_toggle(id: int) -> void {
+    if popup_is_open(id) {
+        popup_close(id)
+    } else {
+        popup_open(id)
+    }
+}
+
+-- Memory::end_pass: a popup nobody kept open this pass is abandoned.
+task popup_mem_end_pass() -> void {
+    if pm_has {
+        if pm_open_this_frame {
+            pm_open_this_frame = false
+        } else {
+            pm_has = false
+        }
+    }
 }
