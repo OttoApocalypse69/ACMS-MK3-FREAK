@@ -123,6 +123,14 @@ task color32_from_rgba() -> int {
     give back c32(r, g, b, linear_u8_from_linear_f32(rg_a))
 }
 
+-- Color32::to_srgba_unmultiplied, packed 0xRRGGBBAA.
+task color32_to_srgba_unmultiplied(c: int) -> int {
+    pilot a = c32_a(c)
+    if a == 0 or a == 255 { give back c }
+    pilot factor = fdiv(255.0, a.to_num())
+    give back c32(fast_round(fmul(factor, c32_r(c).to_num())), fast_round(fmul(factor, c32_g(c).to_num())), fast_round(fmul(factor, c32_b(c).to_num())), a)
+}
+
 -- Rgba::intensity of a Color32.
 task color32_intensity(c: int) -> num {
     rgba_from_color32(c)
