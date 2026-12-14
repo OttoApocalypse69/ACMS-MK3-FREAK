@@ -13,11 +13,11 @@
 --
 -- The open popups sit on a stack (pp_stack), so a popup may open inside another.
 use self::fmath::{f32r, fadd, fsub, fmul, fdiv, round_to_pixels}
-use self::emath::{ERect, ALIGN_MIN, ALIGN_CENTER, ALIGN_MAX, rect, rect_from_min_size, rect_round_ui, width, height, contains, contains_rect, union, intersect, at_least, at_most, round_ui, anchor_size, align_sign, remap_clamp, inf}
+use self::emath::{ERect, ALIGN_MIN, ALIGN_CENTER, ALIGN_MAX, rect, rect_from_min_size, rect_round_ui, width, height, contains, contains_rect, union, intersect, at_least, at_most, round_ui, anchor_size, align_sign, remap_clamp, inf, align_size_within_rect}
 use self::style::{Style, TRANSPARENT, apply_menu_style}
-use self::input::{ps_has_latest, ps_latest_x, ps_latest_y, ps_last_click_time, ps_last_move_time, ps_velocity_x, ps_velocity_y, ps_moved_too_much, ps_any_down, ps_any_pressed, ps_has_interact, ps_interact_x, ps_interact_y, ws_last_event, ws_is_scrolling, ps_any_click, key_pressed, KEY_ESCAPE}
-use self::context::{ORDER_MIDDLE, ORDER_FOREGROUND, pass_nr, ORDER_TOOLTIP, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, id_with, id_with_word, layer, layer_find, layer_move_to_top, layer_id_at, area_set, area_visible_last_frame, rect_contains_pointer, screen_rect, in_time, in_ppp, pw_id, pw_layer, pw_sense, pw_enabled, pl_set_tooltip, pl_add_popup, ppl_tooltip_of, ppl_popups_of, wtt_find, wtt_x0, wtt_y0, wtt_x1, wtt_y1, wtt_count, wtt_set, SENSE_FOCUSABLE, popup_open, popup_close, popup_toggle, popup_keep_open, popup_is_open}
-use self::ui::{Ui, Layout, Response, MENU_TAG_MENU, UK_POPUP, UK_TOOLTIP, UK_MENU, layout_top_down, layout_top_down_justified, ui_new, ui_end, ui_stk_set, ui_set_clip_rect, ui_multiply_opacity, ui_style_mut, ui_set_max_width, ub_new, ub_layer, ub_max_rect, ub_layout, ub_kind, create_widget, read_response, rr_found, sense_interactive, global_style}
+use self::input::{ps_has_latest, ps_latest_x, ps_latest_y, ps_last_click_time, ps_last_move_time, ps_velocity_x, ps_velocity_y, ps_moved_too_much, ps_any_down, ps_any_pressed, ps_has_interact, ps_interact_x, ps_interact_y, ws_last_event, ws_is_scrolling, ps_any_click, key_pressed, KEY_ESCAPE, consume_key_plain}
+use self::context::{ORDER_MIDDLE, ORDER_FOREGROUND, pass_nr, ORDER_TOOLTIP, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, id_with, id_with_word, layer, layer_find, layer_move_to_top, layer_id_at, area_set, area_visible_last_frame, rect_contains_pointer, screen_rect, in_time, in_ppp, pw_id, pw_layer, pw_sense, pw_enabled, pl_set_tooltip, pl_add_popup, ppl_tooltip_of, ppl_popups_of, wtt_find, wtt_x0, wtt_y0, wtt_x1, wtt_y1, wtt_count, wtt_set, SENSE_FOCUSABLE, popup_open, popup_close, popup_toggle, popup_keep_open, popup_is_open, popup_any_open, set_modal_layer, top_modal_layer}
+use self::ui::{Ui, Layout, Response, MENU_TAG_MENU, UK_POPUP, UK_TOOLTIP, UK_MENU, UK_MODAL, layout_top_down, layout_top_down_justified, ui_new, ui_end, ui_stk_set, ui_set_clip_rect, ui_multiply_opacity, ui_style_mut, ui_set_max_width, ub_new, ub_layer, ub_max_rect, ub_layout, ub_kind, create_widget, read_response, rr_found, sense_interactive, global_style, ui_child, ui_set_min_size, ui_response, ui_scope_begin, ui_scope_end, ub_sense, painter_rect_filled}
 use self::containers::{FramePrep, frame_popup, frame_begin, frame_end}
 use self::widgets::{wt, label}
 
@@ -183,11 +183,15 @@ shape AreaOpts {
     fade_in: bool
     layout: Layout
     sizing_pass: bool
+    -- Area::anchor: the pivot's corner sits at that corner of the screen, moved by (adx, ady).
+    has_anchor: bool
+    adx: num
+    ady: num
 }
 
 -- Area::new.
 task area_new(id: int) -> AreaOpts {
-    give back AreaOpts { id: id, order: ORDER_MIDDLE, kind: 0, sense: -1, movable: true, interactable: true, constrain: true, enabled: true, has_new_pos: false, nx: 0.0, ny: 0.0, pivot: 0, default_w: -1.0, default_h: -1.0, fade_in: true, layout: layout_top_down(ALIGN_MIN), sizing_pass: false }
+    give back AreaOpts { id: id, order: ORDER_MIDDLE, kind: 0, sense: -1, movable: true, interactable: true, constrain: true, enabled: true, has_new_pos: false, nx: 0.0, ny: 0.0, pivot: 0, default_w: -1.0, default_h: -1.0, fade_in: true, layout: layout_top_down(ALIGN_MIN), sizing_pass: false, has_anchor: false, adx: 0.0, ady: 0.0 }
 }
 
 -- Area::fixed_pos.
@@ -195,6 +199,16 @@ task area_fixed_pos(a: AreaOpts, x: num, y: num) -> AreaOpts {
     a.has_new_pos = true
     a.nx = x
     a.ny = y
+    a.movable = false
+    give back a
+}
+
+-- Area::anchor (pivot packed as x + 3 y): not movable.
+task area_anchor(a: AreaOpts, pivot: int, dx: num, dy: num) -> AreaOpts {
+    a.has_anchor = true
+    a.pivot = pivot
+    a.adx = dx
+    a.ady = dy
     a.movable = false
     give back a
 }
@@ -304,6 +318,12 @@ task area_begin(host: Ui, a: AreaOpts) -> AreaPrep {
         sense = SENSE_HOVER
         if a.interactable { sense = SENSE_CLICK | SENSE_FOCUSABLE }
         if a.movable { sense = SENSE_DRAG | SENSE_FOCUSABLE }
+    }
+    if a.has_anchor {
+        -- AreaState::set_left_top_pos.
+        pilot ar = align_size_within_rect(pivot % 3, pivot / 3, w, h, cr)
+        px = fadd(fadd(ar.x0, a.adx), fmul(factor(pivot % 3), w))
+        py = fadd(fadd(ar.y0, a.ady), fmul(factor(pivot / 3), h))
     }
     pilot r0 = state_rect(pivot, px, py, w, h)
     pilot mr = create_widget(id_with_word(a.id, "move"), r0, intersect(r0, cr), sense, l, a.enabled)
@@ -790,4 +810,73 @@ task on_disabled_hover_text(host: Ui, resp: Response, text: word) -> void {
         label(c, wt(text))
         tooltip_end(host)
     }
+}
+
+-- ---------------------------------------------------------------------------
+-- Modal (containers/modal.rs): a foreground area in the middle of the screen over a
+-- backdrop that takes the clicks, and only it (and what is above it) can be used.
+--
+--     pilot c = modal_begin(ui, id_word("dialog"))
+--     ... contents on c ...
+--     modal_end(ui)
+--     if mo_should_close { ... }
+
+shape ModalPrep {
+    area: AreaPrep
+    backdrop: Ui
+    backdrop_resp: Response
+    scope: Ui
+    frame: FramePrep
+    is_top: bool
+    any_popup: bool
+}
+
+pilot mut mo_stack: List<ModalPrep> = []
+-- ModalResponse::should_close of the last modal_end.
+pilot mut mo_should_close = false
+-- ModalResponse::backdrop_response and is_top_modal of the last modal_end.
+pilot mut mo_backdrop_clicked = false
+pilot mut mo_is_top = false
+
+-- Modal::show up to the content: the Ui the content goes in.
+task modal_begin(host: Ui, id: int) -> Ui {
+    pilot l = layer(ORDER_FOREGROUND, id)
+    set_modal_layer(l)
+    pilot is_top = top_modal_layer() == l
+    pilot any_popup = popup_any_open()
+    pilot mut ao = area_anchor(area_new(id), ALIGN_CENTER + 3 * ALIGN_CENTER, 0.0, 0.0)
+    ao.kind = UK_MODAL
+    ao.sense = SENSE_HOVER
+    ao.order = ORDER_FOREGROUND
+    ao.interactable = true
+    pilot ap = area_begin(host, ao)
+    pilot u = ap.content
+    pilot bg = screen_rect()
+    pilot backdrop = ui_child(u, ub_sense(ub_max_rect(ub_new(), bg), SENSE_CLICK | SENSE_DRAG))
+    ui_set_min_size(backdrop, width(bg), height(bg))
+    ui_stk_set(u)
+    -- Color32::from_black_alpha(100).
+    painter_rect_filled(u.painter, bg, 0, 0x00000064)
+    pilot br = ui_response(backdrop)
+    pilot sc = ui_scope_begin(u, ub_sense(ub_new(), SENSE_CLICK | SENSE_DRAG))
+    pilot fp = frame_begin(sc, frame_popup(sc.style))
+    mo_stack.push(ModalPrep { area: ap, backdrop: backdrop, backdrop_resp: br, scope: sc, frame: fp, is_top: is_top, any_popup: any_popup })
+    give back fp.content
+}
+
+-- Ends the modal; mo_should_close says whether it should go (a click on the backdrop, or
+-- Escape on the top modal while no popup is open; the key is used up then).
+task modal_end(host: Ui) -> Response {
+    pilot mp = mo_stack.pop()
+    frame_end(mp.scope, mp.frame)
+    ui_scope_end(mp.area.content, mp.scope)
+    ui_end(mp.backdrop)
+    pilot resp = area_end(host, mp.area)
+    mo_backdrop_clicked = mp.backdrop_resp.clicked
+    mo_is_top = mp.is_top
+    mo_should_close = mp.backdrop_resp.clicked or resp.close
+    if not mo_should_close and mp.is_top and not mp.any_popup {
+        mo_should_close = consume_key_plain(KEY_ESCAPE) > 0
+    }
+    give back resp
 }
