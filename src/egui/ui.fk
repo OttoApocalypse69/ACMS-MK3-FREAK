@@ -461,6 +461,16 @@ task read_response(id: int) -> Response {
     give back get_response(id, rect(0.0, 0.0, 0.0, 0.0), rect(0.0, 0.0, 0.0, 0.0), 0, 0, false)
 }
 
+-- Ui::response: from last pass's rect of the Ui's widget, else this pass's.
+task ui_response(u: Ui) -> Response {
+    pilot p = pw_find(u.unique_id)
+    if p >= 0 {
+        rr_found = true
+        give back get_response(u.unique_id, rect(pw_x0[p], pw_y0[p], pw_x1[p], pw_y1[p]), rect(pw_ix0[p], pw_iy0[p], pw_ix1[p], pw_iy1[p]), pw_sense[p], pw_layer[p], pw_enabled[p])
+    }
+    give back read_response(u.unique_id)
+}
+
 -- Response::widget_state (WidgetState: 0 noninteractive .. 3 active).
 task response_state(r: Response) -> int {
     if not sense_interactive(r.sense) { give back 0 }
@@ -688,6 +698,7 @@ task next_widget_space_ignore_wrap_justify(l: Layout, cursor: ERect, max_rect: E
 
 -- Layout::next_frame (with main_wrap).
 task next_frame(l: Layout, u: Ui, w: num, h: num, sx: num, sy: num) -> ERect {
+    if u.grid >= 0 { give back grid_next_cell(u.grid, u.cursor, w, h) }
     if not l.main_wrap { give back next_frame_ignore_wrap(l, u.cursor, u.max_rect, w, h) }
     pilot avail = available_from_cursor_max_rect(l, u.cursor, u.max_rect)
     pilot i = inf()
@@ -829,12 +840,275 @@ task ui_wrap_mode(u: Ui) -> int {
     give back WRAP_EXTEND
 }
 
--- Grids keep their own wrap choice (set by acms::grid).
-pilot mut grid_wrap: List<int> = []
+-- ---------------------------------------------------------------------------
+-- Grid (grid.rs): the GridLayout a Ui places its widgets with (Ui.grid = its record here,
+-- -1 for none), and the State a grid keeps between passes (by id).
+
+-- Grid State (col_widths, row_heights) by id; the numbers live in gs_pool.
+pilot mut gs_id: List<int> = []
+pilot mut gs_cw_at: List<int> = []
+pilot mut gs_cw_n: List<int> = []
+pilot mut gs_rh_at: List<int> = []
+pilot mut gs_rh_n: List<int> = []
+pilot mut gs_pool: List<num> = []
+
+task gs_find(id: int) -> int {
+    for each i in 0..gs_id.length() {
+        if gs_id[i] == id { give back i }
+    }
+    give back -1
+}
+
+-- GridLayouts being filled, innermost last. Their curr_state numbers sit on gk_cw / gk_rh
+-- from gd_cw_at / gd_rh_at on (grids nest, so these stacks only grow at the top).
+pilot mut gd_id: List<int> = []
+pilot mut gd_first: List<bool> = []
+pilot mut gd_prev: List<int> = []
+pilot mut gd_cw_at: List<int> = []
+pilot mut gd_rh_at: List<int> = []
+pilot mut gd_ax: List<num> = []
+pilot mut gd_ay: List<num> = []
+pilot mut gd_ax1: List<num> = []
+pilot mut gd_ay1: List<num> = []
+pilot mut gd_sizing: List<bool> = []
+pilot mut gd_ncols: List<int> = []
+pilot mut gd_sx: List<num> = []
+pilot mut gd_sy: List<num> = []
+pilot mut gd_min_w: List<num> = []
+pilot mut gd_min_h: List<num> = []
+pilot mut gd_max_w: List<num> = []
+pilot mut gd_max_h: List<num> = []
+pilot mut gd_striped: List<bool> = []
+pilot mut gd_faint: List<int> = []
+pilot mut gd_col: List<int> = []
+pilot mut gd_row: List<int> = []
+pilot mut gk_cw: List<num> = []
+pilot mut gk_rh: List<num> = []
+
+-- GridLayout::new + the Grid::show fields: the record for a grid filled by Ui u.
+task grid_layout_new(u: Ui, id: int, ncols: int, min_w: num, min_h: num, max_w: num, sx: num, sy: num, striped: bool, start_row: int) -> int {
+    pilot prev = gs_find(id)
+    pilot a = intersect(u.max_rect, u.cursor)
+    gd_id.push(id)
+    gd_first.push(prev < 0)
+    gd_prev.push(prev)
+    gd_cw_at.push(gk_cw.length())
+    gd_rh_at.push(gk_rh.length())
+    gd_ax.push(a.x0)
+    gd_ay.push(a.y0)
+    gd_ax1.push(a.x1)
+    gd_ay1.push(a.y1)
+    gd_sizing.push(u.sizing_pass)
+    gd_ncols.push(ncols)
+    gd_sx.push(sx)
+    gd_sy.push(sy)
+    gd_min_w.push(min_w)
+    gd_min_h.push(min_h)
+    gd_max_w.push(max_w)
+    gd_max_h.push(inf())
+    gd_striped.push(striped)
+    gd_faint.push(u.style.faint_bg_color)
+    gd_col.push(0)
+    gd_row.push(start_row)
+    give back gd_id.length() - 1
+}
+
+-- prev_state.col_width(col) (gv_has false when there is none).
+pilot mut gv_has = false
+
+task grid_prev_cw(g: int, col: int) -> num {
+    pilot s = gd_prev[g]
+    gv_has = s >= 0 and col < gs_cw_n[s]
+    if gv_has { give back gs_pool[gs_cw_at[s] + col] }
+    give back 0.0
+}
+
+task grid_prev_rh(g: int, row: int) -> num {
+    pilot s = gd_prev[g]
+    gv_has = s >= 0 and row < gs_rh_n[s]
+    if gv_has { give back gs_pool[gs_rh_at[s] + row] }
+    give back 0.0
+}
+
+task grid_cur_cw(g: int, col: int) -> num {
+    pilot at = gd_cw_at[g] + col
+    gv_has = at < gk_cw.length()
+    if gv_has { give back gk_cw[at] }
+    give back 0.0
+}
+
+task grid_cur_rh(g: int, row: int) -> num {
+    pilot at = gd_rh_at[g] + row
+    gv_has = at < gk_rh.length()
+    if gv_has { give back gk_rh[at] }
+    give back 0.0
+}
+
+task grid_prev_col_width(g: int, col: int) -> num {
+    pilot w = grid_prev_cw(g, col)
+    if gv_has { give back w }
+    give back gd_min_w[g]
+}
+
+task grid_prev_row_height(g: int, row: int) -> num {
+    pilot h = grid_prev_rh(g, row)
+    if gv_has { give back h }
+    give back gd_min_h[g]
+}
 
 task grid_wrap_mode(g: int) -> int {
-    if g < grid_wrap.length() { give back grid_wrap[g] }
+    if gd_max_w[g] < inf() { give back WRAP_WRAP }
     give back WRAP_EXTEND
+}
+
+-- GridLayout::available_rect.
+task grid_available_rect(g: int, u: Ui) -> ERect {
+    pilot col = gd_col[g]
+    pilot mut w = 0.0
+    if col + 1 == gd_ncols[g] {
+        if gd_first[g] {
+            w = grid_cur_cw(g, col)
+            if not gv_has { w = gd_min_w[g] }
+        } else {
+            w = at_most(fsub(gd_ax1[g], u.cursor.x0), gd_max_w[g])
+        }
+    } else if gd_max_w[g] < inf() {
+        w = gd_max_w[g]
+    } else {
+        w = grid_prev_cw(g, col)
+        if not gv_has {
+            w = grid_cur_cw(g, col)
+            if not gv_has { w = gd_min_w[g] }
+        }
+    }
+    pilot cw = grid_cur_cw(g, col)
+    w = emax(w, cw)
+    pilot a = intersect(u.max_rect, u.cursor)
+    pilot h = at_most(at_least(fsub(u.max_rect.y1, a.y0), gd_min_h[g]), gd_max_h[g])
+    give back rect_from_min_size(a.x0, a.y0, w, h)
+}
+
+-- GridLayout::next_cell.
+task grid_next_cell(g: int, cursor: ERect, w: num, h: num) -> ERect {
+    pilot mut cw = 0.0
+    if not gd_sizing[g] { cw = grid_prev_cw(g, gd_col[g]) }
+    pilot rh = grid_prev_row_height(g, gd_row[g])
+    give back rect_round_ui(rect_from_min_size(cursor.x0, cursor.y0, emax(w, cw), emax(h, rh)))
+}
+
+-- GridLayout::align_size_within_rect (= justify_and_align): left centre, rounded.
+task grid_align(w: num, h: num, fr: ERect) -> ERect {
+    give back rect_round_ui(align_size_within_rect(ALIGN_MIN, ALIGN_CENTER, w, h, fr))
+}
+
+task grid_set_min(stack: List<num>, at: int, v: num) -> void {
+    while stack.length() <= at { stack.push(0.0) }
+    stack[at] = emax(stack[at], v)
+}
+
+-- GridLayout::advance: the new cursor.
+task grid_advance(g: int, cursor: ERect, wr: ERect) -> ERect {
+    pilot col = gd_col[g]
+    grid_set_min(gk_cw, gd_cw_at[g] + col, emax(width(wr), gd_min_w[g]))
+    grid_set_min(gk_rh, gd_rh_at[g] + gd_row[g], emax(height(wr), gd_min_h[g]))
+    pilot x = fadd(cursor.x0, fadd(grid_prev_col_width(g, col), gd_sx[g]))
+    gd_col[g] = col + 1
+    give back rect(x, cursor.y0, cursor.x1, cursor.y1)
+}
+
+-- GridLayout::paint_row (only the striped colour picker is ported).
+task grid_paint_row(g: int, cursor: ERect, p: Painter) -> void {
+    if not gd_striped[g] or gd_row[g] % 2 != 1 { give back }
+    pilot h = grid_prev_rh(g, gd_row[g])
+    if not gv_has { give back }
+    pilot s = gd_prev[g]
+    pilot mut fw = 0.0
+    for each i in 0..gs_cw_n[s] { fw = fadd(fw, gs_pool[gs_cw_at[s] + i]) }
+    pilot n = emax(gs_cw_n[s].to_num(), 1.0)
+    fw = fadd(fw, fmul(fsub(n, 1.0), gd_sx[g]))
+    pilot r = rect_from_min_size(cursor.x0, cursor.y0, fw, h)
+    pilot r2 = expand2(expand2(r, 0.0, fmul(0.5, gd_sy[g])), 2.0, 0.0)
+    painter_rect_filled(p, r2, 2, gd_faint[g])
+}
+
+-- GridLayout::end_row: the new cursor.
+task grid_end_row(g: int, cursor: ERect, p: Painter) -> ERect {
+    pilot mut rh = grid_cur_rh(g, gd_row[g])
+    if not gv_has { rh = gd_min_h[g] }
+    pilot y = fadd(fadd(cursor.y0, gd_sy[g]), rh)
+    gd_col[g] = 0
+    gd_row[g] = gd_row[g] + 1
+    pilot c = rect(gd_ax[g], y, cursor.x1, cursor.y1)
+    grid_paint_row(g, c, p)
+    give back c
+}
+
+-- GridLayout::save, then the record goes (it must be the innermost one).
+task grid_layout_end(g: int) -> void {
+    pilot cw0 = gd_cw_at[g]
+    pilot rh0 = gd_rh_at[g]
+    pilot ncw = gk_cw.length() - cw0
+    pilot nrh = gk_rh.length() - rh0
+    pilot mut s = gd_prev[g]
+    pilot mut same = s >= 0 and gs_cw_n[s] == ncw and gs_rh_n[s] == nrh
+    if same {
+        for each i in 0..ncw {
+            if gs_pool[gs_cw_at[s] + i] != gk_cw[cw0 + i] { same = false }
+        }
+        for each i in 0..nrh {
+            if gs_pool[gs_rh_at[s] + i] != gk_rh[rh0 + i] { same = false }
+        }
+    }
+    if not same or gd_first[g] {
+        if s < 0 {
+            s = gs_find(gd_id[g])
+            if s < 0 {
+                gs_id.push(gd_id[g])
+                gs_cw_at.push(0)
+                gs_cw_n.push(0)
+                gs_rh_at.push(0)
+                gs_rh_n.push(0)
+                s = gs_id.length() - 1
+            }
+        }
+        if ncw > gs_cw_n[s] { gs_cw_at[s] = gs_pool.length() }
+        for each i in 0..ncw {
+            pilot at = gs_cw_at[s] + i
+            if at < gs_pool.length() { gs_pool[at] = gk_cw[cw0 + i] } else { gs_pool.push(gk_cw[cw0 + i]) }
+        }
+        gs_cw_n[s] = ncw
+        if nrh > gs_rh_n[s] { gs_rh_at[s] = gs_pool.length() }
+        for each i in 0..nrh {
+            pilot at = gs_rh_at[s] + i
+            if at < gs_pool.length() { gs_pool[at] = gk_rh[rh0 + i] } else { gs_pool.push(gk_rh[rh0 + i]) }
+        }
+        gs_rh_n[s] = nrh
+    }
+    while gk_cw.length() > cw0 { gk_cw.pop() }
+    while gk_rh.length() > rh0 { gk_rh.pop() }
+    while gd_id.length() > g {
+        gd_id.pop()
+        gd_first.pop()
+        gd_prev.pop()
+        gd_cw_at.pop()
+        gd_rh_at.pop()
+        gd_ax.pop()
+        gd_ay.pop()
+        gd_ax1.pop()
+        gd_ay1.pop()
+        gd_sizing.pop()
+        gd_ncols.pop()
+        gd_sx.pop()
+        gd_sy.pop()
+        gd_min_w.pop()
+        gd_min_h.pop()
+        gd_max_w.pop()
+        gd_max_h.pop()
+        gd_striped.pop()
+        gd_faint.pop()
+        gd_col.pop()
+        gd_row.pop()
+    }
 }
 
 task ui_text_valign(u: Ui) -> int {
@@ -850,8 +1124,9 @@ task ui_make_persistent_id(u: Ui, salt: int) -> int {
     give back id_with(u.id, salt)
 }
 
--- Placer::available_rect_before_wrap (grids come later).
+-- Placer::available_rect_before_wrap.
 task ui_available_rect_before_wrap(u: Ui) -> ERect {
+    if u.grid >= 0 { give back rect_round_ui(grid_available_rect(u.grid, u)) }
     give back rect_round_ui(available_from_cursor_max_rect(u.layout, u.cursor, u.max_rect))
 }
 
@@ -860,6 +1135,12 @@ pilot mut au_w = 0.0
 pilot mut au_h = 0.0
 
 task ui_available_size(u: Ui) -> void {
+    if u.grid >= 0 {
+        pilot g = grid_available_rect(u.grid, u)
+        au_w = width(g)
+        au_h = height(g)
+        give back
+    }
     if u.layout.main_wrap {
         if is_horizontal(u.layout) {
             au_w = width(u.max_rect)
@@ -977,8 +1258,12 @@ task ui_add_space(u: Ui, amount0: num) -> void {
     }
 }
 
--- Layout::end_row / set_row_height (grids come later).
+-- Placer::end_row / set_row_height.
 task ui_end_row(u: Ui) -> void {
+    if u.grid >= 0 {
+        u.cursor = grid_end_row(u.grid, u.cursor, u.painter)
+        give back
+    }
     if not u.layout.main_wrap { give back }
     pilot i = inf()
     pilot top = fadd(u.cursor.y1, u.style.item_y)
@@ -1178,7 +1463,7 @@ task ui_vertical_begin(parent: Ui) -> Ui {
 -- Ui::allocate_ui_with_layout: the child; finish it with ui_scope_end.
 task ui_allocate_ui_with_layout_begin(parent: Ui, w: num, h: num, l: Layout) -> Ui {
     pilot fr = next_frame(parent.layout, parent, w, h, parent.style.item_x, parent.style.item_y)
-    pilot cr = justify_and_align(parent.layout, fr, w, h)
+    pilot cr = ui_justify_and_align(parent, fr, w, h)
     give back ui_scope_begin(parent, ub_layout(ub_max_rect(ub_new(), cr), l))
 }
 
@@ -1202,15 +1487,30 @@ task ui_horizontal_wrapped_begin(parent: Ui) -> Ui {
 -- ---------------------------------------------------------------------------
 -- Allocating space.
 
+-- Placer::justify_and_align.
+task ui_justify_and_align(u: Ui, fr: ERect, w: num, h: num) -> ERect {
+    if u.grid >= 0 { give back grid_align(w, h, fr) }
+    give back justify_and_align(u.layout, fr, w, h)
+}
+
+-- Placer::advance_after_rects.
+task ui_advance_after(u: Ui, fr: ERect, wr: ERect) -> void {
+    if u.grid >= 0 {
+        u.cursor = grid_advance(u.grid, u.cursor, wr)
+    } else {
+        u.cursor = advance_after_rects(u.layout, u.cursor, fr, wr, u.style.item_x, u.style.item_y)
+    }
+    ui_expand_to_include_rect(u, fr)
+}
+
 -- The id the last allocation took.
 pilot mut al_id = 0
 
 -- Ui::allocate_space: the widget rect.
 task ui_allocate_space(u: Ui, w: num, h: num) -> ERect {
     pilot fr = next_frame(u.layout, u, w, h, u.style.item_x, u.style.item_y)
-    pilot wr = justify_and_align(u.layout, fr, w, h)
-    u.cursor = advance_after_rects(u.layout, u.cursor, fr, wr, u.style.item_x, u.style.item_y)
-    ui_expand_to_include_rect(u, fr)
+    pilot wr = ui_justify_and_align(u, fr, w, h)
+    ui_advance_after(u, fr, wr)
     al_id = id_new(u.next_auto)
     u.next_auto = u.next_auto.wrapping_add(1)
     give back wr
@@ -1238,14 +1538,13 @@ pilot mut ae_rect = ERect { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
 
 task ui_allocate_exact_size(u: Ui, w: num, h: num, sense: int) -> Response {
     pilot resp = ui_allocate_response(u, w, h, sense)
-    ae_rect = layout_align_size(u.layout, w, h, resp.rect)
+    if u.grid >= 0 { ae_rect = grid_align(w, h, resp.rect) } else { ae_rect = layout_align_size(u.layout, w, h, resp.rect) }
     give back resp
 }
 
 task ui_advance_cursor_after_rect(u: Ui, r0: ERect) -> int {
     pilot r = rect_round_ui(r0)
-    u.cursor = advance_after_rects(u.layout, u.cursor, r, r, u.style.item_x, u.style.item_y)
-    ui_expand_to_include_rect(u, r)
+    ui_advance_after(u, r, r)
     pilot id = id_new(u.next_auto)
     u.next_auto = u.next_auto.wrapping_add(1)
     give back id
