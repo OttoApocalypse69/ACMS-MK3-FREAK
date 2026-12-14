@@ -1,0 +1,237 @@
+-- The keymap (acms-app keymap.rs tests): chords, defaults, rebinding, the user's keymap file
+-- with arguments, reset, and which chords text fields keep.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::input::{MOD_COMMAND, MOD_SHIFT, MOD_ALT, KEY_F5, KEY_PERIOD, KEY_P, KEY_F4, KEY_ESCAPE, key_from_name}
+use self::keymap::{KM_DEFAULTS, parse_chord, pc_mods, format_chord, km_defaults, km_empty, km_bind, km_bind_with, km_unbind, km_reset, km_find, km_count, km_count_for, km_command, km_args, km_line, km_apply_user_json, km_skipped, km_to_user_json, is_text_input, shortcuts_text}
+use self::command::{wd_compare, params_new, params_with_int, params_with_bool, params_with_color, params_len, params_int, params_bool, params_float, params_text}
+use self::color::{rgb}
+use self::json::{js_parse, js_get, js_len, js_free}
+
+-- The bindings as sorted text, for comparing two keymaps.
+task listed() -> List<word> {
+    pilot mut lines: List<word> = []
+    for each i in 0..km_count() { lines.push(km_line(i)) }
+    for each i in 1..lines.length() {
+        pilot mut j = i
+        while j > 0 and wd_compare(lines[j - 1], lines[j]) > 0 {
+            pilot t = lines[j]
+            lines[j] = lines[j - 1]
+            lines[j - 1] = t
+            j = j - 1
+        }
+    }
+    give back lines
+}
+
+task same_lists(a: List<word>, b: List<word>) -> bool {
+    if a.length() != b.length() { give back false }
+    for each i in 0..a.length() {
+        if a[i] != b[i] { give back false }
+    }
+    give back true
+}
+
+-- Binds a chord written as text.
+task bind(chord: word, cmd: word) -> void {
+    pilot key = parse_chord(chord)
+    km_bind(key, pc_mods, cmd)
+}
+
+-- The command a chord runs, or "" (Keymap::command_for).
+task command_for(chord: word) -> word {
+    pilot key = parse_chord(chord)
+    pilot i = km_find(key, pc_mods)
+    if i < 0 { give back "" }
+    give back km_command(i)
+}
+
+task default_rows() -> int {
+    give back KM_DEFAULTS.split("|").length()
+}
+
+task chords_are_written_the_way_they_are_read() -> void {
+    pilot rows = KM_DEFAULTS.split("|")
+    for each r in 0..rows.length() {
+        pilot cols = rows[r].split(" ")
+        pilot chord = cols[0]
+        pilot key = parse_chord(chord)
+        pilot mods = pc_mods
+        pilot again = parse_chord(format_chord(key, mods))
+        test_assert(chord + " reads back", again == key and pc_mods == mods)
+    }
+    test_assert_word("all modifiers", format_chord(KEY_F5, MOD_COMMAND + MOD_SHIFT + MOD_ALT), "Ctrl+Shift+Alt+F5")
+    test_assert_word("no modifiers", format_chord(KEY_PERIOD, 0), "Period")
+}
+
+task the_saved_file_holds_only_the_changes_and_brings_them_back() -> void {
+    km_defaults()
+    pilot empty = km_to_user_json()
+    pilot eb = ByteBuffer::new()
+    eb.write_word(empty)
+    pilot er = js_parse(eb, 0, eb.length())
+    test_assert_int("defaults save no entries", js_len(js_get(er, "bindings")), 0)
+    js_free(er)
+    bind("Ctrl+J", "view.toggle_grid")
+    pilot g = parse_chord("Ctrl+G")
+    km_unbind(g, pc_mods)
+    bind("B", "tool.eraser")
+    pilot k3 = parse_chord("Ctrl+3")
+    km_bind_with(k3, pc_mods, "brush.set_size", params_with_bool(params_with_int(params_new(), "size", 3), "round", true))
+    pilot kr = parse_chord("Alt+R")
+    km_bind_with(kr, pc_mods, "color.set_primary", params_with_color(params_new(), "color", rgb(255, 0, 0)))
+    pilot json = km_to_user_json()
+    pilot jb = ByteBuffer::new()
+    jb.write_word(json)
+    pilot jr = js_parse(jb, 0, jb.length())
+    -- Five entries: nothing about the fifty-odd chords that were left alone.
+    test_assert_int("five entries", js_len(js_get(jr, "bindings")), 5)
+    js_free(jr)
+    pilot mut expected = listed()
+    for each i in 0..expected.length() {
+        if expected[i] == "Alt+R color.set_primary \{color=Color(#FF0000)\}" { expected[i] = "Alt+R color.set_primary \{color=Text(#FF0000)\}" }
+    }
+    km_defaults()
+    test_assert("the file loads", km_apply_user_json(json))
+    test_assert_int("nothing skipped", km_skipped.length(), 0)
+    test_assert("same bindings", same_lists(listed(), expected))
+    test_assert_word("saved again the same", km_to_user_json(), json)
+}
+
+task resetting_a_command_gives_it_its_default_chords_back() -> void {
+    km_defaults()
+    pilot defaults = listed()
+    -- Undo gets another key, and its own key goes to something else.
+    bind("Ctrl+J", "edit.undo")
+    bind("Ctrl+Z", "view.toggle_grid")
+    test_assert_word("Ctrl+Z rebound", command_for("Ctrl+Z"), "view.toggle_grid")
+    km_reset("edit.undo")
+    test_assert_word("undo's chords", shortcuts_text("edit.undo"), "Ctrl+Z")
+    test_assert_word("Ctrl+J unbound", command_for("Ctrl+J"), "")
+    test_assert("back to the defaults", same_lists(listed(), defaults))
+    -- A command without default chords ends up with none.
+    bind("Ctrl+J", "layer.flatten")
+    km_reset("layer.flatten")
+    test_assert("still the defaults", same_lists(listed(), defaults))
+}
+
+task parses_chords() -> void {
+    test_assert("Ctrl+Shift+P", parse_chord("Ctrl+Shift+P") == KEY_P and pc_mods == MOD_COMMAND + MOD_SHIFT)
+    test_assert("alt + F4", parse_chord(" alt + F4 ") == KEY_F4 and pc_mods == MOD_ALT)
+    test_assert("Escape", parse_chord("Escape") == KEY_ESCAPE and pc_mods == 0)
+}
+
+task rejects_malformed_chords() -> void {
+    test_assert("empty", parse_chord("") < 0)
+    test_assert("Ctrl+", parse_chord("Ctrl+") < 0)
+    test_assert("Hyper+P", parse_chord("Hyper+P") < 0)
+    test_assert("Ctrl+NotAKey", parse_chord("Ctrl+NotAKey") < 0)
+}
+
+task every_default_chord_parses_and_is_used_once() -> void {
+    pilot rows = KM_DEFAULTS.split("|")
+    for each r in 0..rows.length() {
+        pilot cols = rows[r].split(" ")
+        pilot chord = cols[0]
+        test_assert("default chord " + chord, parse_chord(chord) >= 0)
+    }
+    -- A chord listed twice would silently lose its first command.
+    km_defaults()
+    test_assert_int("one binding per default", km_count(), rows.length())
+}
+
+task rebinding_a_chord_replaces_the_old_command() -> void {
+    km_defaults()
+    bind("Ctrl+G", "view.toggle_theme")
+    test_assert_int("grid lost Ctrl+G", km_count_for("view.toggle_grid"), 0)
+    test_assert("theme has Ctrl+G", command_for("Ctrl+G") == "view.toggle_theme")
+}
+
+task user_file_rebinds_and_unbinds_on_top_of_the_defaults() -> void {
+    km_defaults()
+    pilot read = km_apply_user_json("{ \"bindings\": [ \{ \"keys\": \"Ctrl+J\", \"command\": \"view.toggle_grid\" \}, \{ \"keys\": \"Ctrl+G\", \"command\": null \}, \{ \"keys\": \"Ctrl+Q\", \"command\": \"view.toggle_theme\" \} ] }")
+    test_assert("file read", read)
+    test_assert_int("nothing skipped", km_skipped.length(), 0)
+    test_assert_word("grid on Ctrl+J only", shortcuts_text("view.toggle_grid"), "Ctrl+J")
+    test_assert_int("quit unbound", km_count_for("app.quit"), 0)
+    test_assert_word("Ctrl+Q runs theme", command_for("Ctrl+Q"), "view.toggle_theme")
+    -- Defaults the file does not mention are untouched.
+    test_assert_int("palette keeps two", km_count_for("view.command_palette"), 2)
+}
+
+task user_file_bindings_can_carry_arguments() -> void {
+    km_empty()
+    pilot read = km_apply_user_json("{ \"bindings\": [ { \"keys\": \"Ctrl+1\", \"command\": \"brush.set_size\", \"args\": \{ \"size\": 1 \} }, { \"keys\": \"Ctrl+2\", \"command\": \"x\", \"args\": \{ \"a\": true, \"b\": 0.5, \"c\": \"#fff\" \} }, { \"keys\": \"Ctrl+3\", \"command\": \"x\", \"args\": \{ \"list\": [1, 2] \} } ] }")
+    test_assert("file read", read)
+    test_assert_int("one skipped", km_skipped.length(), 1)
+    test_assert_word("skip message", km_skipped[0], "\"Ctrl+3\": argument `list` must be true, false, a number or text")
+    pilot one = parse_chord("Ctrl+1")
+    pilot p1 = km_args(km_find(one, pc_mods))
+    test_assert_int("size param", params_int(p1, "size", 0), 1)
+    test_assert_int("one param", params_len(p1), 1)
+    pilot two = parse_chord("Ctrl+2")
+    pilot p2 = km_args(km_find(two, pc_mods))
+    test_assert_int("three params", params_len(p2), 3)
+    test_assert("a", params_bool(p2, "a", false))
+    test_assert("b", params_float(p2, "b", 0.0) == 0.5)
+    test_assert_word("c", params_text(p2, "c", ""), "#fff")
+    -- A binding with arguments is a different action from the bare command, so it is not
+    -- shown as that command's shortcut.
+    test_assert_int("not a shortcut of set_size", km_count_for("brush.set_size"), 0)
+}
+
+task user_file_entries_with_a_bad_chord_are_skipped_and_reported() -> void {
+    km_defaults()
+    pilot read = km_apply_user_json("{ \"bindings\": [ \{ \"keys\": \"Hyper+J\", \"command\": \"edit.undo\" \}, \{ \"keys\": \"Ctrl+J\", \"command\": \"edit.undo\" \} ] }")
+    test_assert("file read", read)
+    test_assert_int("one skipped", km_skipped.length(), 1)
+    test_assert_word("skip message", km_skipped[0], "\"Hyper+J\" is not a key chord")
+    test_assert_word("Ctrl+J undoes", command_for("Ctrl+J"), "edit.undo")
+}
+
+task a_broken_user_file_changes_nothing() -> void {
+    pilot broken: List<word> = ["not json", "\{ \"bindings\": \"Ctrl+J\" \}", "\{ \"binding\": [] \}", "{ \"bindings\": [ \{ \"key\": \"Ctrl+J\", \"command\": \"app.quit\" \} ] }", "{ \"bindings\": [ \{ \"keys\": \"Ctrl+J\", \"command\": \"app.quit\" \}, 5 ] }"]
+    for each i in 0..broken.length() {
+        km_defaults()
+        test_assert("refused: " + broken[i], not km_apply_user_json(broken[i]))
+        test_assert_int("bindings unchanged", km_count(), default_rows())
+        test_assert_word("quit keeps Ctrl+Q", shortcuts_text("app.quit"), "Ctrl+Q")
+    }
+}
+
+task more_specific_chords_are_checked_first() -> void {
+    km_empty()
+    bind("Ctrl+P", "a")
+    bind("Ctrl+Shift+P", "b")
+    test_assert_word("first", km_command(0), "b")
+    test_assert_word("second", km_command(1), "a")
+}
+
+task text_fields_keep_the_keys_they_need() -> void {
+    pilot needed: List<word> = ["B", "Shift+B", "Ctrl+Z", "Ctrl+Shift+Z", "Ctrl+Y", "Ctrl+A", "Ctrl+V"]
+    pilot free: List<word> = ["Ctrl+S", "Ctrl+Shift+P", "Ctrl+K", "Ctrl+N", "Alt+Z", "Ctrl+Alt+Z"]
+    for each i in 0..needed.length() {
+        pilot key = parse_chord(needed[i])
+        test_assert("text field keeps " + needed[i], is_text_input(key, pc_mods))
+    }
+    for each i in 0..free.length() {
+        pilot key = parse_chord(free[i])
+        test_assert("free for the keymap: " + free[i], not is_text_input(key, pc_mods))
+    }
+}
+
+task main() {
+    chords_are_written_the_way_they_are_read()
+    the_saved_file_holds_only_the_changes_and_brings_them_back()
+    resetting_a_command_gives_it_its_default_chords_back()
+    parses_chords()
+    rejects_malformed_chords()
+    every_default_chord_parses_and_is_used_once()
+    rebinding_a_chord_replaces_the_old_command()
+    user_file_rebinds_and_unbinds_on_top_of_the_defaults()
+    user_file_bindings_can_carry_arguments()
+    user_file_entries_with_a_bad_chord_are_skipped_and_reported()
+    a_broken_user_file_changes_nothing()
+    more_specific_chords_are_checked_first()
+    text_fields_keep_the_keys_they_need()
+    say "13 keymap tests"
+}

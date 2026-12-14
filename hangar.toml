@@ -96,6 +96,7 @@ glx = "src/gpu/glx.fk"
 gpaint = "src/gpu/gpaint.fk"
 
 [tests]
+keymap = "tests/keymap_test.fk"
 heap = "tests/heap_test.fk"
 color = "tests/color_test.fk"
 geom = "tests/geom_test.fk"
