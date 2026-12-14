@@ -3,14 +3,17 @@
 --
 -- The fixture (registry, fixture_new, fixture_with_sprite, draw_line...) is acms::cmdfixture.
 --
--- Not ported yet: every_default_shortcut_points_at_a_registered_command (waits for the
--- keymap), and the dock half of reset_layout_brings_closed_panels_back (the dock state is
--- not in AppState yet; the layout generation is).
+-- Also menu.rs's tests: every menu item is a command that runs without arguments, and no
+-- command is listed twice.
 use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::dock::{dock_all_tabs, dock_find_tab, dock_remove_tab, df_index}
+use self::layouts::{P_LOG, layout_default}
+use self::keymap::{km_defaults, km_count, km_command}
+use self::menus::{MENUS, SCRIPT_MENU, menu_entries}
 use self::heap::{hp_get}
 use self::color::{rgb, rgba}
 use self::image::{Image, img_get}
-use self::command::{CE_DISABLED, params_new, params_free, params_with_int, params_with_bool, params_with_float, params_with_text, params_with_color}
+use self::command::{CE_DISABLED, params_new, params_free, params_with_int, params_with_bool, params_with_float, params_with_text, params_with_color, reg_get, cmd_runs_without_params}
 use self::sprite::{sprite_width, sprite_height, sprite_pixel, sprite_cel_count, sprite_clone, sprite_equal, sprite_free}
 use self::document::{doc_sprite, doc_can_undo}
 use self::tool::{BUTTON_PRIMARY, pointer_event}
@@ -20,7 +23,7 @@ use self::iofile::{io_read_file}
 use self::png::{png_decode}
 use self::testkit::{testkit_temp_path, testkit_cleanup}
 use self::appstate::{AppState, DLG_NONE, DLG_NEW_SPRITE, DLG_EXPORT_PNG, DLG_MESSAGE, DLG_CONFIRM_DISCARD, FR_NONE, FR_OPEN, FR_SAVE_AS, FR_EXPORT_PNG, app_state_new, view_zoom, log_push, log_len, log_at, st_has_unsaved_changes}
-use self::cmdfixture::{FX_RED, fixture_new, fixture_with_sprite, run, run_with, try_run, disabled, size_params, path_params, sprite_of, draw_line, pixel, confirm_pending}
+use self::cmdfixture::{FX_RED, fixture_new, fixture_with_sprite, run, run_with, try_run, disabled, size_params, path_params, sprite_of, draw_line, pixel, confirm_pending, fx_reg}
 
 pilot RED = FX_RED
 pilot TRANSPARENT = 0
@@ -146,10 +149,16 @@ task view_commands() -> void {
     test_assert("zoom needs a sprite", disabled(empty, "view.zoom_in"))
 }
 
-task reset_layout_moves_to_a_new_layout_generation() -> void {
+task reset_layout_brings_closed_panels_back() -> void {
     pilot st = fixture_new()
+    layout_default()
+    pilot before = dock_all_tabs().length()
+    pilot log = dock_find_tab(P_LOG)
+    dock_remove_tab(log, df_index)
+    test_assert_int("log closed", before - 1, dock_all_tabs().length())
     pilot generation = st.layout_generation
     run(st, "view.reset_layout")
+    test_assert_int("log back", before, dock_all_tabs().length())
     test_assert("new layout generation", st.layout_generation != generation)
 }
 
@@ -338,14 +347,53 @@ task commands_reject_arguments_they_do_not_declare() -> void {
     test_assert_int("no dialog", DLG_NONE, st.dlg_kind)
 }
 
+task every_default_shortcut_points_at_a_registered_command() -> void {
+    fixture_new()
+    km_defaults()
+    for each i in 0..km_count() {
+        pilot id = km_command(i)
+        test_assert("default shortcut runs a command: " + id, reg_get(fx_reg, id) != 0)
+    }
+}
+
+task every_menu_item_is_a_command_that_runs_without_arguments() -> void {
+    fixture_new()
+    pilot mut ids: List<word> = []
+    for each m in 0..MENUS.length() {
+        pilot entries = menu_entries(MENUS[m])
+        for each k in 0..entries.length() {
+            pilot e = entries[k]
+            if e != "-" and e != "@recent" { ids.push(e) }
+        }
+    }
+    pilot listed = ids.length()
+    for each k in 0..SCRIPT_MENU.length() { ids.push(SCRIPT_MENU[k]) }
+    for each k in 0..ids.length() {
+        pilot c = reg_get(fx_reg, ids[k])
+        -- The Scripts menu's own commands come with the scripting milestone.
+        if k < listed or c != 0 {
+            test_assert("menu item is a command: " + ids[k], c != 0)
+            test_assert("menu item runs without arguments: " + ids[k], cmd_runs_without_params(c))
+        }
+    }
+    -- no_command_is_listed_twice.
+    for each a in 0..listed {
+        for each b in 0..listed {
+            if a != b { test_assert("listed once: " + ids[a], ids[a] != ids[b]) }
+        }
+    }
+}
+
 task main() {
+    every_default_shortcut_points_at_a_registered_command()
+    every_menu_item_is_a_command_that_runs_without_arguments()
     new_without_a_size_opens_the_dialog_and_with_a_size_creates_the_sprite()
     an_impossible_size_is_reported_and_changes_nothing()
     undo_and_redo_follow_the_strokes()
     undo_abandons_a_stroke_that_is_still_being_drawn()
     tool_colour_and_brush_commands()
     view_commands()
-    reset_layout_moves_to_a_new_layout_generation()
+    reset_layout_brings_closed_panels_back()
     clear_log_is_only_enabled_when_there_is_something_to_clear()
     save_reopen_and_export_round_trip_through_real_files()
     open_and_export_without_a_path_ask_for_one()
