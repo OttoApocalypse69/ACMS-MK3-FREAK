@@ -24,7 +24,8 @@ use self::color::{color_r, color_g, color_b, color_a, color_to_hex}
 use self::ecolor::{color32_from_rgba_unmultiplied}
 use self::color_picker::{show_color_at}
 use self::context::{SENSE_HOVER}
-use self::containers::{panel_top, panel_bottom, panel_begin, panel_end, central_begin, central_end, frame_new, frame_fill, menubar_begin, menubar_end, menu_button}
+use self::containers::{panel_top, panel_bottom, panel_begin, panel_end, central_begin, central_end, frame_new, frame_fill}
+use self::menus::{menus_show}
 use self::dock::{SPLIT_LEFT, SPLIT_RIGHT, SPLIT_BELOW, ds_a, ds_b, dock_new, dock_split, dock_tabs1, dock_tabs2, dock_tabs4, dock_tab_info, dock_tab_body_override, acms_dock_style, dock_begin, dock_next, dock_tab, dock_tab_ui, dock_leaf_end, dock_end}
 use self::appstate::{AppState, app_state_new, st_open_document, st_document_title, st_title_of}
 use self::commands::{commands_new, cmd_run}
@@ -51,7 +52,6 @@ pilot P_SCRIPT_CONSOLE = 10
 pilot P_LOG = 11
 pilot TITLES: List<word> = ["Canvas", "Tools", "Tool Options", "Colour", "Palette", "Layers", "Timeline", "Tileset", "History", "Preview", "Script Console", "Log"]
 
-pilot MENUS: List<word> = ["File", "Edit", "Select", "Sprite", "Palette", "Layer", "Frame", "View", "Scripts"]
 
 -- AppState.
 pilot mut app_ed = 0
@@ -205,9 +205,7 @@ task app_frame_at(w: num, h: num, time: num) -> void {
     sm_reset()
     pilot root = ui_new_root(id_word("root"), theme_style(app_theme))
     pilot top = panel_begin(root, panel_top("menu_bar"))
-    pilot mb = menubar_begin(top.content)
-    for each i in 0..MENUS.length() { menu_button(mb.content, MENUS[i]) }
-    menubar_end(top.content, mb)
+    menus_show(top.content, app_reg, app_flags)
     panel_end(root, top)
     pilot bottom = panel_begin(root, panel_bottom("status_bar"))
     status_bar(bottom.content)

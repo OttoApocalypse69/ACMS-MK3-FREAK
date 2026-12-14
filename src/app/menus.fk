@@ -1,0 +1,93 @@
+-- acms::menus: acms-app's menu bar (menu.rs). Every item is a command from the registry,
+-- shown with its name, its shortcuts and whether it can run right now.
+--
+--     menus_show(ui, reg, st)
+--
+-- MENUS holds one word per menu: the command ids, "-" for a separator and "@recent" for the
+-- Open Recent submenu, "|" apart.
+use self::ui::{Ui}
+use self::widgets::{wt, button_new, button_shortcut, button_enabled, ui_separator}
+use self::containers::{menubar_begin, menubar_end}
+use self::menu::{menu_begin, menu_ui, menu_end}
+use self::appstate::{AppState}
+use self::commands::{cmd_run0, cmd_is_enabled}
+use self::command::{reg_get, cmd_name}
+use self::keymap::{shortcuts_text}
+
+pilot MENU_TITLES: List<word> = ["File", "Edit", "Select", "Sprite", "Palette", "Layer", "Frame", "View"]
+pilot MENUS: List<word> = [
+    "file.new|file.open|@recent|file.import_aseprite|file.import_cmg|file.import_netpbm|-|file.save|file.save_as|file.export_png|file.export_gif|file.export_sheet|file.export_sequence|file.export_tileset|file.export_tilemap|file.export_tilemap_csv|file.export_timelapse|file.export_cmg|file.export_netpbm|-|file.close|app.quit",
+    "edit.undo|edit.redo|-|edit.cut|edit.copy|edit.paste|edit.clear|-|app.preferences|keymap.edit",
+    "select.all|select.none|select.invert|-|selection.flip_horizontal|selection.flip_vertical|selection.rotate_cw|selection.rotate_ccw|selection.scale|-|brush.from_selection|pattern.from_selection",
+    "sprite.canvas_size|sprite.size|sprite.crop|-|symmetry.off|symmetry.horizontal|symmetry.vertical|symmetry.both|symmetry.radial|-|slice.edit|slice.delete",
+    "palette.import|palette.export|-|palette.add_color|palette.remove_colors|palette.sort_hue|palette.sort_brightness|-|palette.new_ramp|palette.generate_ramp|-|palette.replace_color|palette.reduce",
+    "layer.new|layer.new_group|layer.add_reference|layer.new_tilemap|layer.duplicate|layer.delete|layer.rename|-|layer.move_up|layer.move_down|-|layer.merge_down|layer.flatten|-|layer.set_visible|layer.set_locked|layer.set_alpha_lock",
+    "frame.new|frame.duplicate|frame.delete|frame.set_duration|-|frame.next|frame.previous|frame.first|frame.last|-|cel.link|cel.unlink|tag.new|-|playback.toggle|onion.toggle",
+    "view.zoom_in|view.zoom_out|view.zoom_fit|view.toggle_grid|view.toggle_tiled|tile.toggle_mode|tool.set_pixel_perfect|-|doc.next|doc.previous|-|view.command_palette|view.toggle_theme|-|view.reset_layout|view.layout_animation|view.layout_drawing|-|view.clear_log"
+]
+
+-- The fixed part of the Scripts menu; the commands of the scripts follow it (not yet).
+pilot SCRIPT_MENU: List<word> = ["script.reload", "script.clear_console"]
+
+-- The entries of one MENUS word.
+task menu_entries(spec: word) -> List<word> {
+    pilot mut out: List<word> = []
+    pilot mut start = 0
+    pilot n = spec.byte_length()
+    pilot mut i = 0
+    while i <= n {
+        if i == n or spec.byte_at(i) == 124 {
+            out.push(spec.substring(start, i - start))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    give back out
+}
+
+-- One command: its name and shortcuts, greyed out when it can't run.
+task menu_item(u: Ui, reg: int, st: AppState, id: word) -> void {
+    pilot c = reg_get(reg, id)
+    if c == 0 { give back }
+    pilot b = button_shortcut(button_new(wt(cmd_name(c))), wt(shortcuts_text(id)))
+    if button_enabled(u, b, cmd_is_enabled(reg, st, id)).clicked { cmd_run0(reg, st, id) }
+}
+
+-- File > Open Recent: the files opened or saved last (none kept yet).
+task recent(u: Ui) -> void {
+    if menu_begin(u, "Open Recent") {
+        pilot m = menu_ui()
+        button_enabled(m, button_new(wt("No recent files")), false)
+        menu_end(u)
+    }
+}
+
+task menus_show(u: Ui, reg: int, st: AppState) -> void {
+    pilot mb = menubar_begin(u)
+    pilot bar = mb.content
+    for each i in 0..MENU_TITLES.length() {
+        if menu_begin(bar, MENU_TITLES[i]) {
+            pilot m = menu_ui()
+            pilot entries = menu_entries(MENUS[i])
+            for each k in 0..entries.length() {
+                pilot e = entries[k]
+                if e == "-" {
+                    ui_separator(m)
+                } else {
+                    if e == "@recent" {
+                        recent(m)
+                    } else {
+                        menu_item(m, reg, st, e)
+                    }
+                }
+            }
+            menu_end(bar)
+        }
+    }
+    if menu_begin(bar, "Scripts") {
+        pilot m = menu_ui()
+        for each k in 0..SCRIPT_MENU.length() { menu_item(m, reg, st, SCRIPT_MENU[k]) }
+        menu_end(bar)
+    }
+    menubar_end(u, mb)
+}
