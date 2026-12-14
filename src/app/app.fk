@@ -228,7 +228,7 @@ task app_frame_at(w: num, h: num, time: num) -> void {
         if tab == P_LAYERS { layers(dock_tab_ui(), app_reg, app_flags, app_layers) }
         if tab == P_HISTORY { no_sprite(dock_tab_ui()) }
         if tab == P_TOOLS { tools(dock_tab_ui(), app_reg, app_flags, app_ed) }
-        if tab == P_TOOL_OPTIONS { tool_options(dock_tab_ui(), app_ed) }
+        if tab == P_TOOL_OPTIONS { tool_options(dock_tab_ui(), app_reg, app_flags) }
         dock_leaf_end(du)
     }
     dock_end(du)

@@ -9,7 +9,7 @@
 use self::heap::{hp_len, hp_free}
 use self::fmath::{fadd, fsub, fmul, gamma_multiply}
 use self::emath::{ERect, ALIGN_MIN, ALIGN_CENTER, rect, rect_from_min_size, rect_from_center_size, center_x, center_y}
-use self::layer::{Slot, BLEND_NORMAL, walk_len, walk_layer, walk_depth, walk_shown, layer_id, layer_name, layer_visible, layer_is_group, layer_is_reference, layer_has_pixels, layer_collapsed, layer_child_count, layer_locked, layer_alpha_lock, layer_opacity, layer_blend, blend_name}
+use self::layer::{Slot, BLEND_NORMAL, walk_len, walk_layer, walk_depth, walk_shown, layer_id, layer_name, layer_visible, layer_is_group, layer_is_reference, layer_has_pixels, layer_collapsed, layer_child_count, layer_locked, layer_alpha_lock, layer_opacity, layer_blend, blend_name, blend_id, BLEND_COUNT}
 use self::sprite::{sprite_layer, sprite_walk_top_down, sprite_slot_of, sprite_siblings}
 use self::document::{doc_sprite, doc_active_layer}
 use self::editor::{ed_document}
@@ -17,11 +17,11 @@ use self::style::{TS_BODY, TRANSPARENT, text_color, weak_text_color}
 use self::context::{SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, id_with, id_word, SENSE_FOCUSABLE}
 use self::shapes::{SK_INSIDE, SK_MIDDLE}
 use self::ui::{Ui, ui_horizontal_wrapped_begin, ui_horizontal_begin, ui_scope, ui_scope_end, ui_style_mut, ui_disable, ui_available_width, ui_allocate_exact_size, ae_rect, ui_interact, ui_rect_contains_pointer, painter_rect_filled, painter_rect_stroke, painter_circle, painter_line_segment, painter_path}
-use self::widgets::{rich, wt, wt_weak, label, button_new, button_enabled, ui_separator, painter_text}
+use self::widgets::{rich, wt, wt_weak, label, button_new, button_enabled, ui_separator, painter_text, selectable_label}
 use self::slider::{sl_int, sl_show}
-use self::combo_box::{combo_box}
+use self::combo_box::{combo_begin, combo_ui, combo_end, combo_resp}
 use self::appstate::{AppState}
-use self::command::{reg_get, cmd_name, params_new, params_free, params_with_int, params_with_bool}
+use self::command::{reg_get, cmd_name, params_new, params_free, params_with_int, params_with_bool, params_with_text}
 use self::commands::{cmd_run, cmd_run0, cmd_is_enabled}
 use self::popup::{on_hover_text}
 use self::keymap::{with_shortcut}
@@ -78,8 +78,18 @@ task properties(u: Ui, reg: int, st: AppState, me: LayersUi, opacity: int, blend
     pilot h = ui_horizontal_begin(u)
     pilot b = ui_scope(h)
     if not blends { ui_disable(b) }
-    pilot combo = combo_box(b, id_word("layer_blend"), wt(blend_name(blend)), 92.0)
-    on_hover_text(b, combo, "Blend mode")
+    if combo_begin(b, id_word("layer_blend"), wt(blend_name(blend)), 92.0) {
+        pilot cu = combo_ui()
+        for each mode in 0..BLEND_COUNT {
+            if selectable_label(cu, mode == blend, blend_name(mode)).clicked {
+                pilot params = params_with_text(params_new(), "blend", blend_id(mode))
+                cmd_run(reg, st, "layer.set_blend", params)
+                params_free(params)
+            }
+        }
+        combo_end(b)
+    }
+    on_hover_text(b, combo_resp(), "Blend mode")
     ui_scope_end(h, b)
     pilot percent = math::floor(opacity.to_num() / 255.0 * 100.0 + 0.5).to_int()
     pilot hs = ui_style_mut(h)
