@@ -27,10 +27,11 @@ to OpenGL. Its pixels and shapes are checked against Rust egui pass by pass.
 | Keyboard focus | `src/egui/context.fk` (Focus section) | egui memory Focus | done 2026-12-13 | none |
 | Ui, layout, Painter, Response | `src/egui/ui.fk` | egui ui, layout, painter, response | done | none |
 | Style + visuals | `src/egui/style.fk` | egui style | done | `tokens`/`THEME_*` and `theme_style` are ACMS theme.rs: move to the app |
-| Widgets | `src/egui/widgets.fk` (label, button, checkbox, separator, atoms), `slider.fk`, `drag_value.fk`, `combo_box.fk`, `color_picker.fk`, `ecolor.fk` | egui widgets | done (DragValue edit mode, ComboBox popup pending) | none |
+| Widgets | `src/egui/widgets.fk` (label, button, checkbox, separator, atoms), `slider.fk`, `drag_value.fk`, `combo_box.fk`, `color_picker.fk`, `ecolor.fk` | egui widgets | done (DragValue edit mode and ComboBox popup 2026-12-14) | none |
 | Text editing | `src/egui/text_select.fk`, `src/egui/text_edit.fk` | egui text_selection, TextEdit, Undoer | done 2026-12-13 (no clipboard/IME/hints yet) | none |
 | Containers | `src/egui/containers.fk` (Frame, panels, menu bar), `scroll.fk` (ScrollArea) | egui containers | done | none |
-| Areas, popups, tooltips | `src/egui/popup.fk` | egui Area, Popup, Tooltip | done | none |
+| Areas, popups, tooltips | `src/egui/popup.fk` (+ Memory's open popup in `context.fk`) | egui Area, Popup (memory open state, close on click/Escape), Tooltip, MenuState | done | none |
+| Menus | `src/egui/menu.fk` (+ menu bar in `containers.fk`) | egui MenuBar, MenuButton, SubMenuButton/SubMenu | done 2026-12-14 (default MenuConfig only) | none; ACMS's menu lists live in `src/app/menus.fk` |
 | Dock | `src/egui/dock.fk` | egui_dock 0.21 | done for ACMS layouts | none |
 | Shape compare / test harness | `src/app/shapecmp.fk`, `src/app/inputscript.fk`, `tools/rust-harness` | | done | `app_frame` driver: make it take any frame task |
 
