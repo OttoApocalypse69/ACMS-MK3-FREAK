@@ -14,10 +14,10 @@
 -- The open popups sit on a stack (pp_stack), so a popup may open inside another.
 use self::fmath::{f32r, fadd, fsub, fmul, fdiv, round_to_pixels}
 use self::emath::{ERect, ALIGN_MIN, ALIGN_CENTER, ALIGN_MAX, rect, rect_from_min_size, rect_round_ui, width, height, contains, contains_rect, union, intersect, at_least, at_most, round_ui, anchor_size, align_sign, remap_clamp, inf}
-use self::style::{Style, TRANSPARENT}
+use self::style::{Style, TRANSPARENT, apply_menu_style}
 use self::input::{ps_has_latest, ps_latest_x, ps_latest_y, ps_last_click_time, ps_last_move_time, ps_velocity_x, ps_velocity_y, ps_moved_too_much, ps_any_down, ps_any_pressed, ps_has_interact, ps_interact_x, ps_interact_y, ws_last_event, ws_is_scrolling, ps_any_click, key_pressed, KEY_ESCAPE}
-use self::context::{ORDER_MIDDLE, ORDER_FOREGROUND, ORDER_TOOLTIP, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, id_with, id_with_word, layer, layer_find, layer_move_to_top, layer_id_at, area_set, area_visible_last_frame, rect_contains_pointer, screen_rect, in_time, in_ppp, pw_id, pw_layer, pw_sense, pw_enabled, pl_set_tooltip, pl_add_popup, ppl_tooltip_of, ppl_popups_of, wtt_find, wtt_x0, wtt_y0, wtt_x1, wtt_y1, wtt_count, wtt_set, SENSE_FOCUSABLE, popup_open, popup_close, popup_toggle, popup_keep_open, popup_is_open}
-use self::ui::{Ui, Layout, Response, UK_POPUP, UK_TOOLTIP, UK_MENU, layout_top_down, layout_top_down_justified, ui_new, ui_end, ui_stk_set, ui_set_clip_rect, ui_multiply_opacity, ui_style_mut, ui_set_max_width, ub_new, ub_layer, ub_max_rect, ub_layout, ub_kind, create_widget, read_response, rr_found, sense_interactive, global_style}
+use self::context::{ORDER_MIDDLE, ORDER_FOREGROUND, pass_nr, ORDER_TOOLTIP, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, id_with, id_with_word, layer, layer_find, layer_move_to_top, layer_id_at, area_set, area_visible_last_frame, rect_contains_pointer, screen_rect, in_time, in_ppp, pw_id, pw_layer, pw_sense, pw_enabled, pl_set_tooltip, pl_add_popup, ppl_tooltip_of, ppl_popups_of, wtt_find, wtt_x0, wtt_y0, wtt_x1, wtt_y1, wtt_count, wtt_set, SENSE_FOCUSABLE, popup_open, popup_close, popup_toggle, popup_keep_open, popup_is_open}
+use self::ui::{Ui, Layout, Response, MENU_TAG_MENU, UK_POPUP, UK_TOOLTIP, UK_MENU, layout_top_down, layout_top_down_justified, ui_new, ui_end, ui_stk_set, ui_set_clip_rect, ui_multiply_opacity, ui_style_mut, ui_set_max_width, ub_new, ub_layer, ub_max_rect, ub_layout, ub_kind, create_widget, read_response, rr_found, sense_interactive, global_style}
 use self::containers::{FramePrep, frame_popup, frame_begin, frame_end}
 use self::widgets::{wt, label}
 
@@ -447,20 +447,6 @@ task popup_menu(resp: Response) -> PopupOpts {
     give back p
 }
 
--- containers::menu::menu_style.
-task apply_menu_style(s: Style) -> void {
-    s.button_pad_x = 2.0
-    s.button_pad_y = 0.0
-    s.w_active.bg_stroke_w = 0.0
-    s.w_active.bg_stroke_c = TRANSPARENT
-    s.w_open.bg_stroke_w = 0.0
-    s.w_open.bg_stroke_c = TRANSPARENT
-    s.w_hovered.bg_stroke_w = 0.0
-    s.w_hovered.bg_stroke_c = TRANSPARENT
-    s.w_inactive.weak_bg_fill = TRANSPARENT
-    s.w_inactive.bg_stroke_w = 0.0
-    s.w_inactive.bg_stroke_c = TRANSPARENT
-}
 
 -- PopupAnchor::rect; pa_found says whether there is one.
 pilot mut pa_found = false
@@ -497,6 +483,8 @@ shape PopupPrep {
     area: AreaPrep
     frame: FramePrep
     was_open_last_frame: bool
+    -- Ui::close from inside (a submenu that closed on a click).
+    close_req: bool
 }
 
 pilot mut pp_stack: List<PopupPrep> = []
@@ -532,10 +520,17 @@ task popup_begin(host: Ui, p: PopupOpts) -> bool {
     ao.sizing_pass = not was_open_last_frame
     if p.width >= 0.0 { ao.default_w = p.width }
     pilot ap = area_begin(host, ao)
+    -- UiStackInfo with the MenuConfig tag (not a bar): its contents are in a menu.
+    if p.kind != PK_TOOLTIP { ap.content.menu_tag = MENU_TAG_MENU }
     if p.menu_style { apply_menu_style(ui_style_mut(ap.content)) }
     pilot fp = frame_begin(ap.content, frame_popup(ap.content.style))
-    pp_stack.push(PopupPrep { opts: p, area: ap, frame: fp, was_open_last_frame: was_open_last_frame })
+    pp_stack.push(PopupPrep { opts: p, area: ap, frame: fp, was_open_last_frame: was_open_last_frame, close_req: false })
     give back true
+}
+
+-- Ui::close called in the open popup's contents: it closes at popup_end.
+task popup_request_close() -> void {
+    if pp_stack.length() > 0 { pp_stack[pp_stack.length() - 1].close_req = true }
 }
 
 -- The Ui the open popup's contents go in.
@@ -552,9 +547,81 @@ task popup_end(host: Ui) -> Response {
     pilot mut closed_by_click = false
     if pp.opts.close_behavior == CB_CLICK { closed_by_click = close_click }
     if pp.opts.close_behavior == CB_CLICK_OUTSIDE { closed_by_click = close_click and ps_has_interact and not contains(resp.interact_rect, ps_interact_x, ps_interact_y) }
-    pilot should_close = closed_by_click or key_pressed(KEY_ESCAPE)
-    if should_close and pp.opts.open_kind == OK_MEMORY { popup_close(pp.opts.id) }
+    -- Mark the menu as shown, so its submenu's open state is kept.
+    menu_mark_shown(pp.opts.id)
+    -- A submenu that is open handles the clicks itself.
+    pilot any_submenu_open = not menu_is_deepest_open(pp.opts.id)
+    pilot should_close = (not any_submenu_open and closed_by_click) or key_pressed(KEY_ESCAPE) or pp.close_req
+    if should_close {
+        resp.close = true
+        if pp.opts.open_kind == OK_MEMORY { popup_close(pp.opts.id) }
+    }
     give back resp
+}
+
+-- ---------------------------------------------------------------------------
+-- menu::MenuState (temp data by the menu root's id): the submenu open in a menu and the last
+-- pass the menu was shown.
+
+pilot mut ms_id: List<int> = []
+pilot mut ms_has_open: List<bool> = []
+pilot mut ms_open: List<int> = []
+pilot mut ms_last: List<int> = []
+
+task ms_find(id: int) -> int {
+    for each i in 0..ms_id.length() {
+        if ms_id[i] == id { give back i }
+    }
+    give back -1
+}
+
+-- MenuState::from_id: the state (made if missing), forgetting an open item not shown lately.
+task ms_from(id: int) -> int {
+    pilot mut slot = ms_find(id)
+    if slot < 0 {
+        ms_id.push(id)
+        ms_has_open.push(false)
+        ms_open.push(0)
+        ms_last.push(pass_nr)
+        slot = ms_id.length() - 1
+    }
+    if ms_last[slot] + 1 < pass_nr { ms_has_open[slot] = false }
+    if ms_has_open[slot] {
+        pilot item = ms_find(ms_open[slot])
+        if item < 0 {
+            ms_has_open[slot] = false
+        } else {
+            if ms_last[item] + 1 < pass_nr { ms_has_open[slot] = false }
+        }
+    }
+    give back slot
+}
+
+task menu_mark_shown(id: int) -> void {
+    pilot slot = ms_from(id)
+    ms_last[slot] = pass_nr
+}
+
+-- MenuState::is_deepest_open_sub_menu: no submenu of this one was shown this pass.
+task menu_is_deepest_open(id: int) -> bool {
+    pilot slot = ms_from(id)
+    if not ms_has_open[slot] { give back true }
+    pilot sub = ms_from(ms_open[slot])
+    give back ms_last[sub] != pass_nr
+}
+
+task menu_has_open_item(id: int) -> bool {
+    give back ms_has_open[ms_from(id)]
+}
+
+task menu_open_item(id: int) -> int {
+    give back ms_open[ms_from(id)]
+}
+
+task menu_set_open_item(id: int, has: bool, item: int) -> void {
+    pilot slot = ms_from(id)
+    ms_has_open[slot] = has
+    ms_open[slot] = item
 }
 
 -- ---------------------------------------------------------------------------
