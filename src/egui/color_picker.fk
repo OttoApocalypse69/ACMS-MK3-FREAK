@@ -9,7 +9,7 @@ use self::emath::{ERect, rect, rect_from_min_size, width, height, shrink, expand
 use self::style::{Style, WV, WS_OPEN, style_wv}
 use self::context::{en_add, in_px, in_py, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, SENSE_FOCUSABLE, id_with_word, popup_is_open}
 use self::shapes::{sh_d, sh_begin, sh_int, sh_end, SH_MESH, SK_INSIDE, SK_MIDDLE}
-use self::mesh::{TEX_FONT, sm_vertex, sm_index, sm_vertex_count, sm_index_count}
+use self::mesh::{TEX_FONT, sm_c, sm_vertex, sm_index, sm_vertex_count, sm_index_count}
 use self::ui::{Ui, Painter, Response, response_state, ui_allocate_response, ui_is_rect_visible, ui_horizontal_begin, ui_vertical_begin, ui_scope_end, painter_rect_filled, painter_rect_stroke, painter_circle, painter_path, painter_skip, pc, ui_allocate_exact_size, ae_rect, ui_next_auto_id, ui_style_mut}
 use self::widgets::{ui_button}
 use self::popup::{popup_menu, popup_begin, popup_ui, popup_end, CB_CLICK_OUTSIDE}
@@ -35,6 +35,14 @@ task contrast_color(c: int) -> int {
 -- Shape::mesh of the sub-mesh vertices from v0 and indices from i0 up to the pool's end.
 task painter_sub_mesh(p: Painter, v0: int, i0: int) -> int {
     if painter_skip(p) { give back en_add(p.layer, -1) }
+    -- Painter::add multiplies the mesh colours by the painter's opacity.
+    if p.opacity < 1.0 {
+        pilot mut i = v0
+        while i < sm_vertex_count() {
+            sm_c[i] = pc(p, sm_c[i])
+            i = i + 1
+        }
+    }
     pilot start = sh_d.length()
     sh_begin(SH_MESH, p.clip.x0, p.clip.y0, p.clip.x1, p.clip.y1)
     sh_int(TEX_FONT)
@@ -136,7 +144,7 @@ task color_slider_1d(u: Ui, value: num, kind: int, g: Hsva) -> Response {
     sl_value = value
     pilot resp = ui_allocate_response(u, u.style.slider_width, u.style.interact_y, SENSE_CLICK | SENSE_DRAG | SENSE_FOCUSABLE)
     pilot r = resp.rect
-    if resp.pointer_down_on { sl_value = remap_clamp(in_px, r.x0, r.x1, 0.0, 1.0) }
+    if resp.has_ipos { sl_value = remap_clamp(resp.ipx, r.x0, r.x1, 0.0, 1.0) }
     if ui_is_rect_visible(u, r) {
         pilot v = style_wv(u.style, response_state(resp))
         background_checkers(u.painter, r)
@@ -184,9 +192,9 @@ task color_slider_2d(u: Ui, g: Hsva) -> Response {
     pilot side = u.style.slider_width
     pilot resp = ui_allocate_response(u, side, side, SENSE_CLICK | SENSE_DRAG | SENSE_FOCUSABLE)
     pilot r = resp.rect
-    if resp.pointer_down_on {
-        sl_x = remap_clamp(in_px, r.x0, r.x1, 0.0, 1.0)
-        sl_y = remap_clamp(in_py, r.y1, r.y0, 0.0, 1.0)
+    if resp.has_ipos {
+        sl_x = remap_clamp(resp.ipx, r.x0, r.x1, 0.0, 1.0)
+        sl_y = remap_clamp(resp.ipy, r.y1, r.y0, 0.0, 1.0)
     }
     if ui_is_rect_visible(u, r) {
         pilot v = style_wv(u.style, response_state(resp))
