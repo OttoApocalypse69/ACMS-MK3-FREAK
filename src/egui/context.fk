@@ -1012,6 +1012,8 @@ task ctx_begin_pass(w: num, h: num, time: num) -> void {
     }
     in_stable_dt = 0.01666666753590107
     if in_dt > 0.0 { in_stable_dt = f32r(in_dt) }
+    -- A pass run again in the same frame: no time has gone by (immediate repaint).
+    if dc_completed > 0 { in_stable_dt = 0.0 }
     in_screen_w = w
     in_screen_h = h
     in_time = time

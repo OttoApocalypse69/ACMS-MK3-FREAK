@@ -12,7 +12,7 @@ use self::document::{doc_new, doc_sprite, doc_active_frame}
 use self::sprite::{sprite_new, sprite_width, sprite_height, sprite_frame_count}
 use self::fmath::{fmul}
 use self::style::{THEME_DARK, theme_style, tokens}
-use self::context::{ctx_begin_pass, ctx_end_pass, id_word}
+use self::context::{ctx_begin_pass, ctx_end_pass, ctx_another_pass, id_word}
 use self::mesh::{sm_reset}
 use self::text::{tl_reset}
 use self::emath::{ALIGN_CENTER}
@@ -26,6 +26,7 @@ use self::color_picker::{show_color_at}
 use self::context::{SENSE_HOVER}
 use self::containers::{panel_top, panel_bottom, panel_begin, panel_end, central_begin, central_end, frame_new, frame_fill}
 use self::menus::{menus_show}
+use self::dialogs::{dialogs_show}
 use self::keymap::{km_triggered, km_command, km_args, km_defaults, km_apply_user_json, km_skipped, km_bind, km_unbind, km_clear, km_reset, km_to_user_json, parse_chord, pc_mods}
 use self::settings::{settings_paths_user, settings_paths_in_dir, settings_load, settings_apply_pending, settings_save_session, settings_write_text}
 use self::iofile::{io_read_file, io_status, io_message}
@@ -226,8 +227,14 @@ task app_frame(time: num) -> void {
     app_frame_at(1280.0, 800.0, time)
 }
 
--- AcmsApp::frame for a window of w x h points.
+-- AcmsApp::frame for a window of w x h points: a pass, and another (same time, no new
+-- events) when the pass asked to be discarded (Context::run).
 task app_frame_at(w: num, h: num, time: num) -> void {
+    app_pass_at(w, h, time)
+    while ctx_another_pass() { app_pass_at(w, h, time) }
+}
+
+task app_pass_at(w: num, h: num, time: num) -> void {
     ctx_begin_pass(w, h, time)
     tl_reset()
     sm_reset()
@@ -272,5 +279,6 @@ task app_frame_at(w: num, h: num, time: num) -> void {
     }
     dock_end(du)
     central_end(root, cp)
+    dialogs_show(root, app_reg, app_flags)
     ctx_end_pass()
 }
