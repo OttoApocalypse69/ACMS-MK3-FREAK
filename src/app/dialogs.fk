@@ -1,0 +1,157 @@
+-- acms::dialogs: the modal dialogs (acms-app dialogs.rs). A dialog collects what a command
+-- needs and then runs that command; it changes nothing else.
+--
+-- The open dialog is AppState.dlg_kind with its form in dlg_a.. (see acms::appstate). Each
+-- dialog task draws the form, writes the edited values back into the state and says what
+-- happened in dg_outcome (Rust's Outcome).
+
+use self::ui::{Ui, ui_set_min_width, ui_add_space, ui_horizontal_begin, ui_scope_end, ui_end_row}
+use self::widgets::{ui_label, ui_button, ui_heading, label, rich}
+use self::context::{id_word}
+use self::popup::{modal_begin, modal_end, mo_should_close}
+use self::grid::{grid_begin, grid_end}
+use self::drag_value::{dv_int, dv_suffix, dv_show}
+use self::sprite::{MAX_SPRITE_SIZE, sprite_width, sprite_height}
+use self::png::{MAX_EXPORT_SCALE}
+use self::document::{doc_sprite}
+use self::editor::{ed_document}
+use self::command::{params_new, params_free, params_with_int}
+use self::appstate::{AppState, DLG_NONE, DLG_NEW_SPRITE, DLG_EXPORT_PNG, DLG_CONFIRM_DISCARD, DLG_MESSAGE, dlg_clear, st_document_title}
+use self::commands::{cmd_run}
+
+-- Outcome.
+pilot OC_OPEN = 0
+pilot OC_DISMISSED = 1
+pilot OC_RUN = 2
+
+pilot mut dg_outcome = 0
+-- Outcome::Run: the command and its params (owned here until it runs).
+pilot mut dg_command = ""
+pilot mut dg_params = 0
+
+task dg_run(id: word, params: int) -> void {
+    dg_outcome = OC_RUN
+    dg_command = id
+    dg_params = params
+}
+
+-- Shows the open dialog, if any, over `root`.
+task dialogs_show(root: Ui, reg: int, st: AppState) -> void {
+    pilot kind = st.dlg_kind
+    if kind == DLG_NONE { give back }
+    dg_outcome = OC_OPEN
+    dg_command = ""
+    dg_params = 0
+    pilot u = modal_begin(root, id_word("dialog"))
+    ui_set_min_width(u, 300.0)
+    if kind == DLG_NEW_SPRITE { new_sprite(u, st) }
+    if kind == DLG_EXPORT_PNG { export_png(u, st) }
+    if kind == DLG_CONFIRM_DISCARD { confirm_discard(u, st) }
+    if kind == DLG_MESSAGE { message(u, st) }
+    modal_end(root)
+    -- Clicking outside the dialog or pressing Escape is the same as Cancel.
+    pilot dismissed = mo_should_close
+    if dg_outcome == OC_OPEN {
+        if dismissed { dialog_drop(st) }
+        give back
+    }
+    if dg_outcome == OC_DISMISSED {
+        dialog_drop(st)
+        give back
+    }
+    -- Run: the dialog is gone before its command runs (which may open another).
+    pilot id = dg_command
+    pilot params = dg_params
+    dialog_drop(st)
+    cmd_run(reg, st, id, params)
+    params_free(params)
+}
+
+-- The dialog goes, with what it owned.
+task dialog_drop(st: AppState) -> void {
+    if st.dlg_kind == DLG_CONFIRM_DISCARD and st.dlg_params != 0 and st.dlg_params != dg_params { params_free(st.dlg_params) }
+    dlg_clear(st)
+}
+
+-- The row of buttons at the bottom of a dialog: whether `confirm` (bt_confirmed) or Cancel
+-- (bt_cancelled) was clicked.
+pilot mut bt_confirmed = false
+pilot mut bt_cancelled = false
+
+task buttons(u: Ui, confirm: word) -> void {
+    ui_add_space(u, 8.0)
+    pilot h = ui_horizontal_begin(u)
+    bt_confirmed = ui_button(h, confirm).clicked
+    bt_cancelled = ui_button(h, "Cancel").clicked
+    ui_scope_end(u, h)
+}
+
+-- A row of a 2-column grid: a label and a whole number field with a suffix.
+task int_row(g: Ui, name: word, value: int, lo: int, hi: int, suffix: word) -> int {
+    ui_label(g, name)
+    pilot d = dv_suffix(dv_int(value, lo, hi), suffix)
+    dv_show(g, d)
+    ui_end_row(g)
+    give back d.value.to_int()
+}
+
+-- Dialog::NewSprite { width: dlg_a, height: dlg_b }.
+task new_sprite(u: Ui, st: AppState) -> void {
+    ui_heading(u, "New Sprite")
+    pilot g = grid_begin(u, "new_sprite", 2)
+    st.dlg_a = int_row(g, "Width", st.dlg_a, 1, MAX_SPRITE_SIZE, " px")
+    st.dlg_b = int_row(g, "Height", st.dlg_b, 1, MAX_SPRITE_SIZE, " px")
+    grid_end(u, g)
+    buttons(u, "Create")
+    if bt_confirmed {
+        dg_run("file.new", params_with_int(params_with_int(params_new(), "width", st.dlg_a), "height", st.dlg_b))
+    } else if bt_cancelled {
+        dg_outcome = OC_DISMISSED
+    }
+}
+
+-- Dialog::ExportPng { scale: dlg_a }.
+task export_png(u: Ui, st: AppState) -> void {
+    ui_heading(u, "Export PNG")
+    pilot g = grid_begin(u, "export_png", 2)
+    st.dlg_a = int_row(g, "Scale", st.dlg_a, 1, MAX_EXPORT_SCALE, "×")
+    pilot d = ed_document(st.ed)
+    if d != 0 {
+        pilot s = doc_sprite(d)
+        pilot w = sprite_width(s) * st.dlg_a
+        pilot h = sprite_height(s) * st.dlg_a
+        ui_label(g, "Size")
+        ui_label(g, "{w} × {h} px")
+        ui_end_row(g)
+    }
+    grid_end(u, g)
+    buttons(u, "Export…")
+    if bt_confirmed {
+        dg_run("file.export_png", params_with_int(params_new(), "scale", st.dlg_a))
+    } else if bt_cancelled {
+        dg_outcome = OC_DISMISSED
+    }
+}
+
+-- Dialog::ConfirmDiscard { then: dlg_then with dlg_params }.
+task confirm_discard(u: Ui, st: AppState) -> void {
+    ui_heading(u, "Discard unsaved changes?")
+    pilot mut name = st_document_title(st)
+    pilot n = name.length()
+    if n >= 4 and name.substring(n - 4, 4) == " •" { name = name.substring(0, n - 4) }
+    ui_label(u, "“{name}” has changes that have not been saved. They will be lost.")
+    buttons(u, "Discard Changes")
+    if bt_confirmed {
+        dg_run(st.dlg_then, st.dlg_params)
+    } else if bt_cancelled {
+        dg_outcome = OC_DISMISSED
+    }
+}
+
+-- Dialog::Message { title: dlg_title, text: dlg_text }.
+task message(u: Ui, st: AppState) -> void {
+    ui_heading(u, st.dlg_title)
+    label(u, rich(st.dlg_text))
+    ui_add_space(u, 8.0)
+    if ui_button(u, "OK").clicked { dg_outcome = OC_DISMISSED }
+}
