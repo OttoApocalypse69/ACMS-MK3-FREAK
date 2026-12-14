@@ -5,6 +5,7 @@
 -- A Style is shared by reference between Uis: never change one you were given. Change a
 -- copy (style_clone), as egui's clone-on-write Arc<Style> does; see ui_style_mut.
 use self::fmath::{gamma_multiply}
+use self::atlas::{TF_OFF, TF_TWO_COVERAGE}
 
 -- TextStyle.
 pilot TS_SMALL = 0
@@ -408,6 +409,13 @@ task weak_text_color(s: Style) -> int {
 
 task strong_text_color(s: Style) -> int {
     give back s.w_active.fg_stroke_c
+}
+
+-- Visuals::text_alpha_from_coverage (the font atlas' colour transfer function): egui's dark
+-- and light defaults.
+task style_text_transfer(s: Style) -> int {
+    if s.dark_mode { give back TF_TWO_COVERAGE }
+    give back TF_OFF
 }
 
 task text_edit_bg_color(s: Style) -> int {

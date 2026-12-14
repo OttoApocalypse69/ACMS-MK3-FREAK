@@ -22,6 +22,8 @@ pilot mut at_cursor_y = 0
 pilot mut at_row_height = 0
 pilot mut at_overflowed = false
 pilot mut at_transfer = TF_TWO_COVERAGE
+-- The height the atlas started at (a new atlas starts there again).
+pilot mut at_h0 = 32
 
 -- Dirty region since the last at_take_dirty (x0 = -1: nothing).
 pilot mut at_dirty_x0 = -1
@@ -129,6 +131,7 @@ task at_allocate(w: int, h: int) -> void {
 task at_new(w: int, h: int, transfer: int) -> void {
     at_w = w
     at_h = h
+    at_h0 = h
     at_transfer = transfer
     at_px.clear()
     for each i in 0..w * h { at_px.push(0) }

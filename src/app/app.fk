@@ -11,7 +11,8 @@ use self::editor::{ed_new, ed_document, ed_document_count, ed_active_document, e
 use self::document::{doc_new, doc_sprite, doc_active_frame}
 use self::sprite::{sprite_new, sprite_width, sprite_height, sprite_frame_count}
 use self::fmath::{fmul}
-use self::style::{THEME_DARK, theme_style, tokens}
+use self::style::{THEME_DARK, theme_style, tokens, style_text_transfer}
+use self::font::{fn_begin_pass}
 use self::context::{ctx_begin_pass, ctx_end_pass, ctx_another_pass, id_word}
 use self::mesh::{sm_reset}
 use self::text::{tl_reset}
@@ -240,7 +241,9 @@ task app_pass_at(w: num, h: num, time: num) -> void {
     sm_reset()
     app_apply_keymap_changes()
     settings_apply_pending(app_flags)
-    pilot root = ui_new_root(id_word("root"), theme_style(app_theme))
+    pilot style = theme_style(app_theme)
+    fn_begin_pass(style_text_transfer(style))
+    pilot root = ui_new_root(id_word("root"), style)
     -- A dialog is modal: shortcuts wait until it is closed.
     if app_flags.dlg_kind == DLG_NONE {
         pilot b = km_triggered(text_edit_focused())
