@@ -280,5 +280,7 @@ task app_pass_at(w: num, h: num, time: num) -> void {
     dock_end(du)
     central_end(root, cp)
     dialogs_show(root, app_reg, app_flags)
+    -- A new theme (Preferences, View > Toggle Theme) shows from the next pass.
+    app_theme = app_flags.theme
     ctx_end_pass()
 }
