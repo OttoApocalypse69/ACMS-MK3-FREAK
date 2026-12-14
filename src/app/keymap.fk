@@ -144,3 +144,18 @@ task with_shortcut(label: word, cmd: word) -> word {
     if i < 0 { give back label }
     give back label + " (" + format_shortcut(km_key[i], km_mods[i]) + ")"
 }
+
+-- menu.rs item: every shortcut of a command (shortcuts_for, formatted), two spaces apart.
+task shortcuts_text(cmd: word) -> word {
+    km_init()
+    pilot mut t = ""
+    pilot mut first = true
+    for each i in 0..km_key.length() {
+        if km_cmd[i] == cmd {
+            if not first { t = t + "  " }
+            t = t + format_shortcut(km_key[i], km_mods[i])
+            first = false
+        }
+    }
+    give back t
+}
