@@ -14,10 +14,10 @@
 -- The open popups sit on a stack (pp_stack), so a popup may open inside another.
 use self::fmath::{f32r, fadd, fsub, fmul, fdiv, round_to_pixels}
 use self::emath::{ERect, ALIGN_MIN, ALIGN_CENTER, ALIGN_MAX, rect, rect_from_min_size, rect_round_ui, width, height, contains, contains_rect, union, intersect, at_least, at_most, round_ui, anchor_size, align_sign, remap_clamp, inf}
-use self::style::{Style}
-use self::input::{ps_has_latest, ps_latest_x, ps_latest_y, ps_last_click_time, ps_last_move_time, ps_velocity_x, ps_velocity_y, ps_moved_too_much, ps_any_down, ps_any_pressed, ps_has_interact, ps_interact_x, ps_interact_y, ws_last_event, ws_is_scrolling}
-use self::context::{ORDER_MIDDLE, ORDER_FOREGROUND, ORDER_TOOLTIP, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, id_with, id_with_word, layer, layer_find, layer_move_to_top, layer_id_at, area_set, area_visible_last_frame, rect_contains_pointer, screen_rect, in_time, in_ppp, pw_id, pw_layer, pw_sense, pw_enabled, pl_set_tooltip, pl_add_popup, ppl_tooltip_of, ppl_popups_of, wtt_find, wtt_x0, wtt_y0, wtt_x1, wtt_y1, wtt_count, wtt_set, SENSE_FOCUSABLE}
-use self::ui::{Ui, Layout, Response, UK_POPUP, UK_TOOLTIP, UK_MENU, layout_top_down, ui_new, ui_end, ui_stk_set, ui_set_clip_rect, ui_multiply_opacity, ui_style_mut, ui_set_max_width, ub_new, ub_layer, ub_max_rect, ub_layout, ub_kind, create_widget, read_response, rr_found, sense_interactive, global_style}
+use self::style::{Style, TRANSPARENT}
+use self::input::{ps_has_latest, ps_latest_x, ps_latest_y, ps_last_click_time, ps_last_move_time, ps_velocity_x, ps_velocity_y, ps_moved_too_much, ps_any_down, ps_any_pressed, ps_has_interact, ps_interact_x, ps_interact_y, ws_last_event, ws_is_scrolling, ps_any_click, key_pressed, KEY_ESCAPE}
+use self::context::{ORDER_MIDDLE, ORDER_FOREGROUND, ORDER_TOOLTIP, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, id_with, id_with_word, layer, layer_find, layer_move_to_top, layer_id_at, area_set, area_visible_last_frame, rect_contains_pointer, screen_rect, in_time, in_ppp, pw_id, pw_layer, pw_sense, pw_enabled, pl_set_tooltip, pl_add_popup, ppl_tooltip_of, ppl_popups_of, wtt_find, wtt_x0, wtt_y0, wtt_x1, wtt_y1, wtt_count, wtt_set, SENSE_FOCUSABLE, popup_open, popup_close, popup_toggle, popup_keep_open, popup_is_open}
+use self::ui::{Ui, Layout, Response, UK_POPUP, UK_TOOLTIP, UK_MENU, layout_top_down, layout_top_down_justified, ui_new, ui_end, ui_stk_set, ui_set_clip_rect, ui_multiply_opacity, ui_style_mut, ui_set_max_width, ub_new, ub_layer, ub_max_rect, ub_layout, ub_kind, create_widget, read_response, rr_found, sense_interactive, global_style}
 use self::containers::{FramePrep, frame_popup, frame_begin, frame_end}
 use self::widgets::{wt, label}
 
@@ -402,11 +402,64 @@ shape PopupOpts {
     sense: int
     interactable: bool
     layout: Layout
+    -- OK_*: always open, or open by Memory's popup state.
+    open_kind: int
+    -- SC_*: what the Memory state does this pass (OK_MEMORY).
+    set_cmd: int
+    -- CB_*.
+    close_behavior: int
+    -- StyleModifier menu_style.
+    menu_style: bool
 }
+
+pilot OK_OPEN = 0
+pilot OK_MEMORY = 1
+
+pilot SC_NONE = 0
+pilot SC_TOGGLE = 1
+pilot SC_OPEN = 2
+pilot SC_CLOSE = 3
+
+pilot CB_CLICK = 0
+pilot CB_CLICK_OUTSIDE = 1
+pilot CB_IGNORE = 2
 
 -- Popup::from_response: below the widget, by its interact rect.
 task popup_from_response(resp: Response) -> PopupOpts {
-    give back PopupOpts { id: id_with_word(resp.id, "popup"), anchor_kind: ANCHOR_RECT, anchor: resp.interact_rect, rect_align: RA_BOTTOM_START, kind: PK_POPUP, layer: resp.layer, gap: 0.0, width: -1.0, sense: SENSE_CLICK | SENSE_FOCUSABLE, interactable: true, layout: layout_top_down(ALIGN_MIN) }
+    give back PopupOpts { id: id_with_word(resp.id, "popup"), anchor_kind: ANCHOR_RECT, anchor: resp.interact_rect, rect_align: RA_BOTTOM_START, kind: PK_POPUP, layer: resp.layer, gap: 0.0, width: -1.0, sense: SENSE_CLICK | SENSE_FOCUSABLE, interactable: true, layout: layout_top_down(ALIGN_MIN), open_kind: OK_OPEN, set_cmd: SC_NONE, close_behavior: CB_CLICK, menu_style: false }
+}
+
+-- Popup::from_toggle_button_response.
+task popup_from_toggle_button(resp: Response) -> PopupOpts {
+    pilot p = popup_from_response(resp)
+    p.open_kind = OK_MEMORY
+    if resp.clicked { p.set_cmd = SC_TOGGLE }
+    give back p
+}
+
+-- Popup::menu: opens when the button is clicked.
+task popup_menu(resp: Response) -> PopupOpts {
+    pilot p = popup_from_toggle_button(resp)
+    p.kind = PK_MENU
+    p.layout = layout_top_down_justified(ALIGN_MIN)
+    p.menu_style = true
+    p.gap = 0.0
+    give back p
+}
+
+-- containers::menu::menu_style.
+task apply_menu_style(s: Style) -> void {
+    s.button_pad_x = 2.0
+    s.button_pad_y = 0.0
+    s.w_active.bg_stroke_w = 0.0
+    s.w_active.bg_stroke_c = TRANSPARENT
+    s.w_open.bg_stroke_w = 0.0
+    s.w_open.bg_stroke_c = TRANSPARENT
+    s.w_hovered.bg_stroke_w = 0.0
+    s.w_hovered.bg_stroke_c = TRANSPARENT
+    s.w_inactive.weak_bg_fill = TRANSPARENT
+    s.w_inactive.bg_stroke_w = 0.0
+    s.w_inactive.bg_stroke_c = TRANSPARENT
 }
 
 -- PopupAnchor::rect; pa_found says whether there is one.
@@ -443,6 +496,7 @@ shape PopupPrep {
     opts: PopupOpts
     area: AreaPrep
     frame: FramePrep
+    was_open_last_frame: bool
 }
 
 pilot mut pp_stack: List<PopupPrep> = []
@@ -451,6 +505,13 @@ pilot mut pp_stack: List<PopupPrep> = []
 task popup_begin(host: Ui, p: PopupOpts) -> bool {
     read_response(p.id)
     pilot was_open_last_frame = rr_found
+    if p.open_kind == OK_MEMORY {
+        if p.set_cmd == SC_OPEN { popup_open(p.id) }
+        if p.set_cmd == SC_CLOSE { popup_close(p.id) }
+        if p.set_cmd == SC_TOGGLE { popup_toggle(p.id) }
+        if p.set_cmd == SC_NONE { popup_keep_open(p.id) }
+        if not popup_is_open(p.id) { give back false }
+    }
     pilot best = popup_best_align(p)
     if p.kind != PK_TOOLTIP { pl_add_popup(p.layer) }
     pilot ar = popup_anchor_rect(p)
@@ -471,8 +532,9 @@ task popup_begin(host: Ui, p: PopupOpts) -> bool {
     ao.sizing_pass = not was_open_last_frame
     if p.width >= 0.0 { ao.default_w = p.width }
     pilot ap = area_begin(host, ao)
+    if p.menu_style { apply_menu_style(ui_style_mut(ap.content)) }
     pilot fp = frame_begin(ap.content, frame_popup(ap.content.style))
-    pp_stack.push(PopupPrep { opts: p, area: ap, frame: fp })
+    pp_stack.push(PopupPrep { opts: p, area: ap, frame: fp, was_open_last_frame: was_open_last_frame })
     give back true
 }
 
@@ -484,7 +546,15 @@ task popup_ui() -> Ui {
 task popup_end(host: Ui) -> Response {
     pilot pp = pp_stack.pop()
     frame_end(pp.area.content, pp.frame)
-    give back area_end(host, pp.area)
+    pilot resp = area_end(host, pp.area)
+    -- Just opened with a click: that click does not close it again.
+    pilot close_click = pp.was_open_last_frame and ps_any_click()
+    pilot mut closed_by_click = false
+    if pp.opts.close_behavior == CB_CLICK { closed_by_click = close_click }
+    if pp.opts.close_behavior == CB_CLICK_OUTSIDE { closed_by_click = close_click and ps_has_interact and not contains(resp.interact_rect, ps_interact_x, ps_interact_y) }
+    pilot should_close = closed_by_click or key_pressed(KEY_ESCAPE)
+    if should_close and pp.opts.open_kind == OK_MEMORY { popup_close(pp.opts.id) }
+    give back resp
 }
 
 -- ---------------------------------------------------------------------------
