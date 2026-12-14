@@ -1,0 +1,49 @@
+-- acms::grid: egui's Grid (egui 0.36.2 grid.rs, Grid::show) without closures. The
+-- GridLayout itself (what places the cells) is in acms::ui, next to the Placer it hooks into.
+--
+--     pilot g = grid_begin(ui, "new_sprite", 2)
+--     ... widgets on g, ui_end_row(g) after each row ...
+--     grid_end(ui, g)
+--
+-- A grid sizes itself the first time it is shown (an invisible sizing pass, and the pass is
+-- discarded if the grid would have been visible), then keeps its column widths and row
+-- heights by id.
+
+use self::emath::{intersect, inf}
+use self::context::{request_discard, id_with_word}
+use self::ui::{Ui, Response, ui_is_visible, ui_scope_begin, ui_scope_end, ui_horizontal_begin, ub_new, ub_max_rect, grid_layout_new, grid_layout_end, grid_paint_row, gs_find}
+
+-- The scope Ui of each grid being filled, innermost last.
+pilot mut gb_scope: List<Ui> = []
+
+-- Grid::new(salt).num_columns(ncols).show: the Ui the cells go in.
+task grid_begin(u: Ui, salt: word, ncols: int) -> Ui {
+    give back grid_begin_with(u, salt, ncols, false)
+}
+
+-- Grid::new(salt).num_columns(ncols).striped(striped).show (ncols -1 = none).
+task grid_begin_with(u: Ui, salt: word, ncols: int, striped: bool) -> Ui {
+    pilot s = u.style
+    pilot id = id_with_word(u.id, salt)
+    pilot b = ub_max_rect(ub_new(), intersect(u.cursor, u.max_rect))
+    if gs_find(id) < 0 {
+        if ui_is_visible(u) { request_discard() }
+        b.sizing_pass = true
+        b.invisible = true
+    }
+    pilot sc = ui_scope_begin(u, b)
+    pilot h = ui_horizontal_begin(sc)
+    h.grid = grid_layout_new(h, id, ncols, s.interact_x, s.interact_y, inf(), s.item_x, s.item_y, striped, 0)
+    if striped { grid_paint_row(h.grid, h.cursor, h.painter) }
+    gb_scope.push(sc)
+    give back h
+}
+
+-- Ends the grid begun with grid_begin in u.
+task grid_end(u: Ui, g: Ui) -> Response {
+    grid_layout_end(g.grid)
+    g.grid = -1
+    pilot sc = gb_scope.pop()
+    ui_scope_end(sc, g)
+    give back ui_scope_end(u, sc)
+}
