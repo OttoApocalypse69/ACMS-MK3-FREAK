@@ -6,11 +6,15 @@
 -- MENUS holds one word per menu: the command ids, "-" for a separator and "@recent" for the
 -- Open Recent submenu, "|" apart.
 use self::ui::{Ui}
-use self::widgets::{wt, button_new, button_shortcut, button_enabled, ui_separator}
+use self::widgets::{wt, button_new, button_shortcut, button_enabled, ui_button, ui_separator}
+use self::popup::{on_hover_text}
+use self::iofile::{io_file_name}
+use self::settings::{recent_count, recent_at}
+use self::command::{params_new, params_with_text, params_free}
 use self::containers::{menubar_begin, menubar_end}
 use self::menu::{menu_begin, menu_ui, menu_end}
 use self::appstate::{AppState}
-use self::commands::{cmd_run0, cmd_is_enabled}
+use self::commands::{cmd_run, cmd_run0, cmd_is_enabled}
 use self::command::{reg_get, cmd_name}
 use self::keymap::{shortcuts_text}
 
@@ -53,11 +57,26 @@ task menu_item(u: Ui, reg: int, st: AppState, id: word) -> void {
     if button_enabled(u, b, cmd_is_enabled(reg, st, id)).clicked { cmd_run0(reg, st, id) }
 }
 
--- File > Open Recent: the files opened or saved last (none kept yet).
-task recent(u: Ui) -> void {
+-- File > Open Recent: the files opened or saved last, newest first.
+task recent(u: Ui, reg: int, st: AppState) -> void {
     if menu_begin(u, "Open Recent") {
         pilot m = menu_ui()
-        button_enabled(m, button_new(wt("No recent files")), false)
+        if recent_count(st) == 0 {
+            button_enabled(m, button_new(wt("No recent files")), false)
+        } else {
+            for each i in 0..recent_count(st) {
+                pilot path = recent_at(st, i)
+                pilot resp = ui_button(m, io_file_name(path))
+                on_hover_text(m, resp, path)
+                if resp.clicked {
+                    pilot p = params_with_text(params_new(), "path", path)
+                    cmd_run(reg, st, "file.open", p)
+                    params_free(p)
+                }
+            }
+            ui_separator(m)
+            if ui_button(m, "Clear Recent Files").clicked { cmd_run0(reg, st, "file.clear_recent") }
+        }
         menu_end(u)
     }
 }
@@ -75,7 +94,7 @@ task menus_show(u: Ui, reg: int, st: AppState) -> void {
                     ui_separator(m)
                 } else {
                     if e == "@recent" {
-                        recent(m)
+                        recent(m, reg, st)
                     } else {
                         menu_item(m, reg, st, e)
                     }
