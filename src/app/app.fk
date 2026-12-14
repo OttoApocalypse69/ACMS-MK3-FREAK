@@ -26,9 +26,11 @@ use self::color_picker::{show_color_at}
 use self::context::{SENSE_HOVER}
 use self::containers::{panel_top, panel_bottom, panel_begin, panel_end, central_begin, central_end, frame_new, frame_fill}
 use self::menus::{menus_show}
+use self::keymap::{km_triggered, km_command}
+use self::text_edit::{text_edit_focused}
 use self::dock::{SPLIT_LEFT, SPLIT_RIGHT, SPLIT_BELOW, ds_a, ds_b, dock_new, dock_split, dock_tabs1, dock_tabs2, dock_tabs4, dock_tab_info, dock_tab_body_override, acms_dock_style, dock_begin, dock_next, dock_tab, dock_tab_ui, dock_leaf_end, dock_end}
-use self::appstate::{AppState, app_state_new, st_open_document, st_document_title, st_title_of}
-use self::commands::{commands_new, cmd_run}
+use self::appstate::{AppState, DLG_NONE, app_state_new, st_open_document, st_document_title, st_title_of}
+use self::commands::{commands_new, cmd_run, cmd_run0}
 use self::command::{params_new, params_with_int, params_free}
 use self::editor::{ed_document_id_at}
 use self::timeline::{TimelineUi, timeline_ui_new, timeline}
@@ -204,6 +206,11 @@ task app_frame_at(w: num, h: num, time: num) -> void {
     tl_reset()
     sm_reset()
     pilot root = ui_new_root(id_word("root"), theme_style(app_theme))
+    -- A dialog is modal: shortcuts wait until it is closed.
+    if app_flags.dlg_kind == DLG_NONE {
+        pilot b = km_triggered(text_edit_focused())
+        if b >= 0 { cmd_run0(app_reg, app_flags, km_command(b)) }
+    }
     pilot top = panel_begin(root, panel_top("menu_bar"))
     menus_show(top.content, app_reg, app_flags)
     panel_end(root, top)

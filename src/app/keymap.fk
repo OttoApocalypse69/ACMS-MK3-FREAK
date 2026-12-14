@@ -3,7 +3,7 @@
 -- Chords are written as text ("Ctrl+Shift+P"); Ctrl means Cmd on macOS. The bindings are
 -- kept most specific first (most modifiers), like Keymap::bind sorts them.
 -- Not ported yet: arguments, the user's keymap file, triggered().
-use self::input::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_COMMAND, key_name, key_from_name}
+use self::input::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_COMMAND, key_name, key_from_name, consume_shortcut, KEY_A, KEY_C, KEY_V, KEY_X, KEY_Y, KEY_Z}
 
 pilot KM_DEFAULTS = "Ctrl+N file.new|Ctrl+O file.open|Ctrl+S file.save|Ctrl+Shift+S file.save_as|Ctrl+E file.export_png|Ctrl+W file.close|Ctrl+Tab doc.next|Ctrl+Shift+Tab doc.previous|Ctrl+Q app.quit|Ctrl+X edit.cut|Ctrl+C edit.copy|Ctrl+V edit.paste|Delete edit.clear|Ctrl+A select.all|Ctrl+D select.none|Ctrl+Shift+I select.invert|Ctrl+Z edit.undo|Ctrl+Shift+Z edit.redo|Ctrl+Y edit.redo|B tool.pencil|E tool.eraser|I tool.eyedropper|L tool.line|U tool.rectangle|Shift+U tool.ellipse|G tool.bucket|Shift+G tool.gradient|V tool.move|M tool.select_rectangle|Q tool.lasso|W tool.magic_wand|X color.swap|Ctrl+Shift+N layer.new|Ctrl+B brush.from_selection|Alt+N frame.new|Alt+D frame.duplicate|Period frame.next|Comma frame.previous|Home frame.first|End frame.last|Enter playback.toggle|F3 onion.toggle|T tool.tile_stamp|C tool.slice|F2 layer.rename|Ctrl+Plus view.zoom_in|Ctrl+Equals view.zoom_in|Ctrl+Minus view.zoom_out|Ctrl+0 view.zoom_fit|Ctrl+G view.toggle_grid|Ctrl+Shift+P view.command_palette|Ctrl+K view.command_palette|Ctrl+Shift+T view.toggle_theme|Ctrl+Shift+R view.reset_layout"
 
@@ -158,4 +158,32 @@ task shortcuts_text(cmd: word) -> word {
         }
     }
     give back t
+}
+
+-- keymap.rs is_text_input: whether a text field would use this chord itself (plain keys for
+-- typing, and the usual chords for select all, copy, cut, paste, undo and redo).
+task is_text_input(key: int, mods: int) -> bool {
+    pilot command = (mods & (MOD_COMMAND | MOD_CTRL)) != 0
+    pilot alt = (mods & MOD_ALT) != 0
+    if not command and not alt { give back true }
+    pilot editing = key == KEY_A or key == KEY_C or key == KEY_V or key == KEY_X or key == KEY_Y or key == KEY_Z
+    give back command and not alt and editing
+}
+
+-- Keymap::triggered: the binding whose chord was pressed this pass (the key press is
+-- consumed), or -1. The most specific chords come first; while `typing`, the chords a text
+-- field needs are left to it.
+task km_triggered(typing: bool) -> int {
+    km_init()
+    for each i in 0..km_key.length() {
+        if not (typing and is_text_input(km_key[i], km_mods[i])) {
+            if consume_shortcut(km_mods[i], km_key[i]) { give back i }
+        }
+    }
+    give back -1
+}
+
+-- The command of binding i.
+task km_command(i: int) -> word {
+    give back km_cmd[i]
 }
