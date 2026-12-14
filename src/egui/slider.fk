@@ -110,8 +110,8 @@ task slider_paint(u: Ui, sl: Slider, resp: Response) -> void {
     pilot s = u.style
     pilot r = resp.rect
     position_range(s, r)
-    if resp.pointer_down_on {
-        pilot x = in_px
+    if resp.has_ipos {
+        pilot x = resp.ipx
         if sl.smart_aim {
             pilot aim = 1.0 / in_ppp
             sl_set_value(sl, best_in_range(value_from_position(sl, fsub(x, aim)), value_from_position(sl, fadd(x, aim))))
