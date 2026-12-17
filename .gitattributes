@@ -1,2 +1,5 @@
 *.fk linguist-language=swift
 *.fk linguist-detectable=true
+tools/font-baker/** linguist-vendored
+tools/rust-harness/** linguist-vendored
+tests/samples/** linguist-vendored
