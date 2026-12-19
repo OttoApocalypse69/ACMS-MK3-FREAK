@@ -11,7 +11,7 @@
 use std::math
 use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fround}
 use self::emath::{ERect, ALIGN_MIN, ALIGN_MAX, rect, rect_from_min_size, width, height, at_least, at_most, emax, emin, expand, intersect, sub_margin, add_margin, align_size_within_rect, floor_ui}
-use self::style::{Style, WV, TS_MONOSPACE, TS_BODY, TRANSPARENT, style_wv, text_edit_bg_color, weak_text_color, WRAP_TRUNCATE}
+use self::style::{Style, WV, TS_MONOSPACE, TS_BODY, TRANSPARENT, style_wv, text_edit_bg_color, weak_text_color, text_color, WRAP_TRUNCATE}
 use self::context::{id_with, mem_find, mem_get_or_insert, md_d, in_ppp, in_time, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, SENSE_FOCUSABLE, fo_has, fo_id, has_focus, request_focus, surrender_focus, set_focus_lock_filter, filter_matches, sn_has_dragged, sn_dragged}
 use self::input::{ie_kind, ie_a, ie_b, ie_c, ie_text, EV_KEY, EV_TEXT, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_COMMAND, KEY_TAB, KEY_ENTER, KEY_BACKSPACE, KEY_DELETE, KEY_H, KEY_K, KEY_U, KEY_W, KEY_Y, KEY_Z, is_mods, is_focused, ps_any_pressed}
 use self::text_select::{char_count, cr_two, cc, cc_index, cc_prefer, cc_add, cr_primary, cr_secondary, cr_has_hpos, cr_hpos, cr_one, cr_min, cr_max, cr_is_empty, cr_clamp, cr_on_key_press, g_end, cursor_from_pos, pos_from_cursor, pc_x, cursor_begin_of_paragraph, cursor_end_of_paragraph, ccursor_previous_word, ccursor_next_word, select_word_at, select_line_at, tb_insert, tb_delete, tb_text, cursor_rect, paint_text_selection}
@@ -725,8 +725,8 @@ task te_show(u: Ui, te: TextEdit) -> Response {
     pilot cell = rect(inner_rect.x0, inner_rect.y0, fadd(inner_rect.x0, fadd(atom_w, floor_ui(extra))), inner_rect.y1)
     pilot text_rect = align_size_within_rect(te.align_x, te.align_y, atom_w, atom_h, cell)
     te_inner = text_rect
-    -- AtomLayout paints it with the widget's text colour as the fallback.
-    if hint_g >= 0 { painter_galley(u.painter, text_rect.x0, text_rect.y0, hint_g, v.fg_stroke_c) }
+    -- AtomLayout paints it with Visuals::text_color as the fallback.
+    if hint_g >= 0 { painter_galley(u.painter, text_rect.x0, text_rect.y0, hint_g, text_color(s)) }
     pilot painter = painter_with_clip(u.painter, intersect(expand(text_rect, 1.0), u.painter.clip))
     -- The Space/Enter click of a focused widget is not a click here.
     if resp.fake_clicked { resp.clicked = false }
@@ -779,6 +779,10 @@ task te_show(u: Ui, te: TextEdit) -> Response {
     if ui_is_rect_visible(u, text_rect) {
         pilot focused = has_focus(id)
         pilot mut shown = g
+        -- TextCursorState::range clamps to the galley for painting only (under a hint the
+        -- galley is still the empty one while the cursor already follows the typed text).
+        pilot keep_p = cr_primary
+        pilot keep_s = cr_secondary
         if focused and ts_has_range {
             cr_clamp(g)
             shown = paint_text_selection(g, s.selection_bg, s.selection_stroke_c)
@@ -793,6 +797,8 @@ task te_show(u: Ui, te: TextEdit) -> Response {
                 if is_focused { paint_text_cursor(u, painter, fadd(cr.x0, dx), fadd(cr.y0, gy), fadd(cr.x1, dx), fadd(cr.y1, gy), in_time - ts_last_time) }
             }
         }
+        cr_primary = keep_p
+        cr_secondary = keep_s
     } else {
         te_galley = g
     }
