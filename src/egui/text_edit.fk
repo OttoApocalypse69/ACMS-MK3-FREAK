@@ -11,14 +11,14 @@
 use std::math
 use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fround}
 use self::emath::{ERect, ALIGN_MIN, ALIGN_MAX, rect, rect_from_min_size, width, height, at_least, at_most, emax, emin, expand, intersect, sub_margin, add_margin, align_size_within_rect, floor_ui}
-use self::style::{Style, WV, TS_MONOSPACE, TS_BODY, TRANSPARENT, style_wv, text_edit_bg_color}
+use self::style::{Style, WV, TS_MONOSPACE, TS_BODY, TRANSPARENT, style_wv, text_edit_bg_color, weak_text_color, text_color, WRAP_TRUNCATE}
 use self::context::{id_with, mem_find, mem_get_or_insert, md_d, in_ppp, in_time, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, SENSE_FOCUSABLE, fo_has, fo_id, has_focus, request_focus, surrender_focus, set_focus_lock_filter, filter_matches, sn_has_dragged, sn_dragged}
 use self::input::{ie_kind, ie_a, ie_b, ie_c, ie_text, EV_KEY, EV_TEXT, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_COMMAND, KEY_TAB, KEY_ENTER, KEY_BACKSPACE, KEY_DELETE, KEY_H, KEY_K, KEY_U, KEY_W, KEY_Y, KEY_Z, is_mods, is_focused, ps_any_pressed}
 use self::text_select::{char_count, cr_two, cc, cc_index, cc_prefer, cc_add, cr_primary, cr_secondary, cr_has_hpos, cr_hpos, cr_one, cr_min, cr_max, cr_is_empty, cr_clamp, cr_on_key_press, g_end, cursor_from_pos, pos_from_cursor, pc_x, cursor_begin_of_paragraph, cursor_end_of_paragraph, ccursor_previous_word, ccursor_next_word, select_word_at, select_line_at, tb_insert, tb_delete, tb_text, cursor_rect, paint_text_selection}
 use self::shapes::{SK_INSIDE}
 use self::text::{ELLIPSIS, NO_ROW_LIMIT, job_wrap, job_new, job_section, section_format, job_layout_options, layout_job, gl_get, L_RECT}
 use self::ui::{Ui, Response, Painter, ui_available_size, au_w, au_h, ui_allocate_space, ui_interact, ui_next_auto_id, ui_make_persistent_id, ui_is_rect_visible, response_state, painter_rect_at, painter_line_segment, painter_galley, painter_with_clip, galley_w, galley_h}
-use self::widgets::{font_resolve, fr_size, fr_family, fr_row_height, margin_round}
+use self::widgets::{font_resolve, fr_size, fr_family, fr_row_height, margin_round, wt_galley, wt, wt_color}
 
 shape TextEdit {
     text: word
@@ -41,11 +41,13 @@ shape TextEdit {
     -- TextEdit::id: an explicit widget id (no auto id used).
     has_id: bool
     explicit_id: int
+    -- TextEdit::hint_text: shown faintly while the text is empty ("" = none).
+    hint: word
 }
 
 -- TextEdit::multiline (desired_width -1 = the style's text_edit_width, font -1 = default).
 task te_multiline(text: word) -> TextEdit {
-    give back TextEdit { text: text, multiline: true, desired_width: -1.0, desired_rows: 4, font: -1, text_color: -1, clip_text: false, margin_x: 4.0, margin_y: 2.0, interactive: true, align_x: ALIGN_MIN, align_y: ALIGN_MIN, bg: -1, has_id_salt: false, id_salt: 0, min_w: 0.0, min_h: 0.0, has_id: false, explicit_id: 0 }
+    give back TextEdit { text: text, multiline: true, desired_width: -1.0, desired_rows: 4, font: -1, text_color: -1, clip_text: false, margin_x: 4.0, margin_y: 2.0, interactive: true, align_x: ALIGN_MIN, align_y: ALIGN_MIN, bg: -1, has_id_salt: false, id_salt: 0, min_w: 0.0, min_h: 0.0, has_id: false, explicit_id: 0, hint: "" }
 }
 
 task te_singleline(text: word) -> TextEdit {
@@ -69,6 +71,11 @@ task te_desired_width(te: TextEdit, w: num) -> TextEdit {
 task te_id_salt(te: TextEdit, salt: int) -> TextEdit {
     te.has_id_salt = true
     te.id_salt = salt
+    give back te
+}
+
+task te_hint(te: TextEdit, hint: word) -> TextEdit {
+    te.hint = hint
     give back te
 }
 
@@ -660,6 +667,7 @@ task te_show(u: Ui, te: TextEdit) -> Response {
     pilot mut prev_hh = false
     pilot mut prev_h = 0.0
     pilot mut text_changed = false
+    pilot show_hint = te.text.byte_length() == 0 and te.hint.byte_length() > 0
     if te.interactive and has_focus(id) {
         set_focus_lock_filter(id, TE_FILTER)
         if ts_has_range {
@@ -671,7 +679,8 @@ task te_show(u: Ui, te: TextEdit) -> Response {
             prev_h = cr_hpos
         }
         text_changed = te_events(te, id, g, size, family, color, line_height, inner_avail_w)
-        g = ev_galley
+        -- Under a hint the events go to a clone: the typed text shows from the next frame.
+        if not show_hint { g = ev_galley }
         has_cursor_range = true
     }
     pilot cur_p = cr_primary
@@ -679,8 +688,16 @@ task te_show(u: Ui, te: TextEdit) -> Response {
     pilot cur_hh = cr_has_hpos
     pilot cur_h = cr_hpos
     pilot mut atom_w = galley_w(g)
-    pilot atom_h = at_least(galley_h(g), min_inner_height)
+    pilot mut atom_h = at_least(galley_h(g), min_inner_height)
     if te.clip_text { atom_w = at_most(atom_w, inner_avail_w) }
+    -- The hint is a text atom in the weak colour, truncated to the width (the empty text's
+    -- galley still gets the cursor).
+    pilot mut hint_g = -1
+    if show_hint {
+        hint_g = wt_galley(u, wt_color(wt(te.hint), weak_text_color(s)), WRAP_TRUNCATE, inner_avail_w, TS_BODY)
+        atom_w = galley_w(hint_g)
+        atom_h = galley_h(hint_g)
+    }
     pilot outer_w = at_least(fadd(atom_w, fadd(mx, mx)), allocate_width)
     pilot outer_h = at_least(fadd(atom_h, fadd(my, my)), min_height)
     pilot r = ui_allocate_space(u, outer_w, outer_h)
@@ -708,6 +725,8 @@ task te_show(u: Ui, te: TextEdit) -> Response {
     pilot cell = rect(inner_rect.x0, inner_rect.y0, fadd(inner_rect.x0, fadd(atom_w, floor_ui(extra))), inner_rect.y1)
     pilot text_rect = align_size_within_rect(te.align_x, te.align_y, atom_w, atom_h, cell)
     te_inner = text_rect
+    -- AtomLayout paints it with Visuals::text_color as the fallback.
+    if hint_g >= 0 { painter_galley(u.painter, text_rect.x0, text_rect.y0, hint_g, text_color(s)) }
     pilot painter = painter_with_clip(u.painter, intersect(expand(text_rect, 1.0), u.painter.clip))
     -- The Space/Enter click of a focused widget is not a click here.
     if resp.fake_clicked { resp.clicked = false }
@@ -760,6 +779,10 @@ task te_show(u: Ui, te: TextEdit) -> Response {
     if ui_is_rect_visible(u, text_rect) {
         pilot focused = has_focus(id)
         pilot mut shown = g
+        -- TextCursorState::range clamps to the galley for painting only (under a hint the
+        -- galley is still the empty one while the cursor already follows the typed text).
+        pilot keep_p = cr_primary
+        pilot keep_s = cr_secondary
         if focused and ts_has_range {
             cr_clamp(g)
             shown = paint_text_selection(g, s.selection_bg, s.selection_stroke_c)
@@ -774,6 +797,8 @@ task te_show(u: Ui, te: TextEdit) -> Response {
                 if is_focused { paint_text_cursor(u, painter, fadd(cr.x0, dx), fadd(cr.y0, gy), fadd(cr.x1, dx), fadd(cr.y1, gy), in_time - ts_last_time) }
             }
         }
+        cr_primary = keep_p
+        cr_secondary = keep_s
     } else {
         te_galley = g
     }

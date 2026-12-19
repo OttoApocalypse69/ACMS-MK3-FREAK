@@ -264,6 +264,13 @@ mod shot {
             let params = Params::new().with("width", 64_u32).with("height", 64_u32);
             commands::run(&app.registry, &mut app.state, "file.new", &params);
         }
+        // commands.txt: the registry in order (id, name, runs without params, hidden).
+        let listed: Vec<String> = app
+            .registry
+            .iter()
+            .map(|c| format!("{}\t{}\t{}\t{}", c.id(), c.name(), c.runs_without_params(), c.is_hidden()))
+            .collect();
+        std::fs::write(out.join("commands.txt"), listed.join("\n") + "\n").unwrap();
         let mut textures = HashMap::new();
         // SHOT_EVENTS: input for given passes, ";"-separated "<pass> <event> <args>":
         //   move x y | press b | release b (b: 0 primary, 1 secondary, 2 middle; at the

@@ -532,24 +532,12 @@ task fn_push_alloc(ox: num, oy: num, sx: num, sy: num, x0: int, y0: int, x1: int
     ga_y1.push(y1)
 }
 
--- K_ALLOC keys put since the atlas was made, so a new atlas can forget them.
-pilot mut fa_keys: List<int> = []
-
 -- Fonts::begin_pass: a different colour transfer function (light and dark visuals differ)
 -- makes a new atlas, and every glyph is allocated again as it is drawn.
 task fn_begin_pass(transfer: int) -> void {
     if transfer == at_transfer { give back }
     at_new(at_w, at_h0, transfer)
-    for each i in 0..fa_keys.length() { ht_put(fa_keys[i], -1) }
-    fa_keys.clear()
-    ga_ox.clear()
-    ga_oy.clear()
-    ga_sx.clear()
-    ga_sy.clear()
-    ga_x0.clear()
-    ga_y0.clear()
-    ga_x1.clear()
-    ga_y1.clear()
+    fn_forget_allocations()
 }
 
 -- FontFace::allocate_glyph with the metrics in fm_* (they must be this face's): the
@@ -581,7 +569,6 @@ task fn_allocate_glyph(face: int, gid: int, h_pos: num, cjk: bool) -> void {
         fa_alloc = fn_place_raster(r, fm_ppp, fm_y_offset)
     }
     ht_put(k, fa_alloc)
-    fa_keys.push(k)
 }
 
 -- UvRect::is_nothing.

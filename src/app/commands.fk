@@ -31,6 +31,8 @@ use self::cmd_layer::{layer_owns, layer_run, layer_register, layer_enabled}
 use self::cmd_edit::{edit_owns, edit_run, edit_register, edit_enabled}
 use self::cmd_pixel::{pixel_owns, pixel_run, pixel_register, pixel_enabled}
 use self::cmd_tile::{tile_owns, tile_run, tile_register, tile_enabled}
+use self::scripting::{script_owns, script_run, script_register, script_enabled}
+use self::recovery::{recovery_owns, recovery_run, recovery_register, recovery_enabled}
 use self::settings::{LAYOUT_DEFAULT, settings_owns, settings_run, settings_register, settings_enabled, settings_set_layout, settings_save_preferences, settings_note_recent}
 
 -- Size offered by the New Sprite dialog.
@@ -101,6 +103,8 @@ task cmd_enabled_for(st: AppState, code: int) -> bool {
     if code >= 400 and code < 500 { give back pixel_enabled(st, code) }
     if code >= 500 and code < 600 { give back tile_enabled(st, code) }
     if code >= 800 and code < 900 { give back settings_enabled(st, code) }
+    if code >= 900 and code < 950 { give back script_enabled(st, code) }
+    if code >= 950 and code < 1000 { give back recovery_enabled(st, code) }
     give back false
 }
 
@@ -168,6 +172,8 @@ task cmd_dispatch(st: AppState, action: int, p: int) -> int {
     if pixel_owns(action) { give back pixel_run(st, action, p) }
     if tile_owns(action) { give back tile_run(st, action, p) }
     if settings_owns(action) { give back settings_run(st, action, p) }
+    if script_owns(action) { give back script_run(st, action, p) }
+    if recovery_owns(action) { give back recovery_run(st, action, p) }
     give back base_run(st, action, p)
 }
 
@@ -577,7 +583,9 @@ task commands_new() -> int {
         cm_tool_ids.push(id)
         reg_register(r, cmd_new("tool.{id}", "Tool: {name}", A_TOOL_FIRST + i))
     }
+    script_register(r)
     settings_register(r)
+    recovery_register(r)
     reg_register(r, cmd_optional_param(cmd_new("file.import_aseprite", "Import Aseprite File…", A_IMPORT_ASEPRITE), "path", PARAM_TEXT))
     reg_register(r, cmd_optional_param(cmd_new("file.import_netpbm", "Import PBM / PGM / PPM / PAM Image…", A_IMPORT_NETPBM), "path", PARAM_TEXT))
     reg_register(r, cmd_enabled_when(cmd_optional_param(cmd_new("file.export_netpbm", "Export PBM / PGM / PPM / PAM Image…", A_EXPORT_NETPBM), "path", PARAM_TEXT), EN_HAS_DOCUMENT))

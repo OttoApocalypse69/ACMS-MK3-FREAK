@@ -1,0 +1,30 @@
+-- acms::recovery: the autosave copies of unsaved sprites (acms-app recovery.rs). Only the
+-- command is here so far: the copies themselves (written every autosave_minutes, looked for
+-- at start) are not ported yet, so nothing is ever found and file.recover stays disabled.
+use self::command::{PARAM_BOOL, cmd_new, cmd_optional_param, cmd_enabled_when, reg_register}
+use self::appstate::{AppState}
+
+pilot A_FILE_RECOVER = 951
+pilot EN_HAS_LEFTOVERS = 951
+
+-- RecoveryState.found: the leftover copies (their titles), none until the autosave is ported.
+pilot mut rc_found: List<word> = []
+
+task recovery_owns(action: int) -> bool {
+    give back action == A_FILE_RECOVER
+}
+
+task recovery_enabled(st: AppState, code: int) -> bool {
+    if code == EN_HAS_LEFTOVERS { give back rc_found.length() > 0 }
+    give back false
+}
+
+task recovery_run(st: AppState, action: int, p: int) -> int {
+    -- Unreachable while rc_found stays empty (the command is disabled).
+    give back 0
+}
+
+-- recovery.rs register_commands.
+task recovery_register(r: int) -> void {
+    reg_register(r, cmd_enabled_when(cmd_optional_param(cmd_new("file.recover", "Recover Unsaved Sprites", A_FILE_RECOVER), "discard", PARAM_BOOL), EN_HAS_LEFTOVERS))
+}

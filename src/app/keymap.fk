@@ -286,6 +286,11 @@ task km_command(i: int) -> word {
     give back km_cmd[i]
 }
 
+-- Binding i as ctx.format_shortcut shows it.
+task km_format(i: int) -> word {
+    give back format_shortcut(km_key[i], km_mods[i])
+}
+
 task km_args(i: int) -> int {
     give back km_params[i]
 }

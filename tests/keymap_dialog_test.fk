@@ -1,0 +1,80 @@
+-- The Keyboard Shortcuts dialog (keymap.edit) on the new-sprite screen, against the Rust
+-- build. tests/samples/screens/keymap_dialog/p<N>/ holds the Rust shapes of pass N:
+--   p40 the dialog (a striped grid of commands in a scroll area, a Find field with a hint;
+--   p40/soft8.png is the Rust frame), p56 "Change…" of New Sprite clicked: it waits for
+--   keys, p61 Ctrl+G pressed: the key moves to New Sprite and the note says it was Toggle
+--   Pixel Grid's, p62/p63 the rows after the change, p86 "Change…" of Open… clicked, p92
+--   Escape cancels the waiting (not the dialog), p119 settled, p125/p126 New Sprite's Reset
+--   clicked (Ctrl+G goes, the note too), p145 the Find field focused, p151/p152 "lay"
+--   typed (the hint goes, the list filters), p160 the filtered list (p160/soft8.png).
+use std::test::{test_assert, test_assert_int}
+use self::atlas::{TF_TWO_COVERAGE, at_new}
+use self::font::{fn_forget_allocations}
+use self::editor::{ed_add_tool}
+use self::tools::{tool_custom}
+use self::shapes::{sh_count}
+use self::app::{app_ed, app_reg, app_flags, app_init, app_frame, app_file_new}
+use self::commands::{cmd_run0}
+use self::command::{cmd_new, reg_register}
+use self::shapecmp::{sc_compare, sc_paint, sc_bad, sc_rust_count}
+use self::inputscript::{script_load, script_queue, sc_errors, sc_run}
+
+pilot SCRIPT = "10 run keymap.edit; 50 move 802 246; 52 press 0; 54 release 0; 60 mods 10; 60 key G 1; 61 key G 0; 62 mods 0; 80 move 802 294; 82 press 0; 84 release 0; 90 key Escape 1; 91 key Escape 0; 120 move 940 258; 122 press 0; 124 release 0; 140 move 480 210; 142 press 0; 144 release 0; 150 text lay"
+pilot DIR = "tests/samples/screens/keymap_dialog/"
+
+pilot mut pass = 0
+
+task run_to(passes: int) -> void {
+    while pass < passes {
+        script_queue(pass)
+        for each i in 0..sc_run.length() { cmd_run0(app_reg, app_flags, sc_run[i]) }
+        app_frame(pass.to_num() / 60.0)
+        pass = pass + 1
+    }
+}
+
+task check_at(passes: int, what: word) -> void {
+    run_to(passes)
+    sc_compare(DIR + "p{passes}/")
+    test_assert_int(what + ": shape count", sh_count(), sc_rust_count)
+    test_assert(what + ": every shape matches Rust", sc_bad == 0)
+}
+
+task check_px(passes: int) -> void {
+    pilot same = sc_paint(DIR + "p{passes}/soft8.png")
+    say "p{passes} pixels like Rust: {same} of 1024000"
+    test_assert("p{passes}: at least 99.9% of the Rust frame", same * 1000 >= 1280 * 800 * 999)
+}
+
+task main() {
+    at_new(2048, 32, TF_TWO_COVERAGE)
+    fn_forget_allocations()
+    app_init()
+    ed_add_tool(app_ed, tool_custom("spray", "Spray", true))
+    -- The commands the harness app's scripts register (scripts/*.lua), so that the list
+    -- is the same; they run nothing here.
+    reg_register(app_reg, cmd_new("example.outline", "Outline", 0))
+    reg_register(app_reg, cmd_new("example.palette_swap", "Palette Swap…", 0))
+    reg_register(app_reg, cmd_new("example.mirror_sprite", "Mirror Sprite", 0))
+    reg_register(app_reg, cmd_new("example.export_tags", "Export Every Tag as a GIF…", 0))
+    reg_register(app_reg, cmd_new("tool.spray", "Tool: Spray", 0))
+    app_file_new(64, 64)
+    script_load(SCRIPT)
+    test_assert_int("script reads", sc_errors, 0)
+    check_at(40, "the dialog")
+    check_px(40)
+    check_at(56, "waiting for keys")
+    check_at(61, "Ctrl+G taken")
+    check_at(62, "after the change")
+    check_at(63, "after the change, settled")
+    check_at(86, "waiting for Open's keys")
+    check_at(92, "Escape cancels the waiting")
+    check_at(119, "settled")
+    check_at(125, "Reset clicked")
+    check_at(126, "after Reset")
+    check_at(145, "Find focused")
+    check_at(151, "lay typed")
+    check_at(152, "filtered")
+    check_at(160, "filtered, settled")
+    check_px(160)
+}
