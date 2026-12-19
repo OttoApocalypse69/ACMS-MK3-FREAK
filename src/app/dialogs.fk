@@ -8,15 +8,18 @@
 use self::fmath::{f32r, fmul, fdiv, fround}
 use self::heap::{hp_get, hp_len}
 use self::ui::{Ui, Response, ui_set_min_width, ui_add_space, ui_horizontal_begin, ui_scope_end, ui_end_row}
-use self::widgets::{ui_label, ui_button, ui_heading, label, rich, wt, wt_weak, checkbox, selectable_label}
+use self::widgets::{ui_label, ui_button, ui_heading, label, rich, wt, wt_weak, checkbox, selectable_label, button_ui, button_new, button_small, button_enabled}
+use self::scroll::{scroll_begin, scroll_end, scroll_vertical, scroll_max_height, scroll_auto_shrink}
+use self::input::{ke_key, ke_pressed, ke_mods, KEY_ESCAPE}
+use self::keymap::{lower_word, format_chord, parse_chord, pc_mods, km_find, km_command, km_count, km_has_params, km_format}
 use self::style::{THEME_DARK, THEME_LIGHT}
-use self::text_edit::{te_singleline, te_show}
+use self::text_edit::{te_singleline, te_show, te_hint}
 use self::combo_box::{combo_begin, combo_ui, combo_end}
 use self::color_picker::{color_edit_button_srgba_unmultiplied, ce_color}
 use self::color::{color_to_hex}
 use self::context::{id_word}
 use self::popup::{modal_begin, modal_end, mo_should_close, on_hover_text}
-use self::grid::{grid_begin, grid_end}
+use self::grid::{grid_begin, grid_begin_with, grid_end}
 use self::drag_value::{dv_new, dv_int, dv_suffix, dv_prefix, dv_speed, dv_range, dv_show}
 use self::sprite::{MAX_SPRITE_SIZE, MAX_FRAME_MS, sprite_width, sprite_height, sprite_frame_count, sprite_tags, tag_name, dir_name, dir_id}
 use self::palette::{MAX_RAMP_STEPS}
@@ -24,20 +27,31 @@ use self::png::{MAX_EXPORT_SCALE}
 use self::export::{SHEET_ROWS, SHEET_PACKED, SHEET_LAYOUT_COUNT, sheet_layout_name, sheet_layout_id}
 use self::document::{doc_sprite, doc_history_cursor}
 use self::editor::{ed_document, ed_primary, ed_secondary}
-use self::command::{params_new, params_free, params_with_int, params_with_text, params_with_bool, params_with_float, params_with_color}
+use self::command::{reg_get, reg_len, reg_at, cmd_name, cmd_id, cmd_runs_without_params, cmd_is_hidden, params_new, params_free, params_with_int, params_with_text, params_with_bool, params_with_float, params_with_color}
 use self::settings::{UI_SCALE_LOW, UI_SCALE_HIGH, HISTORY_MB_LOW, HISTORY_MB_HIGH, AUTOSAVE_MINUTES_HIGH}
-use self::appstate::{AppState, DLG_NONE, DLG_NEW_SPRITE, DLG_EXPORT_PNG, DLG_CONFIRM_DISCARD, DLG_MESSAGE, DLG_SIZE, DLG_RAMP, DLG_TAG, DLG_FRAME_DURATION, DLG_PREFERENCES, DLG_TIMELAPSE, DLG_SLICE, DLG_EXPORT, SIZE_CANVAS, SIZE_SPRITE, SIZE_SCALE_SELECTION, SIZE_NEW_TILEMAP, EXPORT_GIF, EXPORT_SHEET, EXPORT_SEQUENCE, ANCHORS, dlg_clear, st_document_title}
+use self::appstate::{AppState, DLG_NONE, DLG_NEW_SPRITE, DLG_EXPORT_PNG, DLG_CONFIRM_DISCARD, DLG_MESSAGE, DLG_SIZE, DLG_RAMP, DLG_TAG, DLG_FRAME_DURATION, DLG_PREFERENCES, DLG_TIMELAPSE, DLG_SLICE, DLG_EXPORT, DLG_KEYMAP, SIZE_CANVAS, SIZE_SPRITE, SIZE_SCALE_SELECTION, SIZE_NEW_TILEMAP, EXPORT_GIF, EXPORT_SHEET, EXPORT_SEQUENCE, ANCHORS, dlg_clear, st_document_title}
 use self::commands::{cmd_run}
 
 -- Outcome.
 pilot OC_OPEN = 0
 pilot OC_DISMISSED = 1
 pilot OC_RUN = 2
+-- Outcome::Stay: the dialog stays open even when it was dismissed.
+pilot OC_STAY = 3
+-- Outcome::RunAndStay: the command runs, then the dialog is open again (unless the command
+-- opened one of its own).
+pilot OC_RUN_STAY = 4
 
 pilot mut dg_outcome = 0
 -- Outcome::Run: the command and its params (owned here until it runs).
 pilot mut dg_command = ""
 pilot mut dg_params = 0
+
+task dg_run_stay(id: word, params: int) -> void {
+    dg_outcome = OC_RUN_STAY
+    dg_command = id
+    dg_params = params
+}
 
 task dg_run(id: word, params: int) -> void {
     dg_outcome = OC_RUN
@@ -66,9 +80,29 @@ task dialogs_show(root: Ui, reg: int, st: AppState) -> void {
     if kind == DLG_TIMELAPSE { timelapse(u, st) }
     if kind == DLG_SLICE { slice_dialog(u, st) }
     if kind == DLG_EXPORT { export_dialog(u, st) }
+    if kind == DLG_KEYMAP { keymap_editor(u, reg, st) }
     modal_end(root)
     -- Clicking outside the dialog or pressing Escape is the same as Cancel.
     pilot dismissed = mo_should_close
+    if dg_outcome == OC_STAY { give back }
+    if dg_outcome == OC_RUN_STAY {
+        -- The dialog as it stays (only the keymap editor stays): filter, note, no capture.
+        pilot filter = st.dlg_text
+        pilot note = st.dlg_title
+        pilot sid = dg_command
+        pilot sparams = dg_params
+        dialog_drop(st)
+        cmd_run(reg, st, sid, sparams)
+        params_free(sparams)
+        if st.dlg_kind == DLG_NONE {
+            st.dlg_kind = DLG_KEYMAP
+            st.dlg_text = filter
+            st.dlg_title = note
+            st.dlg_p = false
+            st.dlg_then = ""
+        }
+        give back
+    }
     if dg_outcome == OC_OPEN {
         if dismissed { dialog_drop(st) }
         give back
@@ -591,4 +625,150 @@ task export_dialog(u: Ui, st: AppState) -> void {
     } else if bt_cancelled {
         dg_outcome = OC_DISMISSED
     }
+}
+
+-- ---------------------------------------------------------------------------
+-- Keyboard Shortcuts.
+
+-- A command's name, or its id when there is no such command.
+task name_of(reg: int, id: word) -> word {
+    pilot c = reg_get(reg, id)
+    if c == 0 { give back id }
+    give back cmd_name(c)
+}
+
+-- The first key press of this pass (ui.input events), or -1.
+task first_key_press() -> int {
+    for each i in 0..ke_key.length() {
+        if ke_pressed[i] { give back i }
+    }
+    give back -1
+}
+
+-- Dialog::Keymap { filter: dlg_text, capture: dlg_then when dlg_p, note: dlg_title }.
+task keymap_editor(u: Ui, reg: int, st: AppState) -> void {
+    ui_set_min_width(u, 520.0)
+    ui_heading(u, "Keyboard Shortcuts")
+
+    -- Waiting for the keys of one command: the next key press is the answer.
+    if st.dlg_p {
+        pilot command = st.dlg_then
+        ui_label(u, "Press the new keys for \"" + name_of(reg, command) + "\".")
+        label(u, wt_weak(rich("Escape cancels.")))
+        pilot k = first_key_press()
+        if k < 0 { give back }
+        if ke_key[k] == KEY_ESCAPE {
+            st.dlg_p = false
+            st.dlg_then = ""
+            dg_outcome = OC_STAY
+            give back
+        }
+        pilot keys = format_chord(ke_key[k], ke_mods[k])
+        -- Read back the way the keymap will: Ctrl and Cmd are one modifier there.
+        pilot mut previous = ""
+        pilot key = parse_chord(keys)
+        if key >= 0 {
+            pilot b = km_find(key, pc_mods)
+            if b >= 0 and km_command(b) != command { previous = km_command(b) }
+        }
+        if previous != "" {
+            st.dlg_title = keys + " now runs \"" + name_of(reg, command) + "\"; it was the key for \"" + name_of(reg, previous) + "\"."
+        } else {
+            st.dlg_title = keys + " now runs \"" + name_of(reg, command) + "\"."
+        }
+        dg_run_stay("keymap.bind", params_with_text(params_with_text(params_new(), "command", command), "keys", keys))
+        give back
+    }
+
+    pilot h = ui_horizontal_begin(u)
+    ui_label(h, "Find")
+    pilot field = te_hint(te_singleline(st.dlg_text), "part of a command's name")
+    te_show(h, field)
+    st.dlg_text = field.text
+    ui_scope_end(u, h)
+    if st.dlg_title != "" { label(u, wt_weak(rich(st.dlg_title))) }
+    pilot wanted = lower_word(st.dlg_text)
+    pilot mut action = ""
+    pilot mut action_cmd = ""
+    pilot mut capture = ""
+    pilot sp = scroll_begin(u, scroll_auto_shrink(scroll_max_height(scroll_vertical(), 360.0), false, false))
+    pilot su = sp.inner
+    pilot g = grid_begin_with(su, "keymap", 5, true)
+    for each i in 0..reg_len(reg) {
+        pilot c = reg_at(reg, i)
+        if cmd_runs_without_params(c) and not cmd_is_hidden(c) and word_contains(lower_word(cmd_name(c)), wanted) {
+            pilot id = cmd_id(c)
+            pilot keys = keys_text(id)
+            on_hover_text(g, ui_label(g, cmd_name(c)), id)
+            if keys == "" { label(g, wt_weak(rich("—"))) } else { ui_label(g, keys) }
+            pilot change = button_ui(g, button_small(button_new(wt("Change…"))))
+            on_hover_text(g, change, "Press the keys that should run this command")
+            if change.clicked { capture = id }
+            pilot clear = button_enabled(g, button_small(button_new(wt("Clear"))), keys != "")
+            on_hover_text(g, clear, "Take its keys away")
+            if clear.clicked {
+                action = "keymap.clear"
+                action_cmd = id
+            }
+            pilot reset = button_ui(g, button_small(button_new(wt("Reset"))))
+            on_hover_text(g, reset, "Give it the keys it comes with")
+            if reset.clicked {
+                action = "keymap.reset"
+                action_cmd = id
+            }
+            ui_end_row(g)
+        }
+    }
+    grid_end(su, g)
+    scroll_end(u, sp)
+
+    ui_add_space(u, 8.0)
+    pilot b = ui_horizontal_begin(u)
+    pilot reset_all_r = ui_button(b, "Reset All")
+    on_hover_text(b, reset_all_r, "Every command gets the keys it comes with")
+    pilot close = ui_button(b, "Close").clicked
+    ui_scope_end(u, b)
+
+    if action != "" {
+        st.dlg_title = ""
+        dg_run_stay(action, params_with_text(params_new(), "command", action_cmd))
+        give back
+    }
+    if reset_all_r.clicked {
+        st.dlg_title = "Every command has the keys it comes with."
+        dg_run_stay("keymap.reset", params_new())
+        give back
+    }
+    if close {
+        dg_outcome = OC_DISMISSED
+        give back
+    }
+    if capture != "" {
+        st.dlg_p = true
+        st.dlg_then = capture
+    }
+}
+
+-- Every shortcut of a command, formatted, comma separated (ctx.format_shortcut, join ", ").
+task keys_text(cmd: word) -> word {
+    pilot mut t = ""
+    for each i in 0..km_count() {
+        if km_command(i) == cmd and not km_has_params(i) {
+            if t != "" { t = t + ", " }
+            t = t + km_format(i)
+        }
+    }
+    give back t
+}
+
+-- str::contains, byte for byte.
+task word_contains(hay: word, needle: word) -> bool {
+    pilot n = needle.byte_length()
+    if n == 0 { give back true }
+    for each i in 0..(hay.byte_length() - n + 1) {
+        pilot mut j = 0
+        while j < n and hay.byte_at(i + j) == needle.byte_at(j) { j = j + 1 }
+        if j == n { give back true }
+    }
+    give back false
 }
