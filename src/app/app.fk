@@ -32,6 +32,7 @@ use self::keymap::{km_triggered, km_command, km_args, km_defaults, km_apply_user
 use self::settings::{settings_paths_user, settings_paths_in_dir, settings_load, settings_apply_pending, settings_save_session, settings_write_text}
 use self::iofile::{io_read_file, io_status, io_message}
 use self::text_edit::{text_edit_focused}
+use self::input::{ie_kind, ie_a, ie_b, ie_c, EV_KEY, EV_CUT, EV_COPY, EV_PASTE, KEY_X, KEY_C, KEY_V, MOD_COMMAND, input_push_key}
 use self::layouts::{P_CANVAS, P_TOOLS, P_TOOL_OPTIONS, P_COLOUR, P_PALETTE, P_LAYERS, P_TIMELINE, P_TILESET, P_HISTORY, P_PREVIEW, P_SCRIPT_CONSOLE, P_LOG, layout_default}
 use self::dock::{dock_tab_info, dock_tab_body_override, acms_dock_style, dock_begin, dock_next, dock_tab, dock_tab_ui, dock_leaf_end, dock_end}
 use self::appstate::{AppState, DLG_NONE, KC_BIND, KC_UNBIND, KC_CLEAR, KC_RESET, kc_kind, kc_command, kc_keys, kc_clear, log_push, app_state_new, st_open_document, st_document_title, st_title_of}
@@ -235,6 +236,31 @@ task app_frame_at(w: num, h: num, time: num) -> void {
     while ctx_another_pass() { app_pass_at(w, h, time) }
 }
 
+-- See adapt_clipboard_keys.
+pilot mut app_paste_seen = false
+
+-- app.rs adapt_clipboard_keys: makes Ctrl+X / C / V reach the keymap like any other chord.
+-- A window sends Cut and Copy events instead of those key presses, and for Ctrl+V a Paste
+-- event with the clipboard's text, or nothing when it holds no text (as after copying
+-- pixels); the release of V does arrive, so that is used when no Paste came first.
+task adapt_clipboard_keys() -> void {
+    pilot mut chords: List<int> = []
+    for each i in 0..ie_kind.length() {
+        pilot kind = ie_kind[i]
+        if kind == EV_CUT { chords.push(KEY_X) }
+        if kind == EV_COPY { chords.push(KEY_C) }
+        if kind == EV_PASTE {
+            app_paste_seen = true
+            chords.push(KEY_V)
+        }
+        if kind == EV_KEY and ie_a[i].to_int() == KEY_V and ie_b[i] < 0.5 {
+            if (ie_c[i].to_int() & MOD_COMMAND) != 0 and not app_paste_seen { chords.push(KEY_V) }
+            app_paste_seen = false
+        }
+    }
+    for each i in 0..chords.length() { input_push_key(chords[i], true, MOD_COMMAND) }
+}
+
 task app_pass_at(w: num, h: num, time: num) -> void {
     ctx_begin_pass(w, h, time)
     tl_reset()
@@ -246,6 +272,7 @@ task app_pass_at(w: num, h: num, time: num) -> void {
     pilot root = ui_new_root(id_word("root"), style)
     -- A dialog is modal: shortcuts wait until it is closed.
     if app_flags.dlg_kind == DLG_NONE {
+        if not text_edit_focused() { adapt_clipboard_keys() }
         pilot b = km_triggered(text_edit_focused())
         if b >= 0 {
             if km_args(b) == 0 {
