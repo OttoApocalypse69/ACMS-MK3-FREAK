@@ -28,7 +28,7 @@ use self::context::{SENSE_HOVER}
 use self::containers::{panel_top, panel_bottom, panel_begin, panel_end, central_begin, central_end, frame_new, frame_fill}
 use self::menus::{menus_show}
 use self::dialogs::{dialogs_show}
-use self::keymap::{km_triggered, km_command, km_args, km_defaults, km_apply_user_json, km_skipped, km_bind, km_unbind, km_clear, km_reset, km_to_user_json, parse_chord, pc_mods}
+use self::keymap::{km_cmd, km_triggered, km_command, km_args, km_defaults, km_apply_user_json, km_skipped, km_bind, km_unbind, km_clear, km_reset, km_to_user_json, parse_chord, pc_mods}
 use self::settings::{settings_paths_user, settings_paths_in_dir, settings_load, settings_apply_pending, settings_save_session, settings_write_text}
 use self::iofile::{io_read_file, io_status, io_message}
 use self::text_edit::{text_edit_focused}
@@ -38,7 +38,7 @@ use self::layouts::{P_CANVAS, P_TOOLS, P_TOOL_OPTIONS, P_COLOUR, P_PALETTE, P_LA
 use self::dock::{dock_tab_info, dock_tab_body_override, acms_dock_style, dock_begin, dock_next, dock_tab, dock_tab_ui, dock_leaf_end, dock_end}
 use self::appstate::{AppState, DLG_NONE, KC_BIND, KC_UNBIND, KC_CLEAR, KC_RESET, kc_kind, kc_command, kc_keys, kc_clear, log_push, app_state_new, st_any_unsaved_changes, st_open_document, st_document_title, st_title_of}
 use self::commands::{commands_new, cmd_run, cmd_run0}
-use self::command::{params_new, params_with_int, params_free}
+use self::command::{reg_get, params_new, params_with_int, params_free}
 use self::editor::{ed_document_id_at}
 use self::timeline::{TimelineUi, timeline_ui_new, timeline}
 use self::canvas::{CanvasView, canvas_view_new, canvas}
@@ -78,8 +78,15 @@ task app_use_files(dir: word) -> void {
     if dir == "" { settings_paths_user(app_flags) } else { settings_paths_in_dir(app_flags, dir) }
     settings_load(app_flags)
     app_theme = app_flags.theme
+    app_load_keymap(app_flags.p_keymap)
+    -- The binding is kept: the chord is the user's choice, and pressing it says the same.
+    pilot unknown = unknown_keymap_commands()
+    for each i in 0..unknown.length() { log_push("Keymap: there is no command `" + unknown[i] + "`") }
+}
+
+-- config::load_keymap: the user's keymap file, or the defaults (saying why in the log).
+task app_load_keymap(path: word) -> void {
     km_defaults()
-    pilot path = app_flags.p_keymap
     if path == "" { give back }
     if not fs::exists(path) {
         log_push("Keymap: using the defaults (no file at {path})")
@@ -101,6 +108,48 @@ task app_use_files(dir: word) -> void {
         km_defaults()
         log_push("Keymap: {path} is not a valid keymap file, using the defaults")
     }
+}
+
+-- The commands the keymap names that are not registered, sorted (a BTreeSet in Rust).
+task unknown_keymap_commands() -> List<word> {
+    pilot mut out: List<word> = []
+    for each i in 0..km_cmd.length() {
+        pilot id = km_cmd[i]
+        if id != "" and reg_get(app_reg, id) == 0 {
+            pilot mut seen = false
+            for each k in 0..out.length() {
+                if out[k] == id { seen = true }
+            }
+            if not seen { out.push(id) }
+        }
+    }
+    -- Insertion sort by bytes.
+    pilot mut sorted: List<word> = []
+    for each i in 0..out.length() {
+        pilot mut nxt: List<word> = []
+        pilot mut placed = false
+        for each k in 0..sorted.length() {
+            if not placed and word_less(out[i], sorted[k]) {
+                nxt.push(out[i])
+                placed = true
+            }
+            nxt.push(sorted[k])
+        }
+        if not placed { nxt.push(out[i]) }
+        sorted = nxt
+    }
+    give back sorted
+}
+
+task word_less(a: word, b: word) -> bool {
+    pilot n = a.byte_length()
+    pilot m = b.byte_length()
+    pilot mut i = 0
+    while i < n and i < m {
+        if a.byte_at(i) != b.byte_at(i) { give back a.byte_at(i) < b.byte_at(i) }
+        i = i + 1
+    }
+    give back n < m
 }
 
 -- apply_keymap_changes: what the keymap.* commands asked for, then the user's keymap file.
