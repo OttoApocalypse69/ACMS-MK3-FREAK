@@ -1,0 +1,120 @@
+-- acms::appharness: app.rs's test Harness. The whole app runs frame by frame on a 1280 x 800
+-- screen with no renderer, fed egui events as a window would send them.
+--
+--     ah_with_sprite()
+--     ah_drag_pixels(0, [2, 6], [2, 2])
+--     ah_press(MOD_COMMAND, KEY_Z)
+--     test_assert_int("undone", ah_pixel(4, 2), 0)
+--
+-- Each test starts with ah_new or ah_with_sprite, which make a new app state and keymap. The
+-- egui memory is not made new (Rust makes a new Context per test): tests leave no focus,
+-- popup or held button behind.
+use self::atlas::{TF_TWO_COVERAGE, at_new}
+use self::font::{fn_forget_allocations}
+use self::fmath::{fadd, fmul}
+use self::input::{raw_pointer_gone, raw_key, raw_text, raw_pointer_moved, raw_pointer_button}
+use self::sprite::{sprite_pixel}
+use self::document::{doc_sprite, doc_history_len, doc_history_name}
+use self::editor::{ed_document}
+use self::keymap::{km_defaults}
+use self::app::{app_ed, app_canvas, app_init, app_frame_at, app_file_new}
+
+pilot mut ah_ready = false
+-- RawInput::time is left out, so egui steps it by predicted_dt (1/60 s) each frame.
+pilot mut ah_time = 0.0
+
+-- Harness::new: a new app with the default keymap and no files, after one frame.
+task ah_new() -> void {
+    if not ah_ready {
+        at_new(2048, 32, TF_TWO_COVERAGE)
+        fn_forget_allocations()
+        ah_ready = true
+    }
+    app_init()
+    km_defaults()
+    -- A new Context has no pointer: let go of where the last test left it.
+    raw_pointer_gone()
+    ah_frame()
+}
+
+-- Harness::with_sprite: a blank 16 x 16 sprite open and laid out on screen.
+task ah_with_sprite() -> void {
+    ah_new()
+    app_file_new(16, 16)
+    -- One frame to learn the canvas size and zoom to fit, one to settle.
+    ah_frame()
+    ah_frame()
+}
+
+-- One frame with whatever raw_* events were queued since the last.
+task ah_frame() -> void {
+    ah_time = ah_time + 1.0 / 60.0
+    app_frame_at(1280.0, 800.0, ah_time)
+}
+
+-- A key press with these modifiers, then an empty frame.
+task ah_press(mods: int, key: int) -> void {
+    raw_key(key, true, mods)
+    ah_frame()
+    ah_frame()
+}
+
+task ah_type_text(text: word) -> void {
+    raw_text(text)
+    ah_frame()
+}
+
+task ah_pointer_move(x: num, y: num) -> void {
+    raw_pointer_moved(x, y)
+    ah_frame()
+}
+
+task ah_pointer_button(x: num, y: num, button: int, pressed: bool) -> void {
+    raw_pointer_button(x, y, button, pressed, 0)
+    ah_frame()
+}
+
+-- CanvasView::screen_pos: the screen centre of sprite pixel (x, y).
+task ah_screen_x(x: int) -> num {
+    pilot x0 = fadd(app_canvas.origin_x, fmul(x.to_num(), app_canvas.scale))
+    give back fmul(fadd(x0, fadd(x0, app_canvas.scale)), 0.5)
+}
+
+task ah_screen_y(y: int) -> num {
+    pilot y0 = fadd(app_canvas.origin_y, fmul(y.to_num(), app_canvas.scale))
+    give back fmul(fadd(y0, fadd(y0, app_canvas.scale)), 0.5)
+}
+
+-- Presses at the first sprite pixel, moves through the others, releases at the last.
+task ah_drag_pixels(button: int, xs: List<int>, ys: List<int>) -> void {
+    pilot n = xs.length()
+    pilot fx = ah_screen_x(xs[0])
+    pilot fy = ah_screen_y(ys[0])
+    pilot lx = ah_screen_x(xs[n - 1])
+    pilot ly = ah_screen_y(ys[n - 1])
+    ah_pointer_move(fx, fy)
+    ah_pointer_button(fx, fy, button, true)
+    for each i in 1..n { ah_pointer_move(ah_screen_x(xs[i]), ah_screen_y(ys[i])) }
+    ah_pointer_button(lx, ly, button, false)
+    ah_frame()
+}
+
+-- The active sprite's pixel on its first layer and frame.
+task ah_pixel(x: int, y: int) -> int {
+    give back sprite_pixel(doc_sprite(ed_document(app_ed)), 1, 0, x, y)
+}
+
+task ah_history_len() -> int {
+    give back doc_history_len(ed_document(app_ed))
+}
+
+-- The undo step names joined by " | ", oldest first.
+task ah_history() -> word {
+    pilot d = ed_document(app_ed)
+    pilot mut out = ""
+    for each i in 0..doc_history_len(d) {
+        if i > 0 { out = out + " | " }
+        out = out + doc_history_name(d, i)
+    }
+    give back out
+}

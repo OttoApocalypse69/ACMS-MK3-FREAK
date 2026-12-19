@@ -1,0 +1,262 @@
+-- app.rs tests, first batch: the whole app driven through acms::appharness (shortcuts, the
+-- canvas, dialogs, the clipboard), each one a Rust test of the same name.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::input::{raw_key, raw_wheel, raw_copy, raw_cut, raw_paste, WHEEL_LINE, MOD_CTRL, MOD_SHIFT, MOD_COMMAND, KEY_A, KEY_B, KEY_D, KEY_E, KEY_I, KEY_M, KEY_N, KEY_T, KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z, KEY_TAB, KEY_ESCAPE}
+use self::line::{line_points, pts_len, pts_x, pts_y}
+use self::heap::{hp_free}
+use self::editor::{ed_active_tool, ed_primary, ed_secondary, ed_set_primary, ed_is_interacting, ed_document, ed_document_count, ed_clipboard}
+use self::document::{doc_sprite}
+use self::sprite::{sprite_selection, sprite_width}
+use self::selection::{mask_is_none, mask_bounds}
+use self::appstate::{DLG_NONE, DLG_NEW_SPRITE, DLG_CONFIRM_DISCARD, view_zoom, st_has_unsaved_changes}
+use self::app::{app_ed, app_flags, app_canvas, app_file_new}
+use self::appharness::{ah_new, ah_with_sprite, ah_frame, ah_press, ah_pointer_move, ah_pointer_button, ah_screen_x, ah_screen_y, ah_drag_pixels, ah_pixel, ah_history, ah_history_len}
+
+pilot CTRL = 10
+pilot BLACK = 0x000000FF
+pilot WHITE = 0xFFFFFFFF
+pilot TRANSPARENT = 0
+
+task a_shortcut_runs_its_command() -> void {
+    ah_new()
+    ah_press(CTRL + MOD_SHIFT, KEY_T)
+    test_assert_int("Ctrl+Shift+T: light theme", app_flags.theme, 1)
+}
+
+task dragging_on_the_canvas_draws_one_undoable_stroke() -> void {
+    ah_with_sprite()
+    ah_drag_pixels(0, [2, 6, 10], [2, 2, 2])
+    for each x in 2..11 { test_assert_int("stroke at x = {x}", ah_pixel(x, 2), BLACK) }
+    test_assert_int("past the end", ah_pixel(11, 2), TRANSPARENT)
+    test_assert_int("below", ah_pixel(6, 3), TRANSPARENT)
+    test_assert_word("one step", ah_history(), "Pencil")
+    test_assert("unsaved", st_has_unsaved_changes(app_flags))
+    ah_press(CTRL, KEY_Z)
+    test_assert_int("undone", ah_pixel(6, 2), TRANSPARENT)
+    ah_press(CTRL, KEY_Y)
+    test_assert_int("redone", ah_pixel(6, 2), BLACK)
+    ah_press(CTRL, KEY_Z)
+    ah_press(CTRL + MOD_SHIFT, KEY_Z)
+    test_assert_int("redone with Ctrl+Shift+Z", ah_pixel(6, 2), BLACK)
+}
+
+task a_fast_stroke_across_the_canvas_leaves_no_gaps() -> void {
+    ah_with_sprite()
+    ah_drag_pixels(0, [1, 14, 3], [1, 9, 14])
+    pilot xs = [1, 14, 3]
+    pilot ys = [1, 9, 14]
+    for each s in 0..2 {
+        pilot pts = line_points(xs[s], ys[s], xs[s + 1], ys[s + 1])
+        for each i in 0..pts_len(pts) {
+            pilot x = pts_x(pts, i)
+            pilot y = pts_y(pts, i)
+            test_assert_int("gap at {x}, {y}", ah_pixel(x, y), BLACK)
+        }
+        hp_free(pts)
+    }
+    test_assert_word("fast stroke: one step", ah_history(), "Pencil")
+}
+
+task the_right_button_draws_with_the_secondary_colour() -> void {
+    ah_with_sprite()
+    ah_drag_pixels(1, [4, 4], [4, 8])
+    test_assert_int("secondary colour", ah_pixel(4, 6), WHITE)
+}
+
+task tool_shortcuts_switch_between_pencil_eraser_and_eyedropper() -> void {
+    ah_with_sprite()
+    ah_drag_pixels(0, [2, 10], [2, 2])
+    ah_press(0, KEY_E)
+    ah_drag_pixels(0, [5, 7], [2, 2])
+    test_assert_int("eraser leaves x 4", ah_pixel(4, 2), BLACK)
+    test_assert_int("eraser clears x 6", ah_pixel(6, 2), TRANSPARENT)
+    test_assert_word("pencil then eraser", ah_history(), "Pencil | Eraser")
+    -- Pick black into the secondary colour, then swap it into primary.
+    ed_set_primary(app_ed, 0x010203FF)
+    ah_press(0, KEY_I)
+    ah_drag_pixels(1, [3], [2])
+    test_assert_int("picked into secondary", ed_secondary(app_ed), BLACK)
+    ah_press(0, KEY_X)
+    test_assert_int("swapped primary", ed_primary(app_ed), BLACK)
+    test_assert_int("swapped secondary", ed_secondary(app_ed), 0x010203FF)
+    ah_press(0, KEY_B)
+    test_assert_word("B: pencil", ed_active_tool(app_ed), "pencil")
+}
+
+task escape_abandons_the_stroke_being_drawn() -> void {
+    ah_with_sprite()
+    pilot fx = ah_screen_x(2)
+    pilot fy = ah_screen_y(2)
+    pilot tx = ah_screen_x(9)
+    ah_pointer_move(fx, fy)
+    ah_pointer_button(fx, fy, 0, true)
+    ah_pointer_move(tx, fy)
+    test_assert("drawing", ed_is_interacting(app_ed))
+    ah_press(0, KEY_ESCAPE)
+    test_assert("Escape stops it", not ed_is_interacting(app_ed))
+    ah_pointer_button(tx, fy, 0, false)
+    test_assert_int("nothing drawn", ah_pixel(5, 2), TRANSPARENT)
+    test_assert_int("no step", ah_history_len(), 0)
+}
+
+task the_wheel_zooms_around_the_pointer() -> void {
+    ah_with_sprite()
+    pilot before = view_zoom(app_flags)
+    pilot ux = ah_screen_x(12)
+    pilot uy = ah_screen_y(3)
+    ah_pointer_move(ux, uy)
+    raw_wheel(WHEEL_LINE, 0.0, 1.0, 0)
+    ah_frame()
+    ah_frame()
+    test_assert("zoomed in", view_zoom(app_flags) > before)
+    -- The pixel that was under the pointer still is.
+    pilot dx = ah_screen_x(12) - ux
+    pilot dy = ah_screen_y(3) - uy
+    pilot half = view_zoom(app_flags) / 2.0 + 1.0
+    test_assert("still under the pointer", dx * dx + dy * dy <= half * half)
+    raw_wheel(WHEEL_LINE, 0.0, -1.0, 0)
+    ah_frame()
+    raw_wheel(WHEEL_LINE, 0.0, -1.0, 0)
+    ah_frame()
+    test_assert("zoomed out", view_zoom(app_flags) < before)
+}
+
+task dragging_with_the_middle_button_pans() -> void {
+    ah_with_sprite()
+    pilot sx = ah_screen_x(8)
+    pilot sy = ah_screen_y(8)
+    pilot cx = ah_screen_x(0)
+    pilot cy = ah_screen_y(0)
+    ah_pointer_move(sx, sy)
+    ah_pointer_button(sx, sy, 2, true)
+    for each step in 1..5 { ah_pointer_move(sx + 15.0 * step.to_num(), sy + 10.0 * step.to_num()) }
+    ah_pointer_button(sx + 60.0, sy + 40.0, 2, false)
+    ah_frame()
+    -- The drag only counts once the pointer has clearly moved: a little is lost at the start.
+    pilot mx = ah_screen_x(0) - cx
+    pilot my = ah_screen_y(0) - cy
+    say "panned by {mx}, {my}"
+    test_assert("panned x", mx >= 40.0 and mx <= 60.0)
+    test_assert("panned y", my >= 25.0 and my <= 40.0)
+    test_assert_int("panning is not drawing", ah_history_len(), 0)
+}
+
+task a_dialog_blocks_shortcuts_and_clicks_on_the_canvas_until_it_is_closed() -> void {
+    ah_with_sprite()
+    ah_press(CTRL, KEY_N)
+    test_assert_int("New Sprite dialog", app_flags.dlg_kind, DLG_NEW_SPRITE)
+    ah_press(0, KEY_E)
+    test_assert_word("E blocked", ed_active_tool(app_ed), "pencil")
+    ah_drag_pixels(0, [1, 1], [1, 6])
+    test_assert_int("canvas blocked", ah_history_len(), 0)
+    test_assert("still open", app_flags.dlg_kind != DLG_NONE)
+    ah_press(0, KEY_ESCAPE)
+    test_assert_int("Escape closes it", app_flags.dlg_kind, DLG_NONE)
+    ah_press(0, KEY_E)
+    test_assert_word("E works again", ed_active_tool(app_ed), "eraser")
+}
+
+task the_status_bar_knows_what_is_under_the_pointer() -> void {
+    ah_with_sprite()
+    test_assert("no hover yet", not app_canvas.has_hover)
+    ah_drag_pixels(0, [2, 6], [2, 2])
+    ah_pointer_move(ah_screen_x(5), ah_screen_y(2))
+    ah_frame()
+    test_assert("hover", app_canvas.has_hover)
+    test_assert_int("hover x", app_canvas.hover_x, 5)
+    test_assert_int("hover y", app_canvas.hover_y, 2)
+    test_assert_int("hover colour", app_canvas.hover_color, BLACK)
+    ah_pointer_move(ah_screen_x(5), ah_screen_y(9))
+    ah_frame()
+    test_assert_int("hover y 9", app_canvas.hover_y, 9)
+    test_assert_int("hover transparent", app_canvas.hover_color, TRANSPARENT)
+}
+
+task clipboard_shortcuts_arrive_the_way_the_window_sends_them() -> void {
+    ah_with_sprite()
+    ah_drag_pixels(0, [2, 6], [2, 2])
+    -- Ctrl+C and Ctrl+X come as events of their own, not as key presses.
+    raw_copy()
+    ah_frame()
+    test_assert("copied", ed_clipboard(app_ed).image.px != 0)
+    raw_cut()
+    ah_frame()
+    test_assert_int("cut", ah_pixel(4, 2), TRANSPARENT)
+    -- Ctrl+V with pixels on the clipboard: only the release of V is seen.
+    raw_key(KEY_V, false, CTRL)
+    ah_frame()
+    test_assert_int("pasted", ah_pixel(4, 2), BLACK)
+    test_assert_word("pencil, cut, paste", ah_history(), "Pencil | Cut | Paste")
+    -- With text on the clipboard a paste event comes first; it must not paste twice.
+    raw_cut()
+    ah_frame()
+    raw_paste("hello")
+    ah_frame()
+    test_assert_int("one paste", ah_history_len(), 5)
+    raw_cut()
+    ah_frame()
+    raw_key(KEY_V, false, CTRL)
+    ah_frame()
+    test_assert_int("release after a paste event is no paste", ah_history_len(), 6)
+    test_assert_int("still cut", ah_pixel(4, 2), TRANSPARENT)
+    -- V released after Ctrl is not a paste.
+    raw_key(KEY_V, false, 0)
+    ah_frame()
+    test_assert_int("plain V release", ah_history_len(), 6)
+}
+
+task selection_bounds() -> word {
+    pilot m = sprite_selection(doc_sprite(ed_document(app_ed)))
+    if mask_is_none(m) { give back "none" }
+    pilot r = mask_bounds(m)
+    give back "{r.x},{r.y} {r.w}x{r.h}"
+}
+
+task dragging_with_a_selection_tool_selects_and_shift_adds() -> void {
+    ah_with_sprite()
+    ah_press(0, KEY_M)
+    ah_drag_pixels(0, [2, 5], [2, 4])
+    test_assert_word("selected", selection_bounds(), "2,2 4x3")
+    -- The pencil now only draws inside it.
+    ah_press(0, KEY_B)
+    ah_drag_pixels(0, [0, 12], [3, 3])
+    test_assert_int("outside left", ah_pixel(1, 3), TRANSPARENT)
+    test_assert_int("inside", ah_pixel(3, 3), BLACK)
+    test_assert_int("outside right", ah_pixel(8, 3), TRANSPARENT)
+    ah_press(CTRL, KEY_D)
+    test_assert_word("deselected", selection_bounds(), "none")
+    ah_press(CTRL, KEY_A)
+    test_assert_word("all", selection_bounds(), "0,0 16x16")
+}
+
+task sprite_tabs_switch_and_close() -> void {
+    ah_with_sprite()
+    ah_drag_pixels(0, [2, 6], [2, 2])
+    app_file_new(8, 8)
+    ah_frame()
+    ah_frame()
+    test_assert_int("two sprites", ed_document_count(app_ed), 2)
+    test_assert_int("the new one is active", sprite_width(doc_sprite(ed_document(app_ed))), 8)
+    ah_press(CTRL, KEY_TAB)
+    test_assert_int("back on the first", ah_pixel(4, 2), BLACK)
+    ah_drag_pixels(0, [2, 6], [9, 9])
+    test_assert_int("drawn after switching", ah_pixel(4, 9), BLACK)
+    ah_press(CTRL, KEY_W)
+    test_assert_int("closing asks", app_flags.dlg_kind, DLG_CONFIRM_DISCARD)
+}
+
+task main() {
+    a_shortcut_runs_its_command()
+    dragging_on_the_canvas_draws_one_undoable_stroke()
+    a_fast_stroke_across_the_canvas_leaves_no_gaps()
+    the_right_button_draws_with_the_secondary_colour()
+    tool_shortcuts_switch_between_pencil_eraser_and_eyedropper()
+    escape_abandons_the_stroke_being_drawn()
+    the_wheel_zooms_around_the_pointer()
+    dragging_with_the_middle_button_pans()
+    a_dialog_blocks_shortcuts_and_clicks_on_the_canvas_until_it_is_closed()
+    the_status_bar_knows_what_is_under_the_pointer()
+    clipboard_shortcuts_arrive_the_way_the_window_sends_them()
+    dragging_with_a_selection_tool_selects_and_shift_adds()
+    sprite_tabs_switch_and_close()
+}
