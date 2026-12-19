@@ -36,6 +36,8 @@ pilot EV_FOCUS = 8
 pilot EV_COPY = 9
 pilot EV_CUT = 10
 pilot EV_PASTE = 11
+-- ViewportEvent::Close: the window was asked to close (its close button).
+pilot EV_CLOSE = 12
 
 -- MouseWheelUnit.
 pilot WHEEL_POINT = 0
@@ -47,7 +49,7 @@ pilot WHEEL_PAGE = 2
 -- word (text events).
 --   EV_MOVED x y | EV_BUTTON x y button pressed(0/1) mods | EV_WHEEL unit dx dy mods
 --   EV_KEY key pressed mods | EV_TEXT (word) | EV_MODS mods | EV_FOCUS focused(0/1)
---   EV_COPY | EV_CUT | EV_PASTE (word: the clipboard's text)
+--   EV_COPY | EV_CUT | EV_PASTE (word: the clipboard's text) | EV_CLOSE
 
 pilot mut rq_kind: List<int> = []
 pilot mut rq_a: List<num> = []
@@ -105,6 +107,11 @@ task raw_cut() -> void {
 -- Event::Paste: Ctrl+V with the clipboard's text.
 task raw_paste(text: word) -> void {
     rq_push(EV_PASTE, 0.0, 0.0, 0.0, 0.0, text)
+}
+
+-- The window's close button (ViewportEvent::Close).
+task raw_close() -> void {
+    rq_push(EV_CLOSE, 0.0, 0.0, 0.0, 0.0, "")
 }
 
 task raw_modifiers(mods: int) -> void {
@@ -714,6 +721,19 @@ task input_push_key(key: int, pressed: bool, mods: int) -> void {
     ie_d.push(0.0)
     ie_text.push("")
 }
+
+-- ViewportInfo::close_requested: the window was asked to close this pass.
+task close_requested() -> bool {
+    for each i in 0..ie_kind.length() {
+        if ie_kind[i] == EV_CLOSE { give back true }
+    }
+    give back false
+}
+
+-- The viewport commands of a frame: ViewportCommand::Close and CancelClose. The window
+-- reads them after the frame; whoever runs the frame sets them back to false before it.
+pilot mut out_close = false
+pilot mut out_cancel_close = false
 
 -- PlatformOutput's OutputCommand::CopyText (ctx.copy_text): out_has_copy and the text, for
 -- the window to put on the system clipboard. It stays until the window takes it (sets

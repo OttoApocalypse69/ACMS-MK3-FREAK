@@ -6,7 +6,7 @@
 --     if gw_open(1280, 800, "ACMS") { ...draw with acms::gl...; gw_swap() }
 --     gw_close()
 use std::ffi
-use self::input::{raw_pointer_moved, raw_pointer_button, raw_pointer_gone, raw_wheel, raw_key, raw_text, raw_modifiers, raw_focused, key_from_name, WHEEL_LINE, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_COMMAND, KEY_ARROW_DOWN, KEY_ARROW_LEFT, KEY_ARROW_RIGHT, KEY_ARROW_UP, KEY_ESCAPE, KEY_TAB, KEY_BACKSPACE, KEY_ENTER, KEY_INSERT, KEY_DELETE, KEY_HOME, KEY_END, KEY_PAGE_UP, KEY_PAGE_DOWN, KEY_SPACE, KEY_COLON, KEY_COMMA, KEY_MINUS, KEY_PERIOD, KEY_PLUS, KEY_EQUALS, KEY_SEMICOLON, KEY_OPEN_BRACKET, KEY_CLOSE_BRACKET, KEY_OPEN_CURLY_BRACKET, KEY_CLOSE_CURLY_BRACKET, KEY_BACKTICK, KEY_BACKSLASH, KEY_SLASH, KEY_PIPE, KEY_QUESTIONMARK, KEY_EXCLAMATIONMARK, KEY_QUOTE, KEY_NUM0, KEY_A, KEY_F1}
+use self::input::{raw_close, raw_pointer_moved, raw_pointer_button, raw_pointer_gone, raw_wheel, raw_key, raw_text, raw_modifiers, raw_focused, key_from_name, WHEEL_LINE, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_COMMAND, KEY_ARROW_DOWN, KEY_ARROW_LEFT, KEY_ARROW_RIGHT, KEY_ARROW_UP, KEY_ESCAPE, KEY_TAB, KEY_BACKSPACE, KEY_ENTER, KEY_INSERT, KEY_DELETE, KEY_HOME, KEY_END, KEY_PAGE_UP, KEY_PAGE_DOWN, KEY_SPACE, KEY_COLON, KEY_COMMA, KEY_MINUS, KEY_PERIOD, KEY_PLUS, KEY_EQUALS, KEY_SEMICOLON, KEY_OPEN_BRACKET, KEY_CLOSE_BRACKET, KEY_OPEN_CURLY_BRACKET, KEY_CLOSE_CURLY_BRACKET, KEY_BACKTICK, KEY_BACKSLASH, KEY_SLASH, KEY_PIPE, KEY_QUESTIONMARK, KEY_EXCLAMATIONMARK, KEY_QUOTE, KEY_NUM0, KEY_A, KEY_F1}
 
 extern [C, load="libX11.so.6", if target_os = "linux"] {
     task XOpenDisplay(name: *const c_char) -> *mut c_void
@@ -59,8 +59,10 @@ pilot mut gw_map = 0
 pilot mut gw_w = 0
 pilot mut gw_h = 0
 pilot mut gw_delete_atom = 0
--- The window manager asked to close the window.
+-- The window manager asked to close the window: gw_closed once the app let it close.
 pilot mut gw_closed = false
+-- The close button was pressed since the last gw_poll (the app sees EV_CLOSE).
+pilot mut gw_close_asked = false
 -- Modifiers as acms::input bits, as of the last event.
 pilot mut gw_mods = 0
 -- Why gw_open failed.
@@ -192,9 +194,11 @@ task x_key(sym: int) -> int {
 }
 
 -- Turns every pending X event into raw input events (positions in points = pixels here).
--- gw_w / gw_h follow resizes; gw_closed is set when the window is asked to close.
+-- gw_w / gw_h follow resizes; a press of the close button sets gw_close_asked and sends
+-- EV_CLOSE, and the window closes after the frame unless the app cancels it.
 task gw_poll() -> void {
     if gw_dpy == 0 { give back }
+    gw_close_asked = false
     -- XEvent is a 192-byte union; the fields read below are at their x86_64 offsets.
     pilot ev = ffi::alloc(192)
     pilot buf = ffi::alloc(32)
@@ -256,7 +260,10 @@ task gw_poll() -> void {
         }
         if kind == X_CLIENT_MESSAGE {
             -- XClientMessageEvent: data.l[0] at 56.
-            if ffi::read_i64(ev + 56) == gw_delete_atom { gw_closed = true }
+            if ffi::read_i64(ev + 56) == gw_delete_atom {
+                gw_close_asked = true
+                raw_close()
+            }
         }
     }
     ffi::free(sym)

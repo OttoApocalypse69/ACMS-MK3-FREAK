@@ -32,10 +32,10 @@ use self::keymap::{km_triggered, km_command, km_args, km_defaults, km_apply_user
 use self::settings::{settings_paths_user, settings_paths_in_dir, settings_load, settings_apply_pending, settings_save_session, settings_write_text}
 use self::iofile::{io_read_file, io_status, io_message}
 use self::text_edit::{text_edit_focused}
-use self::input::{ie_kind, ie_a, ie_b, ie_c, EV_KEY, EV_CUT, EV_COPY, EV_PASTE, KEY_X, KEY_C, KEY_V, MOD_COMMAND, input_push_key}
+use self::input::{ie_kind, ie_a, ie_b, ie_c, EV_KEY, EV_CUT, EV_COPY, EV_PASTE, KEY_X, KEY_C, KEY_V, MOD_COMMAND, input_push_key, close_requested, out_close, out_cancel_close}
 use self::layouts::{P_CANVAS, P_TOOLS, P_TOOL_OPTIONS, P_COLOUR, P_PALETTE, P_LAYERS, P_TIMELINE, P_TILESET, P_HISTORY, P_PREVIEW, P_SCRIPT_CONSOLE, P_LOG, layout_default}
 use self::dock::{dock_tab_info, dock_tab_body_override, acms_dock_style, dock_begin, dock_next, dock_tab, dock_tab_ui, dock_leaf_end, dock_end}
-use self::appstate::{AppState, DLG_NONE, KC_BIND, KC_UNBIND, KC_CLEAR, KC_RESET, kc_kind, kc_command, kc_keys, kc_clear, log_push, app_state_new, st_open_document, st_document_title, st_title_of}
+use self::appstate::{AppState, DLG_NONE, KC_BIND, KC_UNBIND, KC_CLEAR, KC_RESET, kc_kind, kc_command, kc_keys, kc_clear, log_push, app_state_new, st_any_unsaved_changes, st_open_document, st_document_title, st_title_of}
 use self::commands::{commands_new, cmd_run, cmd_run0}
 use self::command::{params_new, params_with_int, params_free}
 use self::editor::{ed_document_id_at}
@@ -54,8 +54,12 @@ pilot mut app_flags = app_state_new()
 pilot mut app_timeline = timeline_ui_new()
 pilot mut app_canvas = canvas_view_new()
 pilot mut app_layers = layers_ui_new()
+-- AcmsApp::closing: the window has been told to close, so a close request is no longer
+-- questioned.
+pilot mut app_closing = false
 
 task app_init() -> void {
+    app_closing = false
     app_theme = THEME_DARK
     app_colour = colour_ui_new()
     app_flags = app_state_new()
@@ -232,6 +236,8 @@ task app_frame(time: num) -> void {
 -- AcmsApp::frame for a window of w x h points: a pass, and another (same time, no new
 -- events) when the pass asked to be discarded (Context::run).
 task app_frame_at(w: num, h: num, time: num) -> void {
+    out_close = false
+    out_cancel_close = false
     app_pass_at(w, h, time)
     while ctx_another_pass() { app_pass_at(w, h, time) }
 }
@@ -270,6 +276,11 @@ task app_pass_at(w: num, h: num, time: num) -> void {
     pilot style = theme_style(app_theme)
     fn_begin_pass(style_text_transfer(style))
     pilot root = ui_new_root(id_word("root"), style)
+    -- Closing the window is quitting, which asks before unsaved changes are lost.
+    if close_requested() and not app_closing and st_any_unsaved_changes(app_flags) {
+        out_cancel_close = true
+        cmd_run0(app_reg, app_flags, "app.quit")
+    }
     -- A dialog is modal: shortcuts wait until it is closed.
     if app_flags.dlg_kind == DLG_NONE {
         if not text_edit_focused() { adapt_clipboard_keys() }
@@ -314,5 +325,10 @@ task app_pass_at(w: num, h: num, time: num) -> void {
     dialogs_show(root, app_reg, app_flags)
     -- A new theme (Preferences, View > Toggle Theme) shows from the next pass.
     app_theme = app_flags.theme
+    if app_flags.quit_requested {
+        app_flags.quit_requested = false
+        app_closing = true
+        out_close = true
+    }
     ctx_end_pass()
 }
