@@ -16,7 +16,7 @@ use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fround, gamma_multiply}
 use self::emath::{ERect, ALIGN_MIN, ALIGN_CENTER, ALIGN_MAX, rect, rect_from_min_size, rect_nothing, rect_copy, width, height, midpoint, rect_from_center_size, expand, expand2, shrink, translate, intersects, contains, union, intersect, extend_with_x, extend_with_y, is_negative, round_ui, rect_round_ui, align_size_within_rect, emax, emin, inf, is_nan, at_least, at_most}
 use self::style::{Style, WV, style_clone, style_egui_default, TS_BODY, TS_BUTTON, WRAP_EXTEND, WRAP_WRAP, WRAP_TRUNCATE, ts_size, ts_family, text_color, PLACEHOLDER, TRANSPARENT}
 use self::input::{pe_kind, pe_clicks, PE_RELEASED, ps_has_interact, ps_interact_x, ps_interact_y, ps_any_down, ps_any_click, ps_button_clicked_n, key_pressed, is_focused, KEY_SPACE, KEY_ENTER}
-use self::context::{widget_focus, allows_interaction, has_focus, surrender_focus, id_new, id_with, id_with_word, layer, layer_background, en_add, en_set, wr_insert, screen_rect, in_ppp, in_has_pointer, in_px, in_py, in_down, rect_contains_pointer, id_in, sn_contains, sn_hovered, sn_has_long_touched, sn_long_touched, sn_has_dragged, sn_dragged, sn_has_drag_started, sn_drag_started, sn_has_drag_stopped, sn_drag_stopped, sn_has_clicked, sn_clicked, it_has_click, it_click, it_has_drag, it_drag, wr_find, pw_find, wr_x0, wr_y0, wr_x1, wr_y1, wr_ix0, wr_iy0, wr_ix1, wr_iy1, wr_sense, wr_layer, wr_enabled, pw_x0, pw_y0, pw_x1, pw_y1, pw_ix0, pw_iy0, pw_ix1, pw_iy1, pw_sense, pw_layer, pw_enabled, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG}
+use self::context::{stg_has, stg_min, stg_max, stg_align, widget_focus, allows_interaction, has_focus, surrender_focus, id_new, id_with, id_with_word, layer, layer_background, en_add, en_set, wr_insert, screen_rect, in_ppp, in_has_pointer, in_px, in_py, in_down, rect_contains_pointer, id_in, sn_contains, sn_hovered, sn_has_long_touched, sn_long_touched, sn_has_dragged, sn_dragged, sn_has_drag_started, sn_drag_started, sn_has_drag_stopped, sn_drag_stopped, sn_has_clicked, sn_clicked, it_has_click, it_click, it_has_drag, it_drag, wr_find, pw_find, wr_x0, wr_y0, wr_x1, wr_y1, wr_ix0, wr_iy0, wr_ix1, wr_iy1, wr_sense, wr_layer, wr_enabled, pw_x0, pw_y0, pw_x1, pw_y1, pw_ix0, pw_iy0, pw_ix1, pw_iy1, pw_sense, pw_layer, pw_enabled, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG}
 use self::mesh::{sm_vertex, sm_index, sm_vertex_count, sm_index_count}
 use self::shapes::{sh_d, sh_begin, sh_num, sh_int, sh_end, sh_rect, sh_seg, sh_circle, SH_TEXT, SH_PATH, SH_MESH, SK_INSIDE, SK_MIDDLE, SK_OUTSIDE}
 use self::text::{gl_rows, gl_row, rw_get, gl_get, R_X, R_Y, R_MB, R_GVR0, R_GVR1, R_MV0, R_MNV, R_MI0, R_MNI, L_RECT, L_ISX, L_ISY}
@@ -1554,4 +1554,16 @@ task ui_allocate_rect(u: Ui, r0: ERect, sense: int) -> Response {
     pilot r = rect_round_ui(r0)
     pilot id = ui_advance_cursor_after_rect(u, r)
     give back ui_interact(u, r, id, sense)
+}
+
+-- Response::scroll_to_me(align): align -1 for None, else 0 (min), 0.5 (centre) or 1 (max).
+task response_scroll_to_me(r: Response, align: num) -> void {
+    stg_has[0] = true
+    stg_min[0] = r.rect.x0
+    stg_max[0] = r.rect.x1
+    stg_align[0] = align
+    stg_has[1] = true
+    stg_min[1] = r.rect.y0
+    stg_max[1] = r.rect.y1
+    stg_align[1] = align
 }

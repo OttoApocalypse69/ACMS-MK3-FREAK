@@ -5,12 +5,13 @@
 --     scroll_end(ui, sp)
 --
 -- `sp.inner` is the Ui inside the content-margin frame (what egui hands the closure).
+-- Scroll-to requests (response_scroll_to_me) move the offset with egui's animation.
 -- Not ported yet: drag-to-scroll (egui only enables it on touch screens by default) and
--- scroll-to requests with their animations (Ui::scroll_to_*).
-use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fceil, round_to_pixels, gamma_multiply}
+-- Ui::scroll_with_delta.
+use self::fmath::{fabs, f32r, fadd, fsub, fmul, fdiv, fceil, round_to_pixels, gamma_multiply}
 use self::emath::{ERect, rect, rect_from_min_size, width, height, intersect, contains, is_positive, emin, emax, remap_clamp, lerp, round_ui}
 use self::style::{Style, WV, TRANSPARENT, style_wv, WS_INACTIVE, WS_HOVERED, WS_ACTIVE}
-use self::context::{id_with, id_with_word, mem_find, mem_get_or_insert, md_d, in_has_pointer, in_px, in_py, in_ppp, in_scroll_x, in_scroll_y, in_clear_scroll, rect_contains_pointer, sn_has_dragged, animate_bool_eased, EASE_CUBIC_OUT, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, SENSE_FOCUSABLE}
+use self::context::{stg_has, stg_min, stg_max, stg_align, in_time, in_stable_dt, id_with, id_with_word, mem_find, mem_get_or_insert, md_d, in_has_pointer, in_px, in_py, in_ppp, in_scroll_x, in_scroll_y, in_clear_scroll, rect_contains_pointer, sn_has_dragged, animate_bool_eased, EASE_CUBIC_OUT, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, SENSE_FOCUSABLE}
 use self::shapes::{sh_d, sh_begin, sh_int, sh_end, SH_MESH}
 use self::mesh::{TEX_FONT, sm_vertex, sm_index, sm_vertex_count, sm_index_count}
 use self::ui::{Ui, Painter, Response, UK_SCROLL_AREA, ui_child, ui_end, ui_stk_set, ub_new, ub_max_rect, ub_kind, ui_available_rect_before_wrap, ui_set_clip_rect, ui_clip, ui_layer, ui_interact, ui_is_rect_visible, ui_advance_cursor_after_rect, ui_make_persistent_id, ui_bg_color, painter_rect_at, painter_skip, pc, global_style}
@@ -47,11 +48,13 @@ shape ScrollArea {
     margin_y: num
     stick_x: bool
     stick_y: bool
+    -- Whether scroll_to_* requests move there with an animation.
+    animated: bool
 }
 
 task scroll_new(h: bool, v: bool) -> ScrollArea {
     pilot big = 1.0 / 0.0
-    give back ScrollArea { h_enabled: h, v_enabled: v, shrink_x: true, shrink_y: true, max_w: big, max_h: big, min_scrolled_w: 64.0, min_scrolled_h: 64.0, visibility: SBV_WHEN_NEEDED, has_id_salt: false, id_salt: 0, has_offset_x: false, offset_x: 0.0, has_offset_y: false, offset_y: 0.0, source_bar: true, source_wheel: true, wheel_mul_x: 1.0, wheel_mul_y: 1.0, has_margin: false, margin_x: 0.0, margin_y: 0.0, stick_x: false, stick_y: false }
+    give back ScrollArea { h_enabled: h, v_enabled: v, shrink_x: true, shrink_y: true, max_w: big, max_h: big, min_scrolled_w: 64.0, min_scrolled_h: 64.0, visibility: SBV_WHEN_NEEDED, has_id_salt: false, id_salt: 0, has_offset_x: false, offset_x: 0.0, has_offset_y: false, offset_y: 0.0, source_bar: true, source_wheel: true, wheel_mul_x: 1.0, wheel_mul_y: 1.0, has_margin: false, margin_x: 0.0, margin_y: 0.0, stick_x: false, stick_y: false, animated: true }
 }
 
 task scroll_vertical() -> ScrollArea {
@@ -111,8 +114,14 @@ task scroll_content_margin(sa: ScrollArea, x: num, y: num) -> ScrollArea {
     give back sa
 }
 
--- scroll_area::State, kept in memory as 21 nums (see st_load / st_store).
-pilot ST_LEN = 21
+-- scroll_area::State, kept in memory as 29 nums (see st_load / st_store).
+pilot ST_LEN = 29
+
+-- style::ScrollAnimation::default(), the global style's scroll_animation (ACMS keeps it):
+-- points per second and the shortest and longest time a scroll-to takes.
+pilot SCROLL_PPS = 1000.0
+pilot SCROLL_MIN_S = 0.1
+pilot SCROLL_MAX_S = 0.3
 
 shape ScrollPrep {
     sa: ScrollArea
@@ -144,6 +153,24 @@ shape ScrollPrep {
     stuck_y: bool
     has_ir: bool
     ir: ERect
+    -- State::offset_target (ScrollingToTarget) per axis: time span and offset.
+    tg_has_x: bool
+    tg_off_x: num
+    tg_t0_x: num
+    tg_t1_x: num
+    tg_has_y: bool
+    tg_off_y: num
+    tg_t0_y: num
+    tg_t1_y: num
+    -- The scroll targets meant for scroll areas around this one (saved_scroll_target).
+    sv_has_x: bool
+    sv_min_x: num
+    sv_max_x: num
+    sv_align_x: num
+    sv_has_y: bool
+    sv_min_y: num
+    sv_max_y: num
+    sv_align_y: num
 }
 
 task b2n(b: bool) -> num {
@@ -173,6 +200,14 @@ task st_load(sp: ScrollPrep) -> void {
     sp.ir = rect(md_d[at + 15], md_d[at + 16], md_d[at + 17], md_d[at + 18])
     sp.has_start_x = md_d[at + 19] != 0.0
     sp.has_start_y = md_d[at + 20] != 0.0
+    sp.tg_has_x = md_d[at + 21] != 0.0
+    sp.tg_off_x = md_d[at + 22]
+    sp.tg_t0_x = md_d[at + 23]
+    sp.tg_t1_x = md_d[at + 24]
+    sp.tg_has_y = md_d[at + 25] != 0.0
+    sp.tg_off_y = md_d[at + 26]
+    sp.tg_t0_y = md_d[at + 27]
+    sp.tg_t1_y = md_d[at + 28]
 }
 
 task st_store(sp: ScrollPrep) -> void {
@@ -198,6 +233,14 @@ task st_store(sp: ScrollPrep) -> void {
     md_d[at + 18] = sp.ir.y1
     md_d[at + 19] = b2n(sp.has_start_x)
     md_d[at + 20] = b2n(sp.has_start_y)
+    md_d[at + 21] = b2n(sp.tg_has_x)
+    md_d[at + 22] = sp.tg_off_x
+    md_d[at + 23] = sp.tg_t0_x
+    md_d[at + 24] = sp.tg_t1_x
+    md_d[at + 25] = b2n(sp.tg_has_y)
+    md_d[at + 26] = sp.tg_off_y
+    md_d[at + 27] = sp.tg_t0_y
+    md_d[at + 28] = sp.tg_t1_y
 }
 
 -- Context::animate_bool_responsive.
@@ -244,7 +287,7 @@ task scroll_begin(u: Ui, sa: ScrollArea) -> ScrollPrep {
     pilot id = ui_make_persistent_id(u, salt)
     pilot avail = ui_available_rect_before_wrap(u)
     -- Placeholders for the fields set below.
-    pilot sp = ScrollPrep { sa: sa, id: id, content: u, frame: frame_begin_placeholder(u), inner: u, inner_rect: avail, show_fx: 0.0, show_fy: 0.0, bar_use_x: 0.0, bar_use_y: 0.0, off_x: 0.0, off_y: 0.0, show_x: false, show_y: false, large_x: false, large_y: false, inter_x: false, inter_y: false, vel_x: 0.0, vel_y: 0.0, has_start_x: false, start_x: 0.0, has_start_y: false, start_y: 0.0, stuck_x: true, stuck_y: true, has_ir: false, ir: avail }
+    pilot sp = ScrollPrep { sa: sa, id: id, content: u, frame: frame_begin_placeholder(u), inner: u, inner_rect: avail, show_fx: 0.0, show_fy: 0.0, bar_use_x: 0.0, bar_use_y: 0.0, off_x: 0.0, off_y: 0.0, show_x: false, show_y: false, large_x: false, large_y: false, inter_x: false, inter_y: false, vel_x: 0.0, vel_y: 0.0, has_start_x: false, start_x: 0.0, has_start_y: false, start_y: 0.0, stuck_x: true, stuck_y: true, has_ir: false, ir: avail, tg_has_x: false, tg_off_x: 0.0, tg_t0_x: 0.0, tg_t1_x: 0.0, tg_has_y: false, tg_off_y: 0.0, tg_t0_y: 0.0, tg_t1_y: 0.0, sv_has_x: false, sv_min_x: 0.0, sv_max_x: 0.0, sv_align_x: -1.0, sv_has_y: false, sv_min_y: 0.0, sv_max_y: 0.0, sv_align_y: -1.0 }
     st_load(sp)
     if sa.has_offset_x { sp.off_x = sa.offset_x }
     if sa.has_offset_y { sp.off_y = sa.offset_y }
@@ -310,7 +353,112 @@ task scroll_begin(u: Ui, sa: ScrollArea) -> ScrollPrep {
     f.in_b = my
     sp.frame = frame_begin(content, f)
     sp.inner = sp.frame.content
+    -- Scroll with an animation towards a target offset.
+    pilot dt = emin(in_stable_dt, 0.1)
+    if sp.tg_has_x {
+        sp.vel_x = 0.0
+        sp.off_x = towards(sp.off_x, sp.tg_off_x, sp.tg_t0_x, sp.tg_t1_x, dt)
+        sp.tg_has_x = sp.off_x != sp.tg_off_x
+    }
+    if sp.tg_has_y {
+        sp.vel_y = 0.0
+        sp.off_y = towards(sp.off_y, sp.tg_off_y, sp.tg_t0_y, sp.tg_t1_y, dt)
+        sp.tg_has_y = sp.off_y != sp.tg_off_y
+    }
+    -- Scroll targets set before this area began are for the areas around it.
+    sp.sv_has_x = stg_has[0]
+    sp.sv_min_x = stg_min[0]
+    sp.sv_max_x = stg_max[0]
+    sp.sv_align_x = stg_align[0]
+    sp.sv_has_y = stg_has[1]
+    sp.sv_min_y = stg_min[1]
+    sp.sv_max_y = stg_max[1]
+    sp.sv_align_y = stg_align[1]
+    stg_has[0] = false
+    stg_has[1] = false
     give back sp
+}
+
+-- One step of the scroll-to animation: the offset, the target once it is reached.
+task towards(off: num, target: num, t0: num, t1: num, dt: num) -> num {
+    if fabs(fsub(off, target)) < 1.0 { give back target }
+    pilot t = interpolation_factor(t0, t1, in_time, dt)
+    if t < 1.0 { give back lerp(off, target, t) }
+    give back target
+}
+
+-- emath::interpolation_factor with ease_in_ease_out.
+task interpolation_factor(t0: num, t1: num, now: num, dt: num) -> num {
+    pilot duration = f32r(t1 - t0)
+    pilot prev_t = ease_in_ease_out(fdiv(f32r(now - dt - t0), duration))
+    pilot end_t = ease_in_ease_out(fdiv(f32r(now - t0), duration))
+    if end_t < 1.0 { give back fdiv(fsub(end_t, prev_t), fsub(1.0, prev_t)) }
+    give back 1.0
+}
+
+task ease_in_ease_out(t0: num) -> num {
+    pilot t = emax(emin(t0, 1.0), 0.0)
+    pilot v = fsub(fmul(fmul(3.0, t), t), fmul(fmul(fmul(2.0, t), t), t))
+    give back emax(emin(v, 1.0), 0.0)
+}
+
+-- The change of offset a scroll target asks for along one axis (Prepared::end).
+task target_delta(sp: ScrollPrep, d: int) -> num {
+    pilot mut min = sp.content.min_rect.x0
+    pilot mut off = sp.off_x
+    pilot mut spacing = sp.content.style.item_x
+    pilot cl = ui_clip(sp.content)
+    pilot mut clip0 = cl.x0
+    pilot mut clip1 = cl.x1
+    if d == 1 {
+        min = sp.content.min_rect.y0
+        off = sp.off_y
+        spacing = sp.content.style.item_y
+        clip0 = cl.y0
+        clip1 = cl.y1
+    }
+    pilot start = stg_min[d]
+    pilot end = stg_max[d]
+    pilot align = stg_align[d]
+    if align >= 0.0 {
+        pilot visible_end = fadd(min, fsub(clip1, clip0))
+        pilot offset = fsub(lerp(start, end, align), lerp(min, visible_end, align))
+        pilot sp2 = fmul(spacing, fadd(-1.0, fmul(align, 2.0)))
+        give back fsub(fadd(offset, sp2), off)
+    }
+    if start < clip0 and end < clip1 { give back 0.0 - emin(fadd(fsub(clip0, start), spacing), fsub(fsub(clip1, end), spacing)) }
+    if end > clip1 and start > clip0 { give back emin(fadd(fsub(end, clip1), spacing), fsub(fsub(start, clip0), spacing)) }
+    give back 0.0
+}
+
+-- Starts (or retargets) the scroll to off + delta along axis d.
+task scroll_by(sp: ScrollPrep, d: int, delta: num) -> void {
+    if delta == 0.0 { give back }
+    if d == 0 {
+        pilot target = fadd(sp.off_x, delta)
+        if not sp.sa.animated {
+            sp.off_x = target
+        } else {
+            if not sp.tg_has_x {
+                sp.tg_t0_x = in_time
+                sp.tg_t1_x = in_time + emax(emin(fdiv(fabs(delta), SCROLL_PPS), SCROLL_MAX_S), SCROLL_MIN_S)
+            }
+            sp.tg_has_x = true
+            sp.tg_off_x = target
+        }
+    } else {
+        pilot target = fadd(sp.off_y, delta)
+        if not sp.sa.animated {
+            sp.off_y = target
+        } else {
+            if not sp.tg_has_y {
+                sp.tg_t0_y = in_time
+                sp.tg_t1_y = in_time + emax(emin(fdiv(fabs(delta), SCROLL_PPS), SCROLL_MAX_S), SCROLL_MIN_S)
+            }
+            sp.tg_has_y = true
+            sp.tg_off_y = target
+        }
+    }
 }
 
 -- The FramePrep slot before the real one exists (never shown: it paints nothing until
@@ -346,7 +494,28 @@ task scroll_end(u: Ui, sp: ScrollPrep) -> void {
     pilot s = u.style
     pilot content_w = width(sp.content.min_rect)
     pilot content_h = height(sp.content.min_rect)
-    -- No scroll-to requests or animations yet: delta is 0 on both axes.
+    -- Scroll-to requests from inside the area (both taken, so they reach no other area).
+    if stg_has[0] {
+        if sa.h_enabled { scroll_by(sp, 0, target_delta(sp, 0)) }
+        stg_has[0] = false
+    }
+    if stg_has[1] {
+        if sa.v_enabled { scroll_by(sp, 1, target_delta(sp, 1)) }
+        stg_has[1] = false
+    }
+    -- Give back the targets meant for scroll areas around this one.
+    if sp.sv_has_x {
+        stg_has[0] = true
+        stg_min[0] = sp.sv_min_x
+        stg_max[0] = sp.sv_max_x
+        stg_align[0] = sp.sv_align_x
+    }
+    if sp.sv_has_y {
+        stg_has[1] = true
+        stg_min[1] = sp.sv_min_y
+        stg_max[1] = sp.sv_max_y
+        stg_align[1] = sp.sv_align_y
+    }
     pilot mut iw = width(sp.inner_rect)
     pilot mut ih = height(sp.inner_rect)
     iw = shrunk_size(sa.h_enabled, sa.shrink_x, iw, content_w)

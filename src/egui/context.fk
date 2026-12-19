@@ -991,7 +991,17 @@ task wtt_set(id: int, r: ERect, count: int) -> void {
 }
 
 -- Context::begin_pass with the given input.
+-- PassState::scroll_target for x (0) and y (1): the range a ScrollArea should bring into
+-- view, and the align factor (Align::to_factor) or -1 for None (just enough to show it).
+-- Set by response_scroll_to_me (ui.fk), taken by the ScrollArea that contains it.
+pilot mut stg_has: List<bool> = [false, false]
+pilot mut stg_min: List<num> = [0.0, 0.0]
+pilot mut stg_max: List<num> = [0.0, 0.0]
+pilot mut stg_align: List<num> = [-1.0, -1.0]
+
 task ctx_begin_pass(w: num, h: num, time: num) -> void {
+    stg_has[0] = false
+    stg_has[1] = false
     if not ctx_ready {
         ctx_ready = true
         pw_id.clear()
