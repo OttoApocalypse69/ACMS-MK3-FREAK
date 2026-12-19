@@ -1,16 +1,18 @@
 -- app.rs tests, first batch: the whole app driven through acms::appharness (shortcuts, the
 -- canvas, dialogs, the clipboard), each one a Rust test of the same name.
 use std::test::{test_assert, test_assert_int, test_assert_word}
-use self::input::{raw_key, raw_wheel, raw_copy, raw_cut, raw_paste, WHEEL_LINE, MOD_CTRL, MOD_SHIFT, MOD_COMMAND, KEY_A, KEY_B, KEY_D, KEY_E, KEY_I, KEY_M, KEY_N, KEY_T, KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z, KEY_TAB, KEY_ESCAPE}
+use self::input::{raw_close, out_close, out_cancel_close, raw_text, KEY_G, KEY_J, KEY_K, KEY_P, KEY_Q, KEY_R, KEY_NUM3, KEY_ENTER, KEY_ARROW_DOWN, raw_key, raw_wheel, raw_copy, raw_cut, raw_paste, WHEEL_LINE, MOD_CTRL, MOD_SHIFT, MOD_COMMAND, KEY_A, KEY_B, KEY_D, KEY_E, KEY_I, KEY_M, KEY_N, KEY_T, KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z, KEY_TAB, KEY_ESCAPE}
 use self::line::{line_points, pts_len, pts_x, pts_y}
 use self::heap::{hp_free}
-use self::editor::{ed_active_tool, ed_primary, ed_secondary, ed_set_primary, ed_is_interacting, ed_document, ed_document_count, ed_clipboard}
+use self::editor::{ed_brush, ed_active_tool, ed_primary, ed_secondary, ed_set_primary, ed_is_interacting, ed_document, ed_document_count, ed_clipboard}
 use self::document::{doc_sprite}
 use self::sprite::{sprite_selection, sprite_width}
 use self::selection::{mask_is_none, mask_bounds}
-use self::appstate::{DLG_NONE, DLG_NEW_SPRITE, DLG_CONFIRM_DISCARD, view_zoom, st_has_unsaved_changes}
-use self::app::{app_ed, app_flags, app_canvas, app_file_new}
-use self::appharness::{ah_new, ah_with_sprite, ah_frame, ah_press, ah_pointer_move, ah_pointer_button, ah_screen_x, ah_screen_y, ah_drag_pixels, ah_pixel, ah_history, ah_history_len}
+use self::appstate::{FR_OPEN, log_len, log_at, DLG_NONE, DLG_NEW_SPRITE, DLG_CONFIRM_DISCARD, view_zoom, st_has_unsaved_changes}
+use self::commands::{cmd_run}
+use self::settings::{settings_write_text}
+use self::app::{app_reg, app_ed, app_flags, app_canvas, app_file_new}
+use self::appharness::{ah_new_with_files, ah_type_text, ah_new, ah_with_sprite, ah_frame, ah_press, ah_pointer_move, ah_pointer_button, ah_screen_x, ah_screen_y, ah_drag_pixels, ah_pixel, ah_history, ah_history_len}
 
 pilot CTRL = 10
 pilot BLACK = 0x000000FF
@@ -245,6 +247,131 @@ task sprite_tabs_switch_and_close() -> void {
     test_assert_int("closing asks", app_flags.dlg_kind, DLG_CONFIRM_DISCARD)
 }
 
+task last_log() -> word {
+    if log_len() == 0 { give back "" }
+    give back log_at(log_len() - 1)
+}
+
+-- A folder with a keymap.json holding text.
+task keymap_dir(name: word, text: word) -> word {
+    pilot dir = "/tmp/acms-app-test-" + name
+    settings_write_text(dir + "/keymap.json", text)
+    give back dir
+}
+
+task the_users_keymap_file_changes_which_keys_run_a_command() -> void {
+    pilot dir = keymap_dir("rebind", "{ \"bindings\": [ { \"keys\": \"Ctrl+J\", \"command\": \"view.toggle_grid\" }, { \"keys\": \"Ctrl+G\", \"command\": null }, { \"keys\": \"Ctrl+3\", \"command\": \"brush.set_size\", \"args\": { \"size\": 3 } } ] }")
+    ah_new_with_files(dir)
+    test_assert("grid shown", app_flags.show_grid)
+    ah_press(CTRL, KEY_G)
+    test_assert("Ctrl+G unbound", app_flags.show_grid)
+    ah_press(CTRL, KEY_J)
+    test_assert("Ctrl+J toggles the grid", not app_flags.show_grid)
+    ah_press(CTRL, KEY_NUM3)
+    test_assert_int("Ctrl+3 sets the brush size", ed_brush(app_ed).size, 3)
+}
+
+task a_binding_to_a_command_that_does_not_exist_is_reported() -> void {
+    pilot dir = keymap_dir("unknown", "{ \"bindings\": [ { \"keys\": \"Ctrl+J\", \"command\": \"debug.no_such_thing\" } ] }")
+    ah_new_with_files(dir)
+    test_assert_word("reported at start", last_log(), "Keymap: there is no command `debug.no_such_thing`")
+    ah_press(CTRL, KEY_J)
+    test_assert_word("reported when pressed", last_log(), "unknown command `debug.no_such_thing`")
+}
+
+task ctrl_shift_p_and_ctrl_k_open_the_palette() -> void {
+    ah_new()
+    test_assert("closed", not app_flags.palette_open)
+    ah_press(CTRL + MOD_SHIFT, KEY_P)
+    test_assert("Ctrl+Shift+P opens it", app_flags.palette_open)
+    ah_new()
+    ah_press(CTRL, KEY_K)
+    test_assert("Ctrl+K opens it", app_flags.palette_open)
+}
+
+task palette_search_then_enter_runs_the_command_and_closes() -> void {
+    ah_new()
+    ah_press(CTRL + MOD_SHIFT, KEY_P)
+    ah_type_text("pixel grid")
+    ah_press(0, KEY_ENTER)
+    test_assert("the grid toggled", not app_flags.show_grid)
+    test_assert("closed after running", not app_flags.palette_open)
+}
+
+task palette_arrow_keys_move_the_selection() -> void {
+    ah_new()
+    ah_press(CTRL, KEY_K)
+    -- The first two commands in registration order are "New Sprite…" and "Open…".
+    ah_press(0, KEY_ARROW_DOWN)
+    ah_press(0, KEY_ENTER)
+    test_assert_int("Open asks for a file", app_flags.fr_kind, FR_OPEN)
+    test_assert_int("no dialog", app_flags.dlg_kind, DLG_NONE)
+}
+
+task escape_closes_the_palette_without_running_anything() -> void {
+    ah_new()
+    ah_press(CTRL, KEY_K)
+    ah_press(0, KEY_ESCAPE)
+    test_assert("Escape closes it", not app_flags.palette_open)
+    test_assert_int("no dialog", app_flags.dlg_kind, DLG_NONE)
+    test_assert_int("nothing logged", log_len(), 0)
+}
+
+task a_disabled_command_cannot_be_run_from_the_palette() -> void {
+    ah_new()
+    ah_press(CTRL, KEY_K)
+    ah_type_text("undo")
+    ah_press(0, KEY_ENTER)
+    -- There is nothing to undo, so the command is disabled: the palette stays open.
+    test_assert("still open", app_flags.palette_open)
+    test_assert_int("nothing logged", log_len(), 0)
+}
+
+task typing_in_the_palette_does_not_trigger_single_key_shortcuts() -> void {
+    ah_new()
+    ah_press(0, KEY_E)
+    test_assert_word("E: eraser", ed_active_tool(app_ed), "eraser")
+    ah_press(CTRL, KEY_K)
+    ah_press(0, KEY_B)
+    test_assert_word("B typed, not run", ed_active_tool(app_ed), "eraser")
+    ah_press(0, KEY_ESCAPE)
+}
+
+task the_quit_shortcut_requests_the_window_to_close() -> void {
+    ah_new()
+    raw_key(KEY_Q, true, CTRL)
+    ah_frame()
+    test_assert("Close sent", out_close)
+}
+
+task closing_the_window_with_unsaved_changes_asks_first() -> void {
+    ah_with_sprite()
+    ah_drag_pixels(0, [2, 6], [2, 2])
+    raw_close()
+    ah_frame()
+    test_assert("CancelClose sent", out_cancel_close)
+    test_assert("no Close", not out_close)
+    test_assert_int("asked about the changes", app_flags.dlg_kind, DLG_CONFIRM_DISCARD)
+    -- Agreeing closes the window, and the close is not questioned a second time.
+    pilot then = app_flags.dlg_then
+    pilot params = app_flags.dlg_params
+    app_flags.dlg_kind = DLG_NONE
+    cmd_run(app_reg, app_flags, then, params)
+    ah_frame()
+    test_assert("Close after agreeing", out_close)
+    raw_close()
+    ah_frame()
+    test_assert("not questioned again", not out_cancel_close)
+}
+
+task closing_the_window_without_changes_just_closes() -> void {
+    ah_with_sprite()
+    raw_close()
+    ah_frame()
+    test_assert("no CancelClose", not out_cancel_close)
+    test_assert_int("no dialog", app_flags.dlg_kind, DLG_NONE)
+}
+
 task main() {
     a_shortcut_runs_its_command()
     dragging_on_the_canvas_draws_one_undoable_stroke()
@@ -259,4 +386,15 @@ task main() {
     clipboard_shortcuts_arrive_the_way_the_window_sends_them()
     dragging_with_a_selection_tool_selects_and_shift_adds()
     sprite_tabs_switch_and_close()
+    the_users_keymap_file_changes_which_keys_run_a_command()
+    a_binding_to_a_command_that_does_not_exist_is_reported()
+    ctrl_shift_p_and_ctrl_k_open_the_palette()
+    palette_search_then_enter_runs_the_command_and_closes()
+    palette_arrow_keys_move_the_selection()
+    escape_closes_the_palette_without_running_anything()
+    a_disabled_command_cannot_be_run_from_the_palette()
+    typing_in_the_palette_does_not_trigger_single_key_shortcuts()
+    the_quit_shortcut_requests_the_window_to_close()
+    closing_the_window_with_unsaved_changes_asks_first()
+    closing_the_window_without_changes_just_closes()
 }
