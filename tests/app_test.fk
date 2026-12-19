@@ -1,7 +1,7 @@
 -- app.rs tests, first batch: the whole app driven through acms::appharness (shortcuts, the
 -- canvas, dialogs, the clipboard), each one a Rust test of the same name.
 use std::test::{test_assert, test_assert_int, test_assert_word}
-use self::input::{raw_close, out_close, out_cancel_close, raw_text, KEY_G, KEY_J, KEY_K, KEY_P, KEY_Q, KEY_R, KEY_NUM3, KEY_ENTER, KEY_ARROW_DOWN, raw_key, raw_wheel, raw_copy, raw_cut, raw_paste, WHEEL_LINE, MOD_CTRL, MOD_SHIFT, MOD_COMMAND, KEY_A, KEY_B, KEY_D, KEY_E, KEY_I, KEY_M, KEY_N, KEY_T, KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z, KEY_TAB, KEY_ESCAPE}
+use self::input::{KEY_F2, raw_close, out_close, out_cancel_close, raw_text, KEY_G, KEY_J, KEY_K, KEY_P, KEY_Q, KEY_R, KEY_NUM3, KEY_ENTER, KEY_ARROW_DOWN, raw_key, raw_wheel, raw_copy, raw_cut, raw_paste, WHEEL_LINE, MOD_CTRL, MOD_SHIFT, MOD_COMMAND, KEY_A, KEY_B, KEY_D, KEY_E, KEY_I, KEY_M, KEY_N, KEY_T, KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z, KEY_TAB, KEY_ESCAPE}
 use self::line::{line_points, pts_len, pts_x, pts_y}
 use self::heap::{hp_free}
 use self::editor::{ed_brush, ed_active_tool, ed_primary, ed_secondary, ed_set_primary, ed_is_interacting, ed_document, ed_document_count, ed_clipboard}
@@ -11,8 +11,12 @@ use self::selection::{mask_is_none, mask_bounds}
 use self::appstate::{FR_OPEN, log_len, log_at, DLG_NONE, DLG_NEW_SPRITE, DLG_CONFIRM_DISCARD, view_zoom, st_has_unsaved_changes}
 use self::commands::{cmd_run}
 use self::settings::{settings_write_text}
-use self::app::{app_reg, app_ed, app_flags, app_canvas, app_file_new}
-use self::appharness::{ah_new_with_files, ah_type_text, ah_new, ah_with_sprite, ah_frame, ah_press, ah_pointer_move, ah_pointer_button, ah_screen_x, ah_screen_y, ah_drag_pixels, ah_pixel, ah_history, ah_history_len}
+use self::app::{app_layers, app_reg, app_ed, app_flags, app_canvas, app_file_new}
+use self::layers::{lr_eye_x, lr_eye_y, lr_name_x, lr_name_y, lr_y1}
+use self::layer::{layer_visible, layer_name}
+use self::sprite::{sprite_layer, sprite_slot_of}
+use self::command::{params_new, params_free, params_with_int, params_with_bool}
+use self::appharness::{ah_click, ah_drag_screen, ah_command, ah_active_layer, ah_stack, ah_shown_layers, ah_row, ah_new_with_files, ah_type_text, ah_new, ah_with_sprite, ah_frame, ah_press, ah_pointer_move, ah_pointer_button, ah_screen_x, ah_screen_y, ah_drag_pixels, ah_pixel, ah_history, ah_history_len}
 
 pilot CTRL = 10
 pilot BLACK = 0x000000FF
@@ -372,6 +376,133 @@ task closing_the_window_without_changes_just_closes() -> void {
     test_assert_int("no dialog", app_flags.dlg_kind, DLG_NONE)
 }
 
+task name_x(layer: int) -> num {
+    give back lr_name_x[ah_row(layer)]
+}
+
+task name_y(layer: int) -> num {
+    give back lr_name_y[ah_row(layer)]
+}
+
+task the_sprite() -> int {
+    give back doc_sprite(ed_document(app_ed))
+}
+
+task visible(layer: int) -> bool {
+    give back layer_visible(sprite_layer(the_sprite(), layer))
+}
+
+task the_layers_panel_lists_the_stack_and_selects_on_click() -> void {
+    ah_with_sprite()
+    ah_command("layer.new")
+    pilot upper = ah_active_layer()
+    test_assert_word("rows", ah_shown_layers(), "{upper} 1")
+    ah_click(name_x(1), name_y(1))
+    test_assert_int("selected on click", ah_active_layer(), 1)
+    -- Selecting is not an edit.
+    test_assert_word("history", ah_history(), "New Layer")
+    -- Drawing now lands on the layer that was clicked.
+    ah_drag_pixels(0, [2, 6], [2, 2])
+    test_assert_int("drawn on layer 1", ah_pixel(4, 2), BLACK)
+}
+
+task clicking_the_eye_hides_a_layer_and_stops_drawing_on_it() -> void {
+    ah_with_sprite()
+    ah_drag_pixels(0, [2, 6], [2, 2])
+    pilot ex = lr_eye_x[ah_row(1)]
+    pilot ey = lr_eye_y[ah_row(1)]
+    ah_click(ex, ey)
+    test_assert("hidden", not visible(1))
+    test_assert_word("history", ah_history(), "Pencil | Layer Visibility")
+    -- Hidden: the canvas shows nothing there, and the pencil does nothing.
+    pilot lx = ah_screen_x(4)
+    pilot ly = ah_screen_y(2)
+    ah_pointer_move(lx, ly)
+    ah_frame()
+    test_assert("hover", app_canvas.has_hover and app_canvas.hover_x == 4 and app_canvas.hover_y == 2)
+    test_assert_int("hover shows nothing", app_canvas.hover_color, TRANSPARENT)
+    ah_drag_pixels(0, [2, 6], [5, 5])
+    test_assert_int("no stroke on a hidden layer", ah_history_len(), 2)
+    ah_click(ex, ey)
+    test_assert("shown again", visible(1))
+    ah_pointer_move(lx, ly)
+    ah_frame()
+    test_assert_int("hover shows the line", app_canvas.hover_color, BLACK)
+}
+
+task dragging_a_row_reorders_the_layers() -> void {
+    ah_with_sprite()
+    ah_command("layer.new")
+    pilot upper = ah_active_layer()
+    test_assert_word("stack", ah_stack(), "{upper} 1")
+    -- Drag the top row down past the middle of the bottom row.
+    pilot fx = name_x(upper)
+    pilot fy = name_y(upper)
+    pilot bottom = lr_y1[ah_row(1)]
+    ah_drag_screen([fx, fx, fx], [fy, fy + 12.0, bottom - 4.0])
+    test_assert_word("reordered", ah_stack(), "1 {upper}")
+    test_assert_word("one move", ah_history(), "New Layer | Move Layer")
+    -- Dropping a row where it already is changes nothing.
+    pilot gx = name_x(upper)
+    pilot gy = name_y(upper)
+    ah_drag_screen([gx, gx, gx], [gy, gy + 8.0, gy])
+    test_assert_int("no second move", ah_history_len(), 2)
+    ah_press(CTRL, KEY_Z)
+    test_assert_word("undone", ah_stack(), "{upper} 1")
+}
+
+task dragging_a_row_onto_a_group_moves_the_layer_into_it() -> void {
+    ah_with_sprite()
+    ah_command("layer.new_group")
+    pilot group = ah_active_layer()
+    test_assert_word("stack", ah_stack(), "{group} 1")
+    pilot fx = name_x(1)
+    pilot fy = name_y(1)
+    ah_drag_screen([fx, fx, name_x(group)], [fy, fy - 10.0, name_y(group)])
+    pilot slot = sprite_slot_of(the_sprite(), 1)
+    test_assert_int("inside the group", slot.parent, group)
+    test_assert_int("at the bottom of it", slot.index, 0)
+    -- The layer is listed under its group, one level in.
+    test_assert_word("rows", ah_shown_layers(), "{group} 1")
+}
+
+task f2_renames_the_selected_layer_in_place() -> void {
+    ah_with_sprite()
+    ah_press(0, KEY_F2)
+    test_assert("renaming", app_layers.rename_id != 0)
+    -- Single-key shortcuts are typing now, not commands.
+    ah_type_text("Sky")
+    ah_press(0, KEY_E)
+    test_assert_word("E typed", ed_active_tool(app_ed), "pencil")
+    ah_press(0, KEY_ENTER)
+    test_assert("done", app_layers.rename_id == 0)
+    test_assert_word("renamed", layer_name(sprite_layer(the_sprite(), 1)), "Sky")
+    test_assert_word("history", ah_history(), "Rename Layer")
+    -- Escape leaves the name alone.
+    ah_press(0, KEY_F2)
+    ah_type_text("Other")
+    ah_press(0, KEY_ESCAPE)
+    test_assert("closed", app_layers.rename_id == 0)
+    test_assert_word("unchanged", layer_name(sprite_layer(the_sprite(), 1)), "Sky")
+    test_assert_int("no step", ah_history_len(), 1)
+}
+
+task a_folded_group_hides_its_rows() -> void {
+    ah_with_sprite()
+    ah_command("layer.new_group")
+    pilot group = ah_active_layer()
+    pilot into = params_with_int(params_with_int(params_with_int(params_new(), "layer", 1), "parent", group), "index", 0)
+    cmd_run(app_reg, app_flags, "layer.move", into)
+    params_free(into)
+    ah_frame()
+    test_assert_word("open", ah_shown_layers(), "{group} 1")
+    pilot fold = params_with_bool(params_with_int(params_new(), "layer", group), "collapsed", true)
+    cmd_run(app_reg, app_flags, "layer.set_collapsed", fold)
+    params_free(fold)
+    ah_frame()
+    test_assert_word("folded", ah_shown_layers(), "{group}")
+}
+
 task main() {
     a_shortcut_runs_its_command()
     dragging_on_the_canvas_draws_one_undoable_stroke()
@@ -397,4 +528,10 @@ task main() {
     the_quit_shortcut_requests_the_window_to_close()
     closing_the_window_with_unsaved_changes_asks_first()
     closing_the_window_without_changes_just_closes()
+    the_layers_panel_lists_the_stack_and_selects_on_click()
+    clicking_the_eye_hides_a_layer_and_stops_drawing_on_it()
+    dragging_a_row_reorders_the_layers()
+    dragging_a_row_onto_a_group_moves_the_layer_into_it()
+    f2_renames_the_selected_layer_in_place()
+    a_folded_group_hides_its_rows()
 }

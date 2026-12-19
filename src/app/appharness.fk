@@ -13,11 +13,15 @@ use self::atlas::{TF_TWO_COVERAGE, at_new}
 use self::font::{fn_forget_allocations}
 use self::fmath::{fadd, fmul}
 use self::input::{raw_pointer_gone, raw_key, raw_text, raw_pointer_moved, raw_pointer_button}
-use self::sprite::{sprite_pixel}
-use self::document::{doc_sprite, doc_history_len, doc_history_name}
+use self::sprite::{sprite_pixel, sprite_walk_top_down}
+use self::document::{doc_sprite, doc_active_layer, doc_history_len, doc_history_name}
 use self::editor::{ed_document}
 use self::keymap::{km_defaults}
-use self::app::{app_ed, app_canvas, app_init, app_use_files, app_frame_at, app_file_new}
+use self::heap::{hp_free}
+use self::layer::{walk_len, walk_layer, layer_id}
+use self::layers::{lr_id}
+use self::commands::{cmd_run0}
+use self::app::{app_reg, app_flags, app_ed, app_canvas, app_init, app_use_files, app_frame_at, app_file_new}
 
 pilot mut ah_ready = false
 -- RawInput::time is left out, so egui steps it by predicted_dt (1/60 s) each frame.
@@ -79,6 +83,64 @@ task ah_pointer_move(x: num, y: num) -> void {
 task ah_pointer_button(x: num, y: num, button: int, pressed: bool) -> void {
     raw_pointer_button(x, y, button, pressed, 0)
     ah_frame()
+}
+
+-- A click at (x, y), then an empty frame.
+task ah_click(x: num, y: num) -> void {
+    ah_pointer_move(x, y)
+    ah_pointer_button(x, y, 0, true)
+    ah_pointer_button(x, y, 0, false)
+    ah_frame()
+}
+
+-- Presses at the first screen position, moves through the others, releases at the last.
+task ah_drag_screen(xs: List<num>, ys: List<num>) -> void {
+    pilot n = xs.length()
+    ah_pointer_move(xs[0], ys[0])
+    ah_pointer_button(xs[0], ys[0], 0, true)
+    for each i in 1..n { ah_pointer_move(xs[i], ys[i]) }
+    ah_pointer_button(xs[n - 1], ys[n - 1], 0, false)
+    ah_frame()
+}
+
+-- Harness::command: runs a command, then two frames.
+task ah_command(id: word) -> void {
+    cmd_run0(app_reg, app_flags, id)
+    ah_frame()
+    ah_frame()
+}
+
+task ah_active_layer() -> int {
+    give back doc_active_layer(ed_document(app_ed))
+}
+
+-- Layer ids from the top of the stack to the bottom, joined by spaces.
+task ah_stack() -> word {
+    pilot walk = sprite_walk_top_down(doc_sprite(ed_document(app_ed)))
+    pilot mut out = ""
+    for each i in 0..walk_len(walk) {
+        if i > 0 { out = out + " " }
+        out = out + "{layer_id(walk_layer(walk, i))}"
+    }
+    hp_free(walk)
+    give back out
+}
+
+-- LayersUi::shown_layers: the layers with a row in the panel, top to bottom.
+task ah_shown_layers() -> word {
+    pilot mut out = ""
+    for each i in 0..lr_id.length() {
+        if i > 0 { out = out + " " }
+        out = out + "{lr_id[i]}"
+    }
+    give back out
+}
+
+task ah_row(layer: int) -> int {
+    for each i in 0..lr_id.length() {
+        if lr_id[i] == layer { give back i }
+    }
+    give back -1
 }
 
 -- CanvasView::screen_pos: the screen centre of sprite pixel (x, y).
