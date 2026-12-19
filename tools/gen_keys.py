@@ -17,6 +17,18 @@ keys = re.findall(r"Self::(\w+)", all_block)
 name_fn = src[src.index("pub fn name(self)"):]
 name_fn = name_fn[:name_fn.index("\n    }\n")]
 names = dict(re.findall(r"Self::(\w+)\s*=>\s*\"([^\"]*)\"", name_fn))
+# Key::from_name also reads other spellings ("ArrowDown", "Esc", "a", "KeyA", "+", ...).
+from_fn = src[src.index("pub fn from_name("):]
+from_fn = from_fn[:from_fn.index("\n    }\n")]
+aliases = []
+for pattern, key in re.findall(r"^\s*(\".*?)\s*=>\s*Self::(\w+)", from_fn, re.M):
+    for alias in re.findall(r'"((?:[^"\\]|\\.)*)"', pattern):
+        if alias != names[key]:
+            aliases.append((alias, key))
+
+
+def fk_text(t):
+    return t  # "{" alone (no name after it) is no interpolation
 
 
 def const(k):
@@ -28,16 +40,22 @@ print("-- key_name / key_from_name use Key::name.")
 for i, k in enumerate(keys):
     print(f"pilot {const(k)} = {i}")
 print("pilot mut KEY_NAMES: List<word> = [" + ", ".join('"%s"' % names[k] for k in keys) + "]")
+print("-- The other spellings Key::from_name reads, and their keys.")
+print("pilot mut KEY_ALIASES: List<word> = [" + ", ".join('"%s"' % fk_text(a) for a, _ in aliases) + "]")
+print("pilot mut KEY_ALIAS_KEYS: List<int> = [" + ", ".join(const(k) for _, k in aliases) + "]")
 print('''
 task key_name(key: int) -> word {
     if key < 0 or key >= KEY_NAMES.length() { give back "" }
     give back KEY_NAMES[key]
 }
 
--- Key::from_name for the names Key::name gives; -1 if none.
+-- Key::from_name: the names Key::name gives and the other spellings egui reads; -1 if none.
 task key_from_name(name: word) -> int {
     for each i in 0..KEY_NAMES.length() {
         if KEY_NAMES[i] == name { give back i }
+    }
+    for each i in 0..KEY_ALIASES.length() {
+        if KEY_ALIASES[i] == name { give back KEY_ALIAS_KEYS[i] }
     }
     give back -1
 }''')
