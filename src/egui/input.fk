@@ -33,6 +33,9 @@ pilot EV_KEY = 5
 pilot EV_TEXT = 6
 pilot EV_MODS = 7
 pilot EV_FOCUS = 8
+pilot EV_COPY = 9
+pilot EV_CUT = 10
+pilot EV_PASTE = 11
 
 -- MouseWheelUnit.
 pilot WHEEL_POINT = 0
@@ -44,6 +47,7 @@ pilot WHEEL_PAGE = 2
 -- word (text events).
 --   EV_MOVED x y | EV_BUTTON x y button pressed(0/1) mods | EV_WHEEL unit dx dy mods
 --   EV_KEY key pressed mods | EV_TEXT (word) | EV_MODS mods | EV_FOCUS focused(0/1)
+--   EV_COPY | EV_CUT | EV_PASTE (word: the clipboard's text)
 
 pilot mut rq_kind: List<int> = []
 pilot mut rq_a: List<num> = []
@@ -87,6 +91,20 @@ task raw_key(key: int, pressed: bool, mods: int) -> void {
 
 task raw_text(text: word) -> void {
     rq_push(EV_TEXT, 0.0, 0.0, 0.0, 0.0, text)
+}
+
+-- Event::Copy / Event::Cut: what a window sends for Ctrl+C / Ctrl+X instead of the key.
+task raw_copy() -> void {
+    rq_push(EV_COPY, 0.0, 0.0, 0.0, 0.0, "")
+}
+
+task raw_cut() -> void {
+    rq_push(EV_CUT, 0.0, 0.0, 0.0, 0.0, "")
+}
+
+-- Event::Paste: Ctrl+V with the clipboard's text.
+task raw_paste(text: word) -> void {
+    rq_push(EV_PASTE, 0.0, 0.0, 0.0, 0.0, text)
 }
 
 task raw_modifiers(mods: int) -> void {
@@ -672,6 +690,34 @@ task key_is_down(key: int) -> bool {
         if is_keys_down[i] == key { give back true }
     }
     give back false
+}
+
+-- ctx.input_mut(|i| i.events.push(Event::Key { .. })): a key event added to the pass that
+-- is running (after begin_pass), as if the window had sent it.
+task input_push_key(key: int, pressed: bool, mods: int) -> void {
+    ke_key.push(key)
+    ke_pressed.push(pressed)
+    ke_repeat.push(false)
+    ke_mods.push(mods)
+    pilot mut p = 0.0
+    if pressed { p = 1.0 }
+    ie_kind.push(EV_KEY)
+    ie_a.push(key.to_num())
+    ie_b.push(p)
+    ie_c.push(mods.to_num())
+    ie_d.push(0.0)
+    ie_text.push("")
+}
+
+-- PlatformOutput's OutputCommand::CopyText (ctx.copy_text): out_has_copy and the text, for
+-- the window to put on the system clipboard. It stays until the window takes it (sets
+-- out_has_copy back to false), like the output eframe takes after each frame.
+pilot mut out_has_copy = false
+pilot mut out_copy = ""
+
+task ctx_copy_text(text: word) -> void {
+    out_has_copy = true
+    out_copy = text
 }
 
 -- InputState::key_pressed: a press of the key this pass (repeats count).
