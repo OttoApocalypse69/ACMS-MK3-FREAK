@@ -32,6 +32,7 @@ use self::keymap::{km_triggered, km_command, km_args, km_defaults, km_apply_user
 use self::settings::{settings_paths_user, settings_paths_in_dir, settings_load, settings_apply_pending, settings_save_session, settings_write_text}
 use self::iofile::{io_read_file, io_status, io_message}
 use self::text_edit::{text_edit_focused}
+use self::command_palette::{palette_show}
 use self::input::{ie_kind, ie_a, ie_b, ie_c, EV_KEY, EV_CUT, EV_COPY, EV_PASTE, KEY_X, KEY_C, KEY_V, MOD_COMMAND, input_push_key, close_requested, out_close, out_cancel_close}
 use self::layouts::{P_CANVAS, P_TOOLS, P_TOOL_OPTIONS, P_COLOUR, P_PALETTE, P_LAYERS, P_TIMELINE, P_TILESET, P_HISTORY, P_PREVIEW, P_SCRIPT_CONSOLE, P_LOG, layout_default}
 use self::dock::{dock_tab_info, dock_tab_body_override, acms_dock_style, dock_begin, dock_next, dock_tab, dock_tab_ui, dock_leaf_end, dock_end}
@@ -322,6 +323,8 @@ task app_pass_at(w: num, h: num, time: num) -> void {
     }
     dock_end(du)
     central_end(root, cp)
+    pilot picked = palette_show(root, app_reg, app_flags)
+    if picked != "" { cmd_run0(app_reg, app_flags, picked) }
     dialogs_show(root, app_reg, app_flags)
     -- A new theme (Preferences, View > Toggle Theme) shows from the next pass.
     app_theme = app_flags.theme

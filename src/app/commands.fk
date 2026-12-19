@@ -518,7 +518,11 @@ task base_run(st: AppState, action: int, p: int) -> int {
         give back 0
     }
     if action == A_VIEW_COMMAND_PALETTE {
+        -- PaletteState::open: a fresh search.
         st.palette_open = true
+        st.palette_query = ""
+        st.palette_selected = 0
+        st.palette_focus = true
         give back 0
     }
     if action == A_VIEW_TOGGLE_THEME {

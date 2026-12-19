@@ -1,0 +1,86 @@
+-- The command palette (palette.rs) against the Rust build: tools/rust-harness replays
+-- SCRIPT on SHOT_SCENE=doc and dumps the shapes at each checkpoint into
+-- tests/samples/screens/command_palette/p<N>/.
+--   p12: Ctrl+K (run view.command_palette): the modal's sizing pass,
+--   p40: the palette shown with every command, the search field focused,
+--   p52: "lay" typed: the list filtered and ranked,
+--   p62: ArrowDown: the second row selected,
+--   p72: ArrowDown again,
+--   p100: the pointer over the list (hover look on a row); p40 and p100 also as pixels,
+--   p128: Ctrl+A, Backspace: the whole list again,
+--   p151, p154, p157: ArrowDown twelve times: the list scrolls the selected row into view
+--         with egui's scroll-to animation (in the middle of it at p154),
+--   p180: settled; also as pixels.
+use std::test::{test_assert, test_assert_int}
+use self::atlas::{TF_TWO_COVERAGE, at_new}
+use self::font::{fn_forget_allocations}
+use self::editor::{ed_add_tool}
+use self::tools::{tool_custom}
+use self::shapes::{sh_count}
+use self::scripting::{script_say}
+use self::app::{app_ed, app_reg, app_flags, app_init, app_frame, app_file_new}
+use self::commands::{cmd_run0}
+use self::command::{cmd_new, reg_register}
+use self::shapecmp::{sc_compare, sc_paint, sc_bad, sc_rust_count}
+use self::inputscript::{script_load, script_queue, sc_errors, sc_run}
+
+pilot SCRIPT = "10 run view.command_palette; 50 text lay; 60 key ArrowDown 1; 61 key ArrowDown 0; 70 key ArrowDown 1; 71 key ArrowDown 0; 80 move 640 300; 120 mods 10; 120 key A 1; 121 key A 0; 122 mods 0; 124 key Backspace 1; 125 key Backspace 0; 130 key ArrowDown 1; 131 key ArrowDown 0; 132 key ArrowDown 1; 133 key ArrowDown 0; 134 key ArrowDown 1; 135 key ArrowDown 0; 136 key ArrowDown 1; 137 key ArrowDown 0; 138 key ArrowDown 1; 139 key ArrowDown 0; 140 key ArrowDown 1; 141 key ArrowDown 0; 142 key ArrowDown 1; 143 key ArrowDown 0; 144 key ArrowDown 1; 145 key ArrowDown 0; 146 key ArrowDown 1; 147 key ArrowDown 0; 148 key ArrowDown 1; 149 key ArrowDown 0; 150 key ArrowDown 1; 151 key ArrowDown 0; 152 key ArrowDown 1; 153 key ArrowDown 0"
+pilot DIR = "tests/samples/screens/command_palette/"
+
+pilot mut pass = 0
+
+task run_to(passes: int) -> void {
+    while pass < passes {
+        script_queue(pass)
+        for each i in 0..sc_run.length() { cmd_run0(app_reg, app_flags, sc_run[i]) }
+        app_frame(pass.to_num() / 60.0)
+        pass = pass + 1
+    }
+}
+
+task check_at(passes: int, what: word) -> void {
+    run_to(passes)
+    sc_compare(DIR + "p{passes}/")
+    test_assert_int(what + ": shape count", sh_count(), sc_rust_count)
+    test_assert(what + ": every shape matches Rust", sc_bad == 0)
+}
+
+task check_px(passes: int) -> void {
+    pilot same = sc_paint(DIR + "p{passes}/soft8.png")
+    say "p{passes} pixels like Rust: {same} of 1024000"
+    test_assert("p{passes}: at least 99.9% of the Rust frame", same * 1000 >= 1280 * 800 * 999)
+}
+
+task main() {
+    at_new(2048, 32, TF_TWO_COVERAGE)
+    fn_forget_allocations()
+    app_init()
+    ed_add_tool(app_ed, tool_custom("spray", "Spray", true))
+    -- The commands the harness app's scripts register (scripts/*.lua), so that the list
+    -- is the same; they run nothing here.
+    reg_register(app_reg, cmd_new("example.outline", "Outline", 0))
+    reg_register(app_reg, cmd_new("example.palette_swap", "Palette Swap…", 0))
+    reg_register(app_reg, cmd_new("example.mirror_sprite", "Mirror Sprite", 0))
+    reg_register(app_reg, cmd_new("example.export_tags", "Export Every Tag as a GIF…", 0))
+    reg_register(app_reg, cmd_new("tool.spray", "Tool: Spray", 0))
+    -- The harness app's scripts have said something in the script console by now, so
+    -- Clear Script Console is enabled there.
+    script_say(0, "loaded scripts")
+    app_file_new(64, 64)
+    script_load(SCRIPT)
+    test_assert_int("script reads", sc_errors, 0)
+    check_at(12, "sizing pass")
+    check_at(40, "the palette")
+    check_px(40)
+    check_at(52, "lay typed")
+    check_at(62, "ArrowDown")
+    check_at(72, "ArrowDown again")
+    check_at(100, "a row hovered")
+    check_px(100)
+    check_at(128, "the search cleared")
+    check_at(151, "scrolling to the selected row")
+    check_at(154, "still scrolling")
+    check_at(157, "scrolled")
+    check_at(180, "scrolled, settled")
+    check_px(180)
+}
