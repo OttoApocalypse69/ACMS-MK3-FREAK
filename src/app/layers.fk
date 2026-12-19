@@ -3,20 +3,23 @@
 --
 --     layers(u, reg, st, me)
 --
--- Painted like the Rust panel. The toolbar, the opacity slider and the row icons run their
--- layer.* commands, and a click on a name selects the layer. Not ported yet: the blend mode
--- list (ComboBox popups), renaming (double click) and dragging rows.
+-- Painted like the Rust panel. Everything it does is a layer.* command: the toolbar, the
+-- blend mode and opacity, the row icons, a click on a name (select), a double click or F2
+-- (rename in place) and dragging a row (move it, into a group when dropped on one).
+use std::string::{string_trim}
 use self::heap::{hp_len, hp_free}
-use self::fmath::{fadd, fsub, fmul, gamma_multiply}
+use self::fmath::{fadd, fsub, fmul, fdiv, gamma_multiply}
 use self::emath::{ERect, ALIGN_MIN, ALIGN_CENTER, rect, rect_from_min_size, rect_from_center_size, center_x, center_y}
-use self::layer::{Slot, BLEND_NORMAL, walk_len, walk_layer, walk_depth, walk_shown, layer_id, layer_name, layer_visible, layer_is_group, layer_is_reference, layer_has_pixels, layer_collapsed, layer_child_count, layer_locked, layer_alpha_lock, layer_opacity, layer_blend, blend_name, blend_id, BLEND_COUNT}
-use self::sprite::{sprite_layer, sprite_walk_top_down, sprite_slot_of, sprite_siblings}
+use self::layer::{Slot, BLEND_NORMAL, walk_len, walk_layer, walk_depth, walk_slot, walk_shown, layer_id, layer_name, layer_visible, layer_is_group, layer_is_reference, layer_has_pixels, layer_collapsed, layer_child_count, layer_locked, layer_alpha_lock, layer_opacity, layer_blend, blend_name, blend_id, BLEND_COUNT}
+use self::sprite::{sprite_is_within, sprite_layer, sprite_walk_top_down, sprite_slot_of, sprite_siblings}
 use self::document::{doc_sprite, doc_active_layer}
 use self::editor::{ed_document}
 use self::style::{TS_BODY, TRANSPARENT, text_color, weak_text_color}
-use self::context::{SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, id_with, id_word, SENSE_FOCUSABLE}
+use self::input::{ps_has_interact, ps_interact_y, ps_any_down, key_pressed, KEY_ESCAPE}
+use self::text_edit::{te_singleline, te_font, te_show, te_select_all}
+use self::context::{lost_focus, request_focus, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, id_with, id_word, SENSE_FOCUSABLE}
 use self::shapes::{SK_INSIDE, SK_MIDDLE}
-use self::ui::{Ui, ui_horizontal_wrapped_begin, ui_horizontal_begin, ui_scope, ui_scope_end, ui_style_mut, ui_disable, ui_available_width, ui_allocate_exact_size, ae_rect, ui_interact, ui_rect_contains_pointer, painter_rect_filled, painter_rect_stroke, painter_circle, painter_line_segment, painter_path}
+use self::ui::{ui_scope_begin, ub_new, ub_layout, ub_max_rect, layout_centered_and_justified, DIR_TOP_DOWN, painter_hline, Ui, ui_horizontal_wrapped_begin, ui_horizontal_begin, ui_scope, ui_scope_end, ui_style_mut, ui_disable, ui_available_width, ui_allocate_exact_size, ae_rect, ui_interact, ui_rect_contains_pointer, painter_rect_filled, painter_rect_stroke, painter_circle, painter_line_segment, painter_path}
 use self::widgets::{rich, wt, wt_weak, label, button_new, button_enabled, ui_separator, painter_text, selectable_label}
 use self::slider::{sl_int, sl_show}
 use self::combo_box::{combo_begin, combo_ui, combo_end, combo_resp}
@@ -36,11 +39,19 @@ pilot ICON_WIDTH = 22.0
 -- What the panel keeps between frames. The rename field, the row being dragged and the
 -- opacity drag counter come with input.
 shape LayersUi {
+    -- Counts opacity adjustments, so each drag of the slider is one undo step.
     opacity_drag: int
+    -- Rename: the layer whose name is being edited (0: none), the text so far, and whether
+    -- the field has been given the keyboard focus.
+    rename_id: int
+    rename_text: word
+    rename_focused: bool
+    -- The layer whose row is being dragged to a new place (0: none).
+    dragged: int
 }
 
 task layers_ui_new() -> LayersUi {
-    give back LayersUi { opacity_drag: 0 }
+    give back LayersUi { opacity_drag: 0, rename_id: 0, rename_text: "", rename_focused: false, dragged: 0 }
 }
 
 -- layer_commands.rs can_delete: the layer is inside a group or has siblings.
@@ -183,23 +194,123 @@ task paint_reference(u: Ui, cx: num, cy: num, color: int) -> void {
     painter_path(u.painter, pts, false, TRANSPARENT, 1.0, color, SK_MIDDLE)
 }
 
--- The commands the rows asked for; they run once every row is laid out, so the rows all
--- describe the same tree.
-pilot mut pend_cmd: List<word> = []
-pilot mut pend_layer: List<int> = []
--- layer.set_collapsed's value (0/1; -1 for the other commands).
-pilot mut pend_flag: List<int> = []
+-- Where each row ended up on screen (LayersUi::rows), top first: the layer, the row's
+-- rect, its slot, and for a group whether it is folded (1), open (0) or not a group (-1)
+-- and how many layers it holds; the eye's and the name's centres (where tests click).
+pilot mut lr_id: List<int> = []
+pilot mut lr_x0: List<num> = []
+pilot mut lr_y0: List<num> = []
+pilot mut lr_x1: List<num> = []
+pilot mut lr_y1: List<num> = []
+pilot mut lr_parent: List<int> = []
+pilot mut lr_index: List<int> = []
+pilot mut lr_folded: List<int> = []
+pilot mut lr_count: List<int> = []
+pilot mut lr_eye_x: List<num> = []
+pilot mut lr_eye_y: List<num> = []
+pilot mut lr_name_x: List<num> = []
+pilot mut lr_name_y: List<num> = []
 
-task pend(cmd: word, layer: int, flag: int) -> void {
+-- The commands the rows asked for (with their params); they run once every row is laid
+-- out, so the rows all describe the same tree.
+pilot mut pend_cmd: List<word> = []
+pilot mut pend_params: List<int> = []
+
+task pend(cmd: word, params: int) -> void {
     pend_cmd.push(cmd)
-    pend_layer.push(layer)
-    pend_flag.push(flag)
+    pend_params.push(params)
 }
 
-task rows(u: Ui, reg: int, st: AppState, s: int, active: int) -> void {
+-- on(layer): params naming the layer.
+task on_layer(layer: int) -> int {
+    give back params_with_int(params_new(), "layer", layer)
+}
+
+-- The rename field's outcome this frame: -1 still open, 0 cancelled, 1 committed.
+pilot mut rename_done = -1
+
+-- DropTarget from drop_target: where the dragged row would go (a slot in the tree as it is
+-- now), and either the height of the line to draw or the group to highlight (0: none).
+pilot mut dt_found = false
+pilot mut dt_parent = 0
+pilot mut dt_index = 0
+pilot mut dt_has_line = false
+pilot mut dt_line = 0.0
+pilot mut dt_into = 0
+
+task dt_line_at(parent: int, index: int, y: num) -> void {
+    dt_found = true
+    dt_parent = parent
+    dt_index = index
+    dt_has_line = true
+    dt_line = y
+    dt_into = 0
+}
+
+-- drop_target: works out where a row dropped at height y goes (rows lr_*, top first).
+task drop_target(y: num) -> void {
+    dt_found = false
+    pilot n = lr_id.length()
+    if n == 0 { give back }
+    if y < lr_y0[0] {
+        dt_line_at(lr_parent[0], lr_index[0] + 1, lr_y0[0])
+        give back
+    }
+    if y >= lr_y1[n - 1] {
+        -- Past the end of the list: the very bottom of the sprite.
+        dt_line_at(0, 0, lr_y1[n - 1])
+        give back
+    }
+    pilot mut at = -1
+    for each i in 0..n {
+        if at < 0 and y >= lr_y0[i] and y <= lr_y1[i] { at = i }
+    }
+    if at < 0 { give back }
+    pilot part = fdiv(fsub(y, lr_y0[at]), fsub(lr_y1[at], lr_y0[at]))
+    if lr_folded[at] >= 0 {
+        -- The middle of a group's row means "into the group"; so does its lower edge when the
+        -- group is open, because the next row down is already inside it.
+        pilot open = lr_folded[at] == 0 and lr_count[at] > 0
+        if (part >= 0.25 and part <= 0.75) or (open and part > 0.75) {
+            dt_found = true
+            dt_parent = lr_id[at]
+            dt_index = lr_count[at]
+            dt_has_line = false
+            dt_into = lr_id[at]
+            give back
+        }
+    }
+    if part < 0.5 {
+        dt_line_at(lr_parent[at], lr_index[at] + 1, lr_y0[at])
+    } else {
+        dt_line_at(lr_parent[at], lr_index[at], lr_y1[at])
+    }
+}
+
+-- destination: an insert position in the current tree turned into where the layer ends up
+-- once it has left its old place (what layer.move wants): the index.
+task destination_index(from_parent: int, from_index: int, parent: int, index: int) -> int {
+    if from_parent == parent and from_index < index { give back index - 1 }
+    give back index
+}
+
+task rows(u: Ui, reg: int, st: AppState, me: LayersUi, s: int, active: int) -> void {
     pend_cmd.clear()
-    pend_layer.clear()
-    pend_flag.clear()
+    pend_params.clear()
+    rename_done = -1
+    lr_id.clear()
+    lr_x0.clear()
+    lr_y0.clear()
+    lr_x1.clear()
+    lr_y1.clear()
+    lr_parent.clear()
+    lr_index.clear()
+    lr_folded.clear()
+    lr_count.clear()
+    lr_eye_x.clear()
+    lr_eye_y.clear()
+    lr_name_x.clear()
+    lr_name_y.clear()
     pilot style = u.style
     pilot text = text_color(style)
     pilot weak = weak_text_color(style)
@@ -208,6 +319,7 @@ task rows(u: Ui, reg: int, st: AppState, s: int, active: int) -> void {
     us.item_y = 0.0
     pilot walk = sprite_walk_top_down(s)
     pilot mut folded_at = -1
+    pilot mut rename_name = ""
     for each i in 0..walk_len(walk) {
         pilot l = walk_layer(walk, i)
         pilot depth = walk_depth(walk, i)
@@ -216,19 +328,67 @@ task rows(u: Ui, reg: int, st: AppState, s: int, active: int) -> void {
         if not inside_folded {
             folded_at = -1
             if layer_is_group(l) and layer_collapsed(l) { folded_at = depth }
-            row(u, l, depth, walk_shown(walk, i), active, text, weak)
+            if layer_id(l) == me.rename_id { rename_name = layer_name(l) }
+            row(u, me, l, depth, walk_slot(walk, i), walk_shown(walk, i), active, text, weak)
         }
     }
     hp_free(walk)
+    if rename_done >= 0 and me.rename_id != 0 {
+        pilot id = me.rename_id
+        pilot typed = me.rename_text
+        me.rename_id = 0
+        pilot trimmed = string_trim(typed)
+        if rename_done == 1 and trimmed != rename_name and trimmed != "" {
+            pend("layer.rename", params_with_text(on_layer(id), "name", typed))
+        }
+    }
+    if me.dragged != 0 { drag_rows(u, st, me, s) }
     for each k in 0..pend_cmd.length() {
-        pilot mut params = params_with_int(params_new(), "layer", pend_layer[k])
-        if pend_flag[k] >= 0 { params = params_with_bool(params, "collapsed", pend_flag[k] == 1) }
-        cmd_run(reg, st, pend_cmd[k], params)
-        params_free(params)
+        cmd_run(reg, st, pend_cmd[k], pend_params[k])
+        params_free(pend_params[k])
     }
 }
 
-task row(u: Ui, l: int, depth: int, shown: bool, active: int, text: int, weak: int) -> void {
+-- A row being dragged: where it would land (drawn as a line, or a highlighted group), and on
+-- release the layer.move that puts it there.
+task drag_rows(u: Ui, st: AppState, me: LayersUi, s: int) -> void {
+    pilot dragged = me.dragged
+    pilot mut from = -1
+    for each i in 0..lr_id.length() {
+        if lr_id[i] == dragged { from = i }
+    }
+    pilot mut target = false
+    pilot mut to_parent = 0
+    pilot mut to_index = 0
+    if from >= 0 and ps_has_interact {
+        drop_target(ps_interact_y)
+        if dt_found {
+            to_parent = dt_parent
+            to_index = destination_index(lr_parent[from], lr_index[from], dt_parent, dt_index)
+            -- Not onto itself, and not into its own inside.
+            pilot into_itself = to_parent != 0 and sprite_is_within(s, to_parent, dragged)
+            target = not (to_parent == lr_parent[from] and to_index == lr_index[from]) and not into_itself
+        }
+    }
+    if target {
+        pilot accent = u.style.selection_stroke_c
+        if dt_has_line { painter_hline(u.painter, lr_x0[0], lr_x1[0], dt_line, 2.0, accent) }
+        for each i in 0..lr_id.length() {
+            if lr_id[i] == dt_into { painter_rect_stroke(u.painter, rect(lr_x0[i], lr_y0[i], lr_x1[i], lr_y1[i]), 4, 2.0, accent, SK_INSIDE) }
+        }
+    }
+    -- The Grabbing cursor is not shown: this port has no cursor icons yet.
+    if not ps_any_down() {
+        me.dragged = 0
+        if target {
+            pilot mut params = params_with_int(on_layer(dragged), "index", to_index)
+            if to_parent != 0 { params = params_with_int(params, "parent", to_parent) }
+            pend("layer.move", params)
+        }
+    }
+}
+
+task row(u: Ui, me: LayersUi, l: int, depth: int, slot: Slot, shown: bool, active: int, text: int, weak: int) -> void {
     pilot id = layer_id(l)
     ui_allocate_exact_size(u, ui_available_width(u), ROW_HEIGHT, SENSE_HOVER)
     pilot r = ae_rect
@@ -242,36 +402,32 @@ task row(u: Ui, l: int, depth: int, shown: bool, active: int, text: int, weak: i
     if id == active {
         painter_rect_filled(u.painter, r, 4, u.style.selection_bg)
     } else {
-        if ui_rect_contains_pointer(u, r) { painter_rect_filled(u.painter, r, 4, u.style.w_inactive.weak_bg_fill) }
+        if ui_rect_contains_pointer(u, r) and me.dragged == 0 { painter_rect_filled(u.painter, r, 4, u.style.w_inactive.weak_bg_fill) }
     }
     pilot mut color = weak
     if shown { color = text }
     if layer_is_group(l) {
         pilot f = ui_interact(u, fold, id_with(rid, id_word("fold")), SENSE_CLICK | SENSE_FOCUSABLE)
         paint_fold(u, center_x(fold), center_y(fold), layer_collapsed(l), color)
-        if f.clicked {
-            pilot mut flag = 1
-            if layer_collapsed(l) { flag = 0 }
-            pend("layer.set_collapsed", id, flag)
-        }
+        if f.clicked { pend("layer.set_collapsed", params_with_bool(on_layer(id), "collapsed", not layer_collapsed(l))) }
     }
     pilot e = ui_interact(u, eye, id_with(rid, id_word("eye")), SENSE_CLICK | SENSE_FOCUSABLE)
     pilot mut eye_tip = "Show"
     if layer_visible(l) { eye_tip = "Hide" }
     on_hover_text(u, e, eye_tip)
     paint_eye(u, center_x(eye), center_y(eye), layer_visible(l), color, weak)
-    if e.clicked { pend("layer.set_visible", id, -1) }
+    if e.clicked { pend("layer.set_visible", on_layer(id)) }
     if layer_has_pixels(l) {
         pilot k = ui_interact(u, lock, id_with(rid, id_word("lock")), SENSE_CLICK | SENSE_FOCUSABLE)
         pilot mut lock_tip = "Lock"
         if layer_locked(l) { lock_tip = "Unlock" }
         on_hover_text(u, k, lock_tip)
         paint_lock(u, center_x(lock), center_y(lock), layer_locked(l), color, weak)
-        if k.clicked { pend("layer.set_locked", id, -1) }
+        if k.clicked { pend("layer.set_locked", on_layer(id)) }
         pilot a = ui_interact(u, alpha, id_with(rid, id_word("alpha")), SENSE_CLICK | SENSE_FOCUSABLE)
         on_hover_text(u, a, "Alpha lock: drawing recolours the pixels that are there and leaves transparency alone")
         paint_alpha_lock(u, center_x(alpha), center_y(alpha), layer_alpha_lock(l), color, weak)
-        if a.clicked { pend("layer.set_alpha_lock", id, -1) }
+        if a.clicked { pend("layer.set_alpha_lock", on_layer(id)) }
     } else {
         if layer_is_reference(l) {
             pilot ref = ui_interact(u, lock, id_with(rid, id_word("reference")), SENSE_HOVER)
@@ -279,9 +435,75 @@ task row(u: Ui, l: int, depth: int, shown: bool, active: int, text: int, weak: i
             paint_reference(u, center_x(lock), center_y(lock), color)
         }
     }
-    pilot n = ui_interact(u, name, id_with(rid, id_word("name")), SENSE_CLICK | SENSE_DRAG | SENSE_FOCUSABLE)
-    painter_text(u.painter, u.style, fadd(name.x0, 2.0), center_y(name), ALIGN_MIN, ALIGN_CENTER, layer_name(l), TS_BODY, color)
-    if n.clicked or n.drag_started { pend("layer.select", id, -1) }
+    if me.rename_id == id {
+        -- ui.put: the field fills the name's cell, a little shorter.
+        pilot cell = rect(name.x0, fadd(name.y0, 2.0), name.x1, fsub(name.y1, 2.0))
+        pilot pu = ui_scope_begin(u, ub_layout(ub_max_rect(ub_new(), cell), layout_centered_and_justified(DIR_TOP_DOWN)))
+        pilot field = te_font(te_singleline(me.rename_text), TS_BODY)
+        pilot resp = te_show(pu, field)
+        ui_scope_end(u, pu)
+        me.rename_text = field.text
+        if not me.rename_focused {
+            request_focus(resp.id)
+            me.rename_focused = true
+            -- Start with the whole name selected, so typing replaces it.
+            te_select_all(resp.id, me.rename_text)
+        } else {
+            if lost_focus(resp.id) {
+                rename_done = 1
+                if key_pressed(KEY_ESCAPE) { rename_done = 0 }
+            }
+        }
+    } else {
+        pilot n = ui_interact(u, name, id_with(rid, id_word("name")), SENSE_CLICK | SENSE_DRAG | SENSE_FOCUSABLE)
+        painter_text(u.painter, u.style, fadd(name.x0, 2.0), center_y(name), ALIGN_MIN, ALIGN_CENTER, layer_name(l), TS_BODY, color)
+        if n.double_clicked {
+            me.rename_id = id
+            me.rename_text = layer_name(l)
+            me.rename_focused = false
+        } else {
+            if n.clicked or n.drag_started { pend("layer.select", on_layer(id)) }
+        }
+        if n.drag_started { me.dragged = id }
+    }
+    lr_id.push(id)
+    lr_x0.push(r.x0)
+    lr_y0.push(r.y0)
+    lr_x1.push(r.x1)
+    lr_y1.push(r.y1)
+    lr_parent.push(slot.parent)
+    lr_index.push(slot.index)
+    pilot mut folded = -1
+    pilot mut count = 0
+    if layer_is_group(l) {
+        folded = 0
+        if layer_collapsed(l) { folded = 1 }
+        count = layer_child_count(l)
+    }
+    lr_folded.push(folded)
+    lr_count.push(count)
+    lr_eye_x.push(center_x(eye))
+    lr_eye_y.push(center_y(eye))
+    lr_name_x.push(center_x(name))
+    lr_name_y.push(center_y(name))
+}
+
+-- Whether the panel lists the layer: it is not inside a folded group.
+task layer_is_shown_in_panel(s: int, id: int) -> bool {
+    pilot walk = sprite_walk_top_down(s)
+    pilot mut folded_at = -1
+    pilot mut found = false
+    for each i in 0..walk_len(walk) {
+        pilot l = walk_layer(walk, i)
+        pilot depth = walk_depth(walk, i)
+        if not (folded_at >= 0 and depth > folded_at) {
+            folded_at = -1
+            if layer_is_group(l) and layer_collapsed(l) { folded_at = depth }
+            if layer_id(l) == id { found = true }
+        }
+    }
+    hp_free(walk)
+    give back found
 }
 
 -- layers_panel.rs show.
@@ -289,11 +511,26 @@ task layers(u: Ui, reg: int, st: AppState, me: LayersUi) -> void {
     pilot ed = st.ed
     pilot d = ed_document(ed)
     if d == 0 {
+        me.opacity_drag = 0
+        me.rename_id = 0
+        me.dragged = 0
+        lr_id.clear()
         label(u, wt_weak(rich("No sprite open")))
         give back
     }
     pilot s = doc_sprite(d)
     pilot active = doc_active_layer(d)
+    -- F2 / layer.rename asked for the rename field.
+    if st.rename_layer_request >= 0 {
+        pilot wanted = st.rename_layer_request
+        st.rename_layer_request = -1
+        pilot wl = sprite_layer(s, wanted)
+        if wl != 0 and layer_is_shown_in_panel(s, wanted) {
+            me.rename_id = wanted
+            me.rename_text = layer_name(wl)
+            me.rename_focused = false
+        }
+    }
     pilot al = sprite_layer(s, active)
     pilot is_image = al != 0 and layer_has_pixels(al)
     pilot is_reference = al != 0 and layer_is_reference(al)
@@ -308,5 +545,5 @@ task layers(u: Ui, reg: int, st: AppState, me: LayersUi) -> void {
     properties(p, reg, st, me, opacity, blend, is_image)
     ui_scope_end(u, p)
     ui_separator(u)
-    rows(u, reg, st, s, active)
+    rows(u, reg, st, me, s, active)
 }
