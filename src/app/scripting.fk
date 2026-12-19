@@ -1,0 +1,68 @@
+-- acms::scripting: the scripting side of the app (acms-app scripting.rs) as far as it goes
+-- without the Lua interpreter (milestone 4, kotodama): the Script Console's lines, the
+-- requests scripts would answer, and the three commands of register_commands.
+--
+-- Nothing runs scripts yet: script.run only echoes its line into the console and queues it,
+-- and script.reload only asks for a reload (as Rust does; its maintain step does the work).
+use self::command::{PARAM_TEXT, cmd_new, cmd_param, cmd_enabled_when, reg_register, params_text}
+use self::appstate::{AppState}
+
+pilot A_SCRIPT_RELOAD = 901
+pilot A_SCRIPT_RUN = 902
+pilot A_SCRIPT_CLEAR_CONSOLE = 903
+
+pilot EN_HAS_CONSOLE = 901
+
+-- LineKind.
+pilot LK_INPUT = 0
+pilot LK_OUTPUT = 1
+pilot LK_ERROR = 2
+
+-- The Script Console: its lines and their kinds.
+pilot mut scr_lines: List<word> = []
+pilot mut scr_kinds: List<int> = []
+-- Request::Eval lines waiting for the interpreter.
+pilot mut scr_requests: List<word> = []
+-- script.reload was run: everything should be loaded again.
+pilot mut scr_reload_requested = false
+
+task script_owns(action: int) -> bool {
+    give back action >= 901 and action <= 903
+}
+
+-- ScriptState::say.
+task script_say(kind: int, line: word) -> void {
+    scr_lines.push(line)
+    scr_kinds.push(kind)
+}
+
+task script_enabled(st: AppState, code: int) -> bool {
+    if code == EN_HAS_CONSOLE { give back scr_lines.length() > 0 }
+    give back false
+}
+
+task script_run(st: AppState, action: int, p: int) -> int {
+    if action == A_SCRIPT_RELOAD {
+        scr_reload_requested = true
+        give back 0
+    }
+    if action == A_SCRIPT_RUN {
+        pilot code = params_text(p, "code", "")
+        script_say(LK_INPUT, "> " + code)
+        scr_requests.push(code)
+        give back 0
+    }
+    if action == A_SCRIPT_CLEAR_CONSOLE {
+        scr_lines.clear()
+        scr_kinds.clear()
+        give back 0
+    }
+    give back 0
+}
+
+-- scripting.rs register_commands.
+task script_register(r: int) -> void {
+    reg_register(r, cmd_new("script.reload", "Reload Scripts", A_SCRIPT_RELOAD))
+    reg_register(r, cmd_param(cmd_new("script.run", "Run Script Line", A_SCRIPT_RUN), "code", PARAM_TEXT))
+    reg_register(r, cmd_enabled_when(cmd_new("script.clear_console", "Clear Script Console", A_SCRIPT_CLEAR_CONSOLE), EN_HAS_CONSOLE))
+}
