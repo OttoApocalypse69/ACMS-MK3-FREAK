@@ -2,10 +2,11 @@
 --
 -- tools/font-baker --check dumps epaint's rasters of every character at interface sizes
 -- 0.75, 1.5 and 2 (tests/samples/fonts/*.lines, one raster record per line). With font
--- hinting off, skrifa's scaling and vello_cpu's fill are all the raster depends on.
+-- hinting off, skrifa's scaling and vello_cpu's fill are all the raster depends on; with
+-- it on (hinted.lines), also the TrueType bytecode of Ubuntu-Light and Hack.
 use std::test::{test_assert, test_assert_int}
 use self::iofile::{io_read_file}
-use self::glyphraster::{gr_rasterize, gr_w, gr_h, gr_x0, gr_y0, gr_cov}
+use self::glyphraster::{gr_rasterize, gr_rasterize_hinted, gr_w, gr_h, gr_x0, gr_y0, gr_cov}
 
 pilot mut bad = 0
 pilot mut first_bad = ""
@@ -39,12 +40,15 @@ task note(what: word) -> void {
 pilot mut off_by_one = 0
 pilot mut bytes_total = 0
 
-task compare(path: word) -> int {
+task compare(path: word, hinted: bool) -> int {
     pilot lines = read_lines(path)
     pilot mut n = 0
     for each line in lines {
         pilot f = line.split(" ")
-        if f.length() >= 10 {
+        pilot mut take = f.length() >= 10
+        -- skrifa auto-hints the emoji faces (no TrueType instructions): not ported.
+        if take and hinted and f[0].to_int() >= 2 { take = false }
+        if take {
             n = n + 1
             pilot face = f[0].to_int()
             pilot gid = f[1].to_int()
@@ -52,7 +56,11 @@ task compare(path: word) -> int {
             pilot bin = f[4].to_int()
             pilot w = f[5].to_int()
             pilot h = f[6].to_int()
-            gr_rasterize(face, gid, scale, upem(face), bin.to_num() * 0.25)
+            if hinted {
+                gr_rasterize_hinted(face, gid, scale, upem(face), bin.to_num() * 0.25)
+            } else {
+                gr_rasterize(face, gid, scale, upem(face), bin.to_num() * 0.25)
+            }
             pilot at = "face {face} glyph {gid} at {scale} bin {bin}"
             if gr_w != w or gr_h != h {
                 note(at + ": size {gr_w}x{gr_h}, Rust {w}x{h}")
@@ -94,7 +102,7 @@ task compare(path: word) -> int {
 task unhinted_glyphs_match_epaint() -> void {
     bad = 0
     first_bad = ""
-    pilot n = compare("tests/samples/fonts/unhinted.lines")
+    pilot n = compare("tests/samples/fonts/unhinted.lines", false)
     say "{n} rasters, {bytes_total} bytes, {off_by_one} off by one, {bad} different"
     if bad != 0 { say "first difference: {first_bad}" }
     test_assert("rasters", n > 2000)
@@ -104,6 +112,22 @@ task unhinted_glyphs_match_epaint() -> void {
     test_assert("bytes off by one", off_by_one <= 20)
 }
 
+-- Ubuntu-Light and Hack with their TrueType hinting run (acms::tthint).
+task hinted_glyphs_match_epaint() -> void {
+    bad = 0
+    first_bad = ""
+    off_by_one = 0
+    bytes_total = 0
+    pilot n = compare("tests/samples/fonts/hinted.lines", true)
+    say "hinted: {n} rasters, {bytes_total} bytes, {off_by_one} off by one, {bad} different"
+    if bad != 0 { say "first difference: {first_bad}" }
+    test_assert("hinted rasters", n > 1500)
+    test_assert_int("hinted differences", bad, 0)
+    -- Same f32 vs f64 area sums as above (36 bytes of 313445 when this was written).
+    test_assert("hinted bytes off by one", off_by_one <= 50)
+}
+
 task main() {
     unhinted_glyphs_match_epaint()
+    hinted_glyphs_match_epaint()
 }
