@@ -1,0 +1,164 @@
+-- app.rs tests, the animation batch: the timeline, frame keys and playback, the onion skin.
+-- Each one is a Rust test of the same name, driven through acms::appharness.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::input::{KEY_PERIOD, KEY_COMMA, KEY_HOME, KEY_ENTER, KEY_F3, out_repaint_after}
+use self::editor::{ed_document}
+use self::document::{doc_sprite, doc_active_frame}
+use self::sprite::{sprite_frame_count, sprite_cel, sprite_pixel, cel_rect}
+use self::app::{app_reg, app_ed, app_flags, app_canvas}
+use self::commands::{cmd_run0}
+use self::timeline::{tl_cel_pos_x, tl_frame_pos_x, tl_pos_y}
+use self::appharness::{ah_with_sprite, ah_frame, ah_frame_at, ah_press, ah_command, ah_pointer_move, ah_pointer_button, ah_drag_pixels, ah_screen_x, ah_screen_y, ah_history}
+
+-- A sprite with three frames, the pencil having drawn a dot at x = 1, 2, 3 in turn.
+task three_frames() -> void {
+    ah_with_sprite()
+    for each x in 1..4 {
+        if x > 1 { ah_command("frame.new") }
+        ah_drag_pixels(0, [x], [0])
+    }
+    ah_command("frame.first")
+}
+
+-- Where each frame's cel on layer 1 starts ("-" for no cel), joined by spaces.
+task dots() -> word {
+    pilot s = doc_sprite(ed_document(app_ed))
+    pilot mut out = ""
+    for each f in 0..sprite_frame_count(s) {
+        if f > 0 { out = out + " " }
+        pilot c = sprite_cel(s, 1, f)
+        if c == 0 { out = out + "-" } else { out = out + "{cel_rect(c).x}" }
+    }
+    give back out
+}
+
+task shown_frame() -> int {
+    give back doc_active_frame(ed_document(app_ed))
+}
+
+task last_step() -> word {
+    pilot h = ah_history()
+    pilot mut at = 0
+    for each i in 0..h.byte_length() {
+        if h.substring(i, 3) == " | " { at = i + 3 }
+    }
+    give back h.substring(at, h.byte_length() - at)
+}
+
+-- A press and release at (x, y), then an empty frame (the Rust test's click).
+task click_at(x: num, y: num) -> void {
+    ah_pointer_move(x, y)
+    ah_pointer_button(x, y, 0, true)
+    ah_pointer_button(x, y, 0, false)
+    ah_frame()
+}
+
+-- Presses at (x0, y0), moves by (nx, 0), then to (x1, y1), releases there, then a frame.
+task drag_from_to(x0: num, y0: num, nx: num, x1: num, y1: num) -> void {
+    ah_pointer_move(x0, y0)
+    ah_pointer_button(x0, y0, 0, true)
+    ah_pointer_move(x0 + nx, y0)
+    ah_pointer_move(x1, y1)
+    ah_pointer_button(x1, y1, 0, false)
+    ah_frame()
+}
+
+task the_timeline_selects_and_moves_cels_and_frames() -> void {
+    three_frames()
+    test_assert_word("dots", "1 2 3", dots())
+
+    -- A click on a cel shows its frame and selects it.
+    pilot cx = tl_cel_pos_x(0, 2)
+    pilot cy = tl_pos_y
+    click_at(cx, cy)
+    test_assert_int("cel shows its frame", 2, shown_frame())
+    test_assert("range on layer 1", app_flags.range_layer == 1)
+    test_assert("range is frame 2", app_flags.range_anchor == 2 and app_flags.range_extent == 2)
+
+    -- Dragging a cel onto another moves its pixels there.
+    pilot fx = tl_cel_pos_x(0, 0)
+    pilot fy = tl_pos_y
+    pilot tx = tl_cel_pos_x(0, 1)
+    pilot ty = tl_pos_y
+    drag_from_to(fx, fy, 8.0, tx, ty)
+    test_assert_word("cel moved", "- 1 3", dots())
+    test_assert_word("Move Cel", "Move Cel", last_step())
+
+    -- Dragging a frame's number moves the whole frame.
+    pilot nx = tl_frame_pos_x(2)
+    pilot ny = tl_pos_y
+    pilot mx = tl_frame_pos_x(0)
+    pilot my = tl_pos_y
+    drag_from_to(nx, ny, -8.0, mx, my)
+    test_assert_word("frame moved", "3 - 1", dots())
+    test_assert_int("shows the moved frame", 0, shown_frame())
+
+    -- A click on a number shows that frame.
+    pilot bx = tl_frame_pos_x(1)
+    pilot by = tl_pos_y
+    click_at(bx, by)
+    test_assert_int("number shows its frame", 1, shown_frame())
+}
+
+task frame_keys_step_and_enter_plays_with_the_clock() -> void {
+    three_frames()
+    ah_press(0, KEY_PERIOD)
+    test_assert_int("Period", 1, shown_frame())
+    ah_press(0, KEY_COMMA)
+    ah_press(0, KEY_COMMA)
+    test_assert_int("Comma wraps", 2, shown_frame())
+    ah_press(0, KEY_HOME)
+    test_assert_int("Home", 0, shown_frame())
+
+    ah_frame_at(5.0)
+    cmd_run0(app_reg, app_flags, "playback.toggle")
+    test_assert("playing", app_flags.playing)
+    ah_frame_at(5.0)
+    -- The app asks to be drawn again when the next frame is due.
+    ah_frame_at(5.03125)
+    test_assert("repaint asked soon", out_repaint_after >= 0.0 and out_repaint_after <= 0.1)
+    test_assert_int("still frame 0", 0, shown_frame())
+    ah_frame_at(5.125)
+    test_assert_int("frame 1 at 5.125 s", 1, shown_frame())
+    ah_frame_at(5.25)
+    test_assert_int("frame 2 at 5.25 s", 2, shown_frame())
+    ah_frame_at(5.375)
+    test_assert_int("back to frame 0", 0, shown_frame())
+
+    -- Enter stops it, back on the frame it started from.
+    ah_frame_at(5.5)
+    test_assert_int("frame 2 at 5.5 s", 2, shown_frame())
+    ah_press(0, KEY_ENTER)
+    test_assert("stopped", not app_flags.playing)
+    test_assert_int("where it started", 0, shown_frame())
+    ah_press(0, KEY_ENTER)
+    test_assert("playing again", app_flags.playing)
+}
+
+task the_canvas_shows_the_frame_with_its_onion_skin() -> void {
+    three_frames()
+    -- Each frame shows only its own dot.
+    ah_command("frame.next")
+    ah_pointer_move(ah_screen_x(2), ah_screen_y(0))
+    ah_frame()
+    test_assert("hover on the dot", app_canvas.has_hover and (app_canvas.hover_color & 255) == 255)
+    ah_pointer_move(ah_screen_x(1), ah_screen_y(0))
+    ah_frame()
+    test_assert("hover beside it", app_canvas.has_hover and (app_canvas.hover_color & 255) == 0)
+
+    -- With the onion skin on, the neighbours are painted without disturbing the frame.
+    ah_press(0, KEY_F3)
+    test_assert("onion on", app_flags.onion_enabled)
+    ah_frame()
+    ah_drag_pixels(0, [5, 8], [5, 5])
+    pilot s = doc_sprite(ed_document(app_ed))
+    test_assert("drawn on frame 1", sprite_pixel(s, 1, 1, 6, 5) != 0)
+    test_assert_int("not on frame 0", 0, sprite_pixel(s, 1, 0, 6, 5))
+    test_assert_word("dots kept", "1 2 3", dots())
+}
+
+task main() {
+    the_timeline_selects_and_moves_cels_and_frames()
+    frame_keys_step_and_enter_plays_with_the_clock()
+    the_canvas_shows_the_frame_with_its_onion_skin()
+}

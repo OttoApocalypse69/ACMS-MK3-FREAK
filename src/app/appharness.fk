@@ -63,6 +63,13 @@ task ah_frame() -> void {
     app_frame_at(1280.0, 800.0, ah_time)
 }
 
+-- A frame with RawInput::time set: the clock jumps to `time` seconds (and steps on from
+-- there afterwards).
+task ah_frame_at(time: num) -> void {
+    ah_time = time
+    app_frame_at(1280.0, 800.0, ah_time)
+}
+
 -- A key press with these modifiers, then an empty frame.
 task ah_press(mods: int, key: int) -> void {
     raw_key(key, true, mods)
