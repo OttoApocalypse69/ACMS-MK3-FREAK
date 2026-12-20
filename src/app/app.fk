@@ -33,13 +33,13 @@ use self::settings::{settings_paths_user, settings_paths_in_dir, settings_load, 
 use self::iofile::{io_read_file, io_status, io_message}
 use self::text_edit::{text_edit_focused}
 use self::command_palette::{palette_show}
-use self::input::{ie_kind, ie_a, ie_b, ie_c, EV_KEY, EV_CUT, EV_COPY, EV_PASTE, KEY_X, KEY_C, KEY_V, MOD_COMMAND, input_push_key, close_requested, out_close, out_cancel_close, out_repaint_after, ctx_request_repaint_after}
+use self::input::{ie_kind, ie_a, ie_b, ie_c, EV_KEY, EV_CUT, EV_COPY, EV_PASTE, KEY_X, KEY_C, KEY_V, MOD_COMMAND, input_push_key, close_requested, out_close, out_cancel_close, out_repaint_after, ctx_request_repaint_after, in_dropped}
 use self::layouts::{P_CANVAS, P_TOOLS, P_TOOL_OPTIONS, P_COLOUR, P_PALETTE, P_LAYERS, P_TIMELINE, P_TILESET, P_HISTORY, P_PREVIEW, P_SCRIPT_CONSOLE, P_LOG, layout_default}
 use self::dock::{dock_tab_info, dock_tab_body_override, acms_dock_style, dock_begin, dock_next, dock_tab, dock_tab_ui, dock_leaf_end, dock_end}
 use self::appstate::{AppState, DLG_NONE, KC_BIND, KC_UNBIND, KC_CLEAR, KC_RESET, kc_kind, kc_command, kc_keys, kc_clear, log_push, app_state_new, st_any_unsaved_changes, st_tick_playback, st_open_document, st_document_title, st_title_of}
 use self::commands::{commands_new, cmd_run, cmd_run0}
 use self::recovery::{recovery_reset, recovery_check_at_start, recovery_clean_exit, recovery_tick}
-use self::command::{reg_get, params_new, params_with_int, params_free}
+use self::command::{reg_get, params_new, params_with_int, params_with_text, params_free}
 use self::editor::{ed_document_id_at}
 use self::timeline::{TimelineUi, timeline_ui_new, timeline}
 use self::canvas::{CanvasView, canvas_view_new, canvas}
@@ -191,6 +191,19 @@ task app_exit() -> void {
     recovery_clean_exit(app_flags)
 }
 
+-- file.open with a path, run as a command.
+task app_open_file(path: word) -> void {
+    pilot p = params_with_text(params_new(), "path", path)
+    cmd_run(app_reg, app_flags, "file.open", p)
+    params_free(p)
+}
+
+-- AcmsApp::open_files: files named on the command line (also how "Open with" and a double
+-- click on an .acms file reach the app).
+task app_open_files(paths: List<word>) -> void {
+    for each i in 0..paths.length() { app_open_file(paths[i]) }
+}
+
 -- AppState::open_document.
 task app_open_document(d: int) -> void {
     st_open_document(app_flags, d, "", false)
@@ -337,6 +350,8 @@ task app_pass_at(w: num, h: num, time: num) -> void {
     pilot style = theme_style(app_theme)
     fn_begin_pass(style_text_transfer(style))
     pilot root = ui_new_root(id_word("root"), style)
+    -- Files dropped onto the window are opened.
+    for each i in 0..in_dropped.length() { app_open_file(in_dropped[i]) }
     -- Closing the window is quitting, which asks before unsaved changes are lost.
     if close_requested() and not app_closing and st_any_unsaved_changes(app_flags) {
         out_cancel_close = true
