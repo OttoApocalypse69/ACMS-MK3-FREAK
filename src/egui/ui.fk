@@ -386,6 +386,37 @@ shape Response {
     close: bool
 }
 
+-- Response::union (a | b), into a: the rects joined, the flags of either; the id, layer and
+-- intrinsic size stay a's (the caller forgets the intrinsic size).
+task response_union(a: Response, b: Response) -> void {
+    a.rect = union(a.rect, b.rect)
+    a.interact_rect = union(a.interact_rect, b.interact_rect)
+    a.sense = a.sense | b.sense
+    a.enabled = a.enabled or b.enabled
+    a.contains_pointer = a.contains_pointer or b.contains_pointer
+    a.hovered = a.hovered or b.hovered
+    a.highlighted = a.highlighted or b.highlighted
+    a.clicked = a.clicked or b.clicked
+    a.fake_clicked = a.fake_clicked or b.fake_clicked
+    a.secondary_clicked = a.secondary_clicked or b.secondary_clicked
+    a.middle_clicked = a.middle_clicked or b.middle_clicked
+    a.double_clicked = a.double_clicked or b.double_clicked
+    a.triple_clicked = a.triple_clicked or b.triple_clicked
+    a.long_touched = a.long_touched or b.long_touched
+    a.pointer_down_on = a.pointer_down_on or b.pointer_down_on
+    a.dragged = a.dragged or b.dragged
+    a.drag_started = a.drag_started or b.drag_started
+    a.drag_stopped = a.drag_stopped or b.drag_stopped
+    if not a.has_ipos and b.has_ipos {
+        a.has_ipos = true
+        a.ipx = b.ipx
+        a.ipy = b.ipy
+    }
+    a.has_focus = a.has_focus or b.has_focus
+    a.changed = a.changed or b.changed
+    a.close = a.close or b.close
+}
+
 task sense_interactive(sense: int) -> bool {
     give back (sense & 3) != 0
 }
