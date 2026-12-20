@@ -8,6 +8,7 @@
 -- for the rasterizer.
 use self::mesh::{TEX_USER}
 use self::image::{Image, img_clone, img_free, img_none}
+use self::heap::{hp_copy}
 
 pilot mut tx_next = 1
 pilot mut tx_ids: List<int> = []
@@ -16,6 +17,13 @@ pilot mut tx_linear: List<bool> = []
 pilot mut tx_repeat: List<bool> = []
 -- Bumped whenever a texture's pixels change, so a painter knows to upload it again.
 pilot mut tx_gen: List<int> = []
+-- What changed since the painter last took it (tx_take_dirty): all of it (tx_full), or the
+-- rectangle tx_d* (x0, y0, x1, y1 exclusive; x0 < 0 = nothing).
+pilot mut tx_full: List<bool> = []
+pilot mut tx_dx0: List<int> = []
+pilot mut tx_dy0: List<int> = []
+pilot mut tx_dx1: List<int> = []
+pilot mut tx_dy1: List<int> = []
 
 -- Forgets every texture (a new Context).
 task tx_reset() -> void {
@@ -26,6 +34,11 @@ task tx_reset() -> void {
     tx_linear.clear()
     tx_repeat.clear()
     tx_gen.clear()
+    tx_full.clear()
+    tx_dx0.clear()
+    tx_dy0.clear()
+    tx_dx1.clear()
+    tx_dy1.clear()
 }
 
 -- Context::load_texture: a new texture showing a copy of img. linear: smoothed when
@@ -38,6 +51,11 @@ task tx_load(img: Image, linear: bool, wrap: bool) -> int {
     tx_linear.push(linear)
     tx_repeat.push(wrap)
     tx_gen.push(1)
+    tx_full.push(true)
+    tx_dx0.push(-1)
+    tx_dy0.push(-1)
+    tx_dx1.push(-1)
+    tx_dy1.push(-1)
     give back id
 }
 
@@ -55,6 +73,45 @@ task tx_set(id: int, img: Image) -> void {
     img_free(tx_imgs[k])
     tx_imgs[k] = img_clone(img)
     tx_gen[k] = tx_gen[k] + 1
+    tx_full[k] = true
+}
+
+-- TextureHandle::set_partial with the region (x, y, w, h) of img, an image the size of the
+-- texture: only that part is copied, in place (no new image, so nothing for the heap to
+-- compact), and only that part goes up to the GPU. Another size sets the whole texture.
+task tx_set_region(id: int, img: Image, x: int, y: int, w: int, h: int) -> void {
+    pilot k = tx_find(id)
+    if k < 0 { give back }
+    pilot dst = tx_imgs[k]
+    if dst.w != img.w or dst.h != img.h {
+        tx_set(id, img)
+        give back
+    }
+    if w <= 0 or h <= 0 { give back }
+    for each row in y..y + h { hp_copy(img.px, row * img.w + x, dst.px, row * dst.w + x, w) }
+    tx_gen[k] = tx_gen[k] + 1
+    if tx_full[k] { give back }
+    if tx_dx0[k] < 0 {
+        tx_dx0[k] = x
+        tx_dy0[k] = y
+        tx_dx1[k] = x + w
+        tx_dy1[k] = y + h
+        give back
+    }
+    if x < tx_dx0[k] { tx_dx0[k] = x }
+    if y < tx_dy0[k] { tx_dy0[k] = y }
+    if x + w > tx_dx1[k] { tx_dx1[k] = x + w }
+    if y + h > tx_dy1[k] { tx_dy1[k] = y + h }
+}
+
+-- For a painter that has just uploaded texture index k (whole or in part): nothing is
+-- pending any more.
+task tx_clear_dirty(k: int) -> void {
+    tx_full[k] = false
+    tx_dx0[k] = -1
+    tx_dy0[k] = -1
+    tx_dx1[k] = -1
+    tx_dy1[k] = -1
 }
 
 -- Context::forget_image.
