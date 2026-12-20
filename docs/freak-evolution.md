@@ -26,6 +26,8 @@ but is slow or surprising), **wish** (an API that would make code clearer).
 | gap | No float32 arithmetic (egui rounds through f32 everywhere) | `src/ui/fmath.fk` `f32r`: round a `num` to the nearest f32 with Veltkamp splitting, called after every operation to match Rust bit for bit | `float32` as a real value type with f32 arithmetic in both backends |
 | gap | No exponent literals (`1e300` fails) | `"inf".to_num()`, `1.0 / zero` | Exponent literals |
 | trap | Two modules with the same key in `hangar.toml` (ACMS has `palette` for the colour palette, so the command palette couldn't be `palette` too) fail the build, and module keys are global names | Named it `command_palette` | Module keys scoped by folder (`app::palette`), or a clear duplicate-key diagnostic naming both files |
+| trap | `xs = []` on a module-level `List<int>`/`List<bool>` is a type error: the empty literal is taken as `List<word>` | `xs.clear()` instead (`src/app/recovery.fk`); a typed `pilot mut ys: List<int> = []` then `xs = ys` also works | Infer the empty literal from the assignment target |
+| gap | No threads in V3.5 (recovery.rs writes autosave copies on a thread of its own so drawing is not held up) | `src/app/recovery.fk` writes them on the UI thread; a round of many big sprites will stall a frame | Threads (std::thread is planned) or an async file write |
 
 ## Standard library
 
@@ -41,7 +43,8 @@ but is slow or surprising), **wish** (an API that would make code clearer).
 | gap | No char iteration on `word` (bytes only) | Text cursors walk UTF-8 by hand (`char_count`, `byte_of_char`, `chars_of` in `src/egui/text_select.fk`) | `word.chars()` / `word.char_count()` and char-indexed slicing |
 | gap | No bulk copy between `ffi` memory and a `ByteBuffer`: clipboard data (PNGs, text) is copied byte by byte with `ffi::read_u8`/`write_u8` (`clip_read_property`, `clip_answer` in `src/gpu/glx.fk`) | Byte loops (fine for sprite-sized PNGs) | `ffi::copy_to_buffer(ptr, n) -> ByteBuffer` and `ffi::copy_from_buffer(ptr, buf)` |
 | trap | `use std::time` is refused ("unsupported standard module") although `time::monotonic_ns()` and `time::sleep(ms)` work with no import at all | Call `time::` without a `use` | Accept `use std::time` like `std::math`, or document which std modules are built in |
-| wish | No file modification time in `fs` | Not needed yet; any "newer than" check (autosave, recovery) will want it | `fs::modified_ms` (Freak-lang #439 added `result_changed_ms`; a plain mtime helper would cover apps) |
+| trap | File modification times are milliseconds (`fs::stat_checked` + `fs::result_modified_ms`); a file rewritten within the same millisecond looks untouched | The recovery test checks "not written again" by leaving other bytes in the copy's place (`tests/recovery_test.fk`) | Nanosecond times, as Rust's `Metadata::modified` gives |
+| gap | No file locks in `std::fs` (recovery.rs holds `File::try_lock` on a per-app lock file so a running app's copies are not taken for a crashed one's) | `flock(2)` through `extern [C, load="libc.so.6"]` in `src/app/recovery.fk`: Linux only | `fs::try_lock` / `fs::unlock` on an open file (flock on Unix, LockFileEx on Windows) |
 
 ## Tooling
 
