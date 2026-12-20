@@ -2,8 +2,9 @@
 --
 --     tools/window/run.sh                     (Linux, needs DISPLAY with GL)
 --
--- The menu bar and the start screen's buttons are not ported yet, so it opens a new
--- sprite straight away: ACMS_NEW=WxH (default 64x64). ACMS_FPS=1 prints frame times every
+-- Files named on the command line are opened (several are fine); without any it opens a
+-- new sprite straight away: ACMS_NEW=WxH (default 64x64). Files dropped onto the window
+-- (XDND) are opened too. ACMS_FPS=1 prints frame times every
 -- two seconds. ACMS_SCRIPT plays scripted input (acms::inputscript format, pass numbers
 -- counted from the first frame) and ACMS_FRAMES=n quits after n frames: for unattended
 -- runs and screenshots. Preferences, the session (recent files, panel layout) and the
@@ -11,8 +12,11 @@
 -- "none" for no files).
 use self::atlas::{TF_TWO_COVERAGE, at_new}
 use self::font::{fn_forget_allocations}
-use self::app::{app_init, app_frame_at, app_file_new, app_use_files, app_use_system_clipboard, app_exit, app_flags}
-use self::glx::{gw_open, gw_close, gw_swap, gw_poll, gw_error, gw_closed, gw_close_asked, gw_w, gw_h, gw_clip_set_text}
+use self::app::{app_init, app_frame_at, app_file_new, app_open_files, app_use_files, app_use_system_clipboard, app_exit, app_flags}
+use self::icondata::{icon_png}
+use self::png::{png_decode}
+use self::image::{img_get, img_free}
+use self::glx::{gw_set_app_id, gw_set_min_size, gw_set_icon, gw_open, gw_close, gw_swap, gw_poll, gw_error, gw_closed, gw_close_asked, gw_w, gw_h, gw_clip_set_text}
 use self::input::{out_close, out_cancel_close, out_has_copy, out_copy, out_copy_taken}
 use self::gpaint::{gp_tessellate, gp_sync_textures, gp_fill, gp_draw}
 use self::inputscript::{script_load, script_queue}
@@ -32,6 +36,23 @@ task read_size(text: word) -> void {
     }
 }
 
+-- The window icon (main.rs window_icon), as _NET_WM_ICON wants it: 0xAARRGGBB.
+task set_icon() -> void {
+    pilot png = icon_png()
+    pilot img = png_decode(png)
+    png.release()
+    if img.w == 0 { give back }
+    pilot mut argb: List<int> = []
+    for each y in 0..img.h {
+        for each x in 0..img.w {
+            pilot c = img_get(img, x, y)
+            argb.push((c & 255) * 16777216 + c / 256)
+        }
+    }
+    gw_set_icon(img.w, img.h, argb)
+    img_free(img)
+}
+
 task main() {
     at_new(2048, 32, TF_TWO_COVERAGE)
     fn_forget_allocations()
@@ -39,13 +60,22 @@ task main() {
     -- ACMS_CONFIG: the folder to keep preferences, session and keymap in; "none" for none.
     pilot config = process::env("ACMS_CONFIG")
     if config != "none" { app_use_files(config) }
+    -- Files named on the command line are opened, which is also how "Open with" and a
+    -- double click on an .acms file reach the app. Without any, a new sprite is open.
+    pilot mut files: List<word> = []
+    for each i in 1..process::args_count() { files.push(process::arg(i)) }
     read_size(process::env("ACMS_NEW"))
-    app_file_new(nw_w, nw_h)
+    if files.length() == 0 { app_file_new(nw_w, nw_h) }
+    app_open_files(files)
     app_use_system_clipboard()
-    if not gw_open(1280, 800, "ACMS") {
+    if not gw_open(1280, 800, "ACMS mk3") {
         say "acms-window: " + gw_error
         process::exit(1)
     }
+    -- main.rs ViewportBuilder: with_app_id, with_min_inner_size and with_icon.
+    gw_set_app_id("acms-mk3")
+    gw_set_min_size(640, 400)
+    set_icon()
     pilot show_fps = process::env("ACMS_FPS") != ""
     pilot script = process::env("ACMS_SCRIPT")
     if script != "" { script_load(script) }
