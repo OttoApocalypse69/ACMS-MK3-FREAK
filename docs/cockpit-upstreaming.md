@@ -69,3 +69,8 @@ to OpenGL. Its pixels and shapes are checked against Rust egui pass by pass.
 - Baked fonts only: other fonts or sizes need the font baker run ahead of time.
 - V3.5 shapes can't hold lists, so state lives in module-level parallel lists keyed by
   ids. That is fine for one UI per process, which is cockpit's model too.
+- One Context per process: egui's Context state (input, memory, layers, focus) is module
+  globals, so a second "fresh" Context in the same process (a test harness starting a new
+  app) inherits whatever the last one left. `raw_pointer_gone` and `input_forget_keys`
+  cover the pointer and held keys today; cockpit should grow one `ctx_reset` that clears
+  every Context global, the way Rust's tests get a new `egui::Context` per harness.
