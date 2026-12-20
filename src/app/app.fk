@@ -176,6 +176,12 @@ task app_apply_keymap_changes() -> void {
     }
 }
 
+-- AcmsApp::use_system_clipboard: copied images also go to the system clipboard, and
+-- pasting takes images from it (main.rs turns this on; tests leave it off).
+task app_use_system_clipboard() -> void {
+    app_flags.system_clipboard = true
+}
+
 -- What has to happen when the app closes normally.
 task app_exit() -> void {
     settings_save_session(app_flags)
