@@ -15,7 +15,7 @@ use self::text_edit::{te_singleline, te_hint, te_desired_width, te_show}
 use self::scroll::{scroll_begin, scroll_end, scroll_vertical, scroll_max_height}
 use self::popup::{modal_begin_at, modal_end, mo_should_close}
 use self::keymap::{shortcuts_text}
-use self::appstate::{AppState}
+use self::appstate::{AppState, DLG_NONE}
 use self::commands::{cmd_is_enabled}
 
 pilot PL_WIDTH = 520.0
@@ -145,6 +145,12 @@ task palette_matching(reg: int, query: word) -> List<int> {
 -- show: the palette if it is open. Gives back the id of the command picked, or "".
 task palette_show(root: Ui, reg: int, st: AppState) -> word {
     if not st.palette_open { give back "" }
+    -- A dialog opened over it (a shortcut such as Ctrl+N): the palette closes, so its keys
+    -- (Enter above all) can't run its selection behind the dialog.
+    if st.dlg_kind != DLG_NONE {
+        st.palette_open = false
+        give back ""
+    }
     -- Taken before the text field sees them: the arrows move the selection, not the text
     -- cursor, and Enter does not just unfocus the field.
     pilot up = count_and_consume_key(0, KEY_ARROW_UP)
@@ -156,11 +162,17 @@ task palette_show(root: Ui, reg: int, st: AppState) -> word {
     pilot field = te_desired_width(te_hint(te_singleline(st.palette_query), "Type a command…"), 1.0 / 0.0)
     pilot search = te_show(u, field)
     st.palette_query = field.text
+    -- The selection starts at the top when the palette opens or the search changes: bring
+    -- it into view then too (the list keeps its scroll offset between openings).
+    pilot mut reset = st.palette_focus
     if st.palette_focus {
         st.palette_focus = false
         request_focus(search.id)
     }
-    if search.changed { st.palette_selected = 0 }
+    if search.changed {
+        st.palette_selected = 0
+        reset = true
+    }
     pilot cmds = palette_matching(reg, st.palette_query)
     pilot moved = up + down > 0
     pilot mut sel = st.palette_selected + down - up
@@ -183,7 +195,7 @@ task palette_show(root: Ui, reg: int, st: AppState) -> word {
             pilot enabled = cmd_is_enabled(reg, st, id)
             pilot selected = i == sel
             pilot row = palette_row(su, cmd_name(c), shortcuts_text(id), selected, enabled)
-            if selected and moved { response_scroll_to_me(row, -1.0) }
+            if selected and (moved or reset) { response_scroll_to_me(row, -1.0) }
             if enabled and (row.clicked or (selected and enter)) { picked = id }
         }
         scroll_end(u, sp)
