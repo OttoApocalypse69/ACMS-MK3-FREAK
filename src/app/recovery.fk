@@ -208,6 +208,33 @@ task write_copy(st: AppState, folder: word, id: int) -> word {
 task recovery_autosave(st: AppState, wait: bool) -> void {
     pilot folder = st.p_recovery
     if folder == "" { give back }
+    recovery_cleanup(st)
+    for each k in 0..ed_document_count(st.ed) {
+        pilot id = ed_document_id_at(st.ed, k)
+        pilot revision = doc_revision(ed_document_by_id(st.ed, id))
+        pilot at = saved_at(id)
+        pilot fresh = at >= 0 and rc_saved_revs[at] == revision
+        if st_is_unsaved(st, id) and not fresh {
+            pilot problem = write_copy(st, folder, id)
+            if problem != "" {
+                -- Not counted as kept: the next round tries again.
+                log_push("Autosave: " + problem)
+            } else if at >= 0 {
+                rc_saved_revs[at] = revision
+            } else {
+                rc_saved_ids.push(id)
+                rc_saved_revs.push(revision)
+            }
+        }
+    }
+}
+
+-- Removes the copies of sprites that were saved or closed since they were kept. Runs every
+-- frame (recovery_tick), not only with the autosave rounds: a crash in between must not
+-- offer changes that were thrown away, or an older state of a file that was saved since.
+task recovery_cleanup(st: AppState) -> void {
+    pilot folder = st.p_recovery
+    if folder == "" { give back }
     pilot mut i = 0
     while i < rc_saved_ids.length() {
         pilot id = rc_saved_ids[i]
@@ -218,26 +245,13 @@ task recovery_autosave(st: AppState, wait: bool) -> void {
             i = i + 1
         }
     }
-    for each k in 0..ed_document_count(st.ed) {
-        pilot id = ed_document_id_at(st.ed, k)
-        pilot revision = doc_revision(ed_document_by_id(st.ed, id))
-        pilot at = saved_at(id)
-        pilot fresh = at >= 0 and rc_saved_revs[at] == revision
-        if st_is_unsaved(st, id) and not fresh {
-            if at >= 0 { rc_saved_revs[at] = revision } else {
-                rc_saved_ids.push(id)
-                rc_saved_revs.push(revision)
-            }
-            pilot problem = write_copy(st, folder, id)
-            if problem != "" { log_push("Autosave: " + problem) }
-        }
-    }
 }
 
 -- Autosaves when the interval set in the preferences has passed. `now` is the app's clock,
 -- in seconds. Gives back how many seconds to wait before the next call is worth making, or
 -- -1.0 if autosave is off or nothing needs saving.
 task recovery_tick(st: AppState, now: num) -> num {
+    if rc_saved_ids.length() > 0 { recovery_cleanup(st) }
     pilot minutes = st.autosave_minutes
     if minutes == 0 or st.p_recovery == "" { give back -1.0 }
     pilot interval = minutes.to_num() * 60.0
