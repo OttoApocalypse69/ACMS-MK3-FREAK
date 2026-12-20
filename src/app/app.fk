@@ -33,10 +33,10 @@ use self::settings::{settings_paths_user, settings_paths_in_dir, settings_load, 
 use self::iofile::{io_read_file, io_status, io_message}
 use self::text_edit::{text_edit_focused}
 use self::command_palette::{palette_show}
-use self::input::{ie_kind, ie_a, ie_b, ie_c, EV_KEY, EV_CUT, EV_COPY, EV_PASTE, KEY_X, KEY_C, KEY_V, MOD_COMMAND, input_push_key, close_requested, out_close, out_cancel_close}
+use self::input::{ie_kind, ie_a, ie_b, ie_c, EV_KEY, EV_CUT, EV_COPY, EV_PASTE, KEY_X, KEY_C, KEY_V, MOD_COMMAND, input_push_key, close_requested, out_close, out_cancel_close, out_repaint_after, ctx_request_repaint_after}
 use self::layouts::{P_CANVAS, P_TOOLS, P_TOOL_OPTIONS, P_COLOUR, P_PALETTE, P_LAYERS, P_TIMELINE, P_TILESET, P_HISTORY, P_PREVIEW, P_SCRIPT_CONSOLE, P_LOG, layout_default}
 use self::dock::{dock_tab_info, dock_tab_body_override, acms_dock_style, dock_begin, dock_next, dock_tab, dock_tab_ui, dock_leaf_end, dock_end}
-use self::appstate::{AppState, DLG_NONE, KC_BIND, KC_UNBIND, KC_CLEAR, KC_RESET, kc_kind, kc_command, kc_keys, kc_clear, log_push, app_state_new, st_any_unsaved_changes, st_open_document, st_document_title, st_title_of}
+use self::appstate::{AppState, DLG_NONE, KC_BIND, KC_UNBIND, KC_CLEAR, KC_RESET, kc_kind, kc_command, kc_keys, kc_clear, log_push, app_state_new, st_any_unsaved_changes, st_tick_playback, st_open_document, st_document_title, st_title_of}
 use self::commands::{commands_new, cmd_run, cmd_run0}
 use self::command::{reg_get, params_new, params_with_int, params_free}
 use self::editor::{ed_document_id_at}
@@ -294,6 +294,7 @@ task app_frame(time: num) -> void {
 task app_frame_at(w: num, h: num, time: num) -> void {
     out_close = false
     out_cancel_close = false
+    out_repaint_after = -1.0
     app_pass_at(w, h, time)
     while ctx_another_pass() { app_pass_at(w, h, time) }
 }
@@ -337,6 +338,10 @@ task app_pass_at(w: num, h: num, time: num) -> void {
         out_cancel_close = true
         cmd_run0(app_reg, app_flags, "app.quit")
     }
+    -- A playing animation moves on with the clock, and asks to be drawn again when its
+    -- next frame is due.
+    pilot wait = st_tick_playback(app_flags, time)
+    if wait >= 0 { ctx_request_repaint_after(wait.to_num() / 1000.0) }
     -- A dialog is modal: shortcuts wait until it is closed.
     if app_flags.dlg_kind == DLG_NONE {
         if not text_edit_focused() { adapt_clipboard_keys() }

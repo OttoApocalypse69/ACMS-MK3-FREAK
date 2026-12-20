@@ -735,6 +735,14 @@ task close_requested() -> bool {
 pilot mut out_close = false
 pilot mut out_cancel_close = false
 
+-- Context::request_repaint_after: the soonest a frame asked to be drawn again, in seconds
+-- (-1 when none asked). Whoever runs the frame sets it back to -1 before it.
+pilot mut out_repaint_after = -1.0
+
+task ctx_request_repaint_after(seconds: num) -> void {
+    if out_repaint_after < 0.0 or seconds < out_repaint_after { out_repaint_after = seconds }
+}
+
 -- PlatformOutput's OutputCommand::CopyText (ctx.copy_text): out_has_copy and the text, for
 -- the window to put on the system clipboard. It stays until the window takes it (sets
 -- out_has_copy back to false), like the output eframe takes after each frame.
