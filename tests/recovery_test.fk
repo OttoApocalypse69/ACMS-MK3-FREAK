@@ -1,0 +1,333 @@
+-- recovery.rs tests: autosave copies, the interval, a normal exit, recovering after a crash,
+-- discarding, damaged copies, the copies of a running app, and no recovery folder.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use std::string::{string_contains}
+use self::testkit::{testkit_temp_path}
+use self::acms::{acms_load}
+use self::sprite::{sprite_equal, sprite_free, sprite_pixel}
+use self::editor::{ed_document_count, ed_document_id_at, ed_document_by_id}
+use self::document::{doc_sprite}
+use self::appstate::{AppState, DLG_NONE, DLG_RECOVER, DLG_MESSAGE, log_len, log_at, st_any_unsaved_changes, st_has_unsaved_changes, st_is_unsaved, st_has_path_of, st_path_of}
+use self::settings::{settings_paths_in_dir}
+use self::recovery::{rc_found, recovery_reset, recovery_check_at_start, recovery_autosave, recovery_tick, recovery_clean_exit, leftover_title, leftover_has_target, leftover_target, rc_original, rc_has_original, try_lock}
+use self::command::{params_new, params_with_bool, params_with_int}
+use self::cmdfixture::{fixture_new, fixture_with_sprite, run, run_with, is_enabled, size_params, path_params, sprite_of, draw_line, pixel, FX_RED}
+
+pilot mut dir_counter = 0
+
+task temp_dir(name: word) -> word {
+    dir_counter = dir_counter + 1
+    pilot dir = testkit_temp_path("{name}-{dir_counter}")
+    fs::result_release(fs::mkdir_checked(dir))
+    give back dir
+}
+
+-- A new app keeping its files in dir (the last one's lock let go, as dropping it would).
+task fixture_in(dir: word) -> AppState {
+    recovery_reset()
+    pilot st = fixture_new()
+    settings_paths_in_dir(st, dir)
+    recovery_check_at_start(st)
+    give back st
+}
+
+task new_sprite(st: AppState) -> void {
+    run_with(st, "file.new", size_params(16, 16))
+}
+
+-- The files in the recovery folder, sorted, without the running app's lock.
+task copies(dir: word) -> List<word> {
+    pilot mut names: List<word> = []
+    pilot t = fs::list_dir_checked(dir + "/recovery")
+    if fs::result_ok(t) {
+        for each i in 0..fs::result_count(t) {
+            pilot name = fs::result_entry(t, i)
+            pilot n = name.length()
+            if not (n >= 5 and name.substring(n - 5, 5) == ".lock") { names.push(name) }
+        }
+    }
+    fs::result_release(t)
+    for each i in 1..names.length() {
+        pilot mut j = i
+        while j > 0 and less(names[j], names[j - 1]) {
+            pilot tmp = names[j]
+            names[j] = names[j - 1]
+            names[j - 1] = tmp
+            j = j - 1
+        }
+    }
+    give back names
+}
+
+task less(a: word, b: word) -> bool {
+    pilot n = a.byte_length()
+    pilot m = b.byte_length()
+    for each i in 0..n {
+        if i >= m { give back false }
+        if a.byte_at(i) != b.byte_at(i) { give back a.byte_at(i) < b.byte_at(i) }
+    }
+    give back n < m
+}
+
+task joined(xs: List<word>) -> word {
+    pilot mut out = ""
+    for each i in 0..xs.length() {
+        if i > 0 { out = out + " " }
+        out = out + xs[i]
+    }
+    give back out
+}
+
+-- Whether the sprite in the file is the same as the active document's.
+task file_has_sprite(path: word, st: AppState) -> bool {
+    pilot s = acms_load(path)
+    if s < 0 { give back false }
+    pilot same = sprite_equal(s, sprite_of(st))
+    sprite_free(s)
+    give back same
+}
+
+task ends_with(w: word, tail: word) -> bool {
+    pilot n = w.length()
+    pilot k = tail.length()
+    give back n >= k and w.substring(n - k, k) == tail
+}
+
+task sprites_with_unsaved_changes_are_copied_and_the_copies_follow_them() -> void {
+    pilot dir = temp_dir("autosave")
+    pilot st = fixture_in(dir)
+    test_assert("no dialog at start", st.dlg_kind == DLG_NONE)
+    new_sprite(st)
+    -- Nothing has changed yet: nothing to keep.
+    recovery_autosave(st, true)
+    test_assert_int("no copies yet", copies(dir).length(), 0)
+
+    draw_line(st, 3)
+    recovery_autosave(st, true)
+    pilot first = copies(dir)
+    test_assert_int("a kept and its note", first.length(), 2)
+    test_assert("kept, then note", ends_with(first[0], ".acms") and ends_with(first[1], ".json"))
+    pilot kept = dir + "/recovery/" + first[0]
+    test_assert("the kept is the sprite", file_has_sprite(kept, st))
+    -- No change, no new kept (what is in its place stays); a change, and the kept has it.
+    fs::write(kept, "left alone")
+    recovery_autosave(st, true)
+    test_assert("not written again", fs::read(kept) == "left alone")
+    draw_line(st, 6)
+    recovery_autosave(st, true)
+    test_assert("the kept has the change", file_has_sprite(kept, st))
+
+    -- A second sprite gets a kept of its own.
+    new_sprite(st)
+    draw_line(st, 1)
+    recovery_autosave(st, true)
+    test_assert_int("two copies and notes", copies(dir).length(), 4)
+
+    -- Saved: its kept goes. Closed without saving: so does the other.
+    run_with(st, "file.save_as", path_params(dir + "/mine.acms"))
+    recovery_autosave(st, true)
+    test_assert_word("only the first left", joined(copies(dir)), joined(first))
+    run(st, "file.close")
+    run_with(st, "file.close", params_with_bool(params_new(), "discard", true))
+    recovery_autosave(st, true)
+    test_assert_int("no copies left", copies(dir).length(), 0)
+    for each i in 0..log_len() {
+        test_assert("nothing about autosave in the log: " + log_at(i), not string_contains(log_at(i), "Autosave"))
+    }
+}
+
+task autosave_follows_the_interval_in_the_preferences() -> void {
+    pilot dir = temp_dir("autosave-tick")
+    pilot st = fixture_in(dir)
+    st.autosave_minutes = 2
+    new_sprite(st)
+    -- With nothing unsaved there is no reason to be woken.
+    test_assert("nothing to wake for", recovery_tick(st, 0.0) < 0.0)
+    draw_line(st, 3)
+    -- The clock starts at the first look; nothing is written before the interval is up.
+    test_assert("110 s to go", recovery_tick(st, 10.0) == 110.0)
+    test_assert("1 s to go", recovery_tick(st, 119.0) == 1.0)
+    test_assert_int("not written yet", copies(dir).length(), 0)
+    test_assert("written, the next in 120 s", recovery_tick(st, 120.5) == 120.0)
+    test_assert_int("written", copies(dir).length(), 2)
+
+    -- Switched off, nothing happens however long it takes.
+    st.autosave_minutes = 0
+    draw_line(st, 5)
+    test_assert("off", recovery_tick(st, 100000.0) < 0.0)
+    test_assert("the kept is the older sprite", not file_has_sprite(dir + "/recovery/" + copies(dir)[0], st))
+}
+
+task a_normal_exit_leaves_nothing_behind() -> void {
+    pilot dir = temp_dir("autosave-exit")
+    pilot st = fixture_in(dir)
+    new_sprite(st)
+    draw_line(st, 3)
+    recovery_autosave(st, false)
+    recovery_clean_exit(st)
+    test_assert_int("nothing left", copies(dir).length(), 0)
+    test_assert("not asked next time", fixture_in(dir).dlg_kind == DLG_NONE)
+}
+
+-- Leaves two autosaved sprites behind, as a crash would: one that had a file, one new.
+task crashed(dir: word) -> word {
+    pilot st = fixture_in(dir)
+    pilot saved = dir + "/hero.acms"
+    new_sprite(st)
+    run_with(st, "file.save_as", path_params(saved))
+    draw_line(st, 3)
+    new_sprite(st)
+    draw_line(st, 9)
+    recovery_autosave(st, true)
+    give back saved
+}
+
+task after_a_crash_the_sprites_are_offered_and_recovered() -> void {
+    pilot dir = temp_dir("recover")
+    pilot saved = crashed(dir)
+
+    pilot st = fixture_in(dir)
+    test_assert("asked", st.dlg_kind == DLG_RECOVER)
+    st.dlg_kind = DLG_NONE
+    test_assert_int("two found", rc_found.length(), 2)
+    test_assert_word("first title", leftover_title(0), "hero.acms")
+    test_assert_word("second title", leftover_title(1), "Untitled")
+
+    run(st, "file.recover")
+    test_assert("no dialog", st.dlg_kind == DLG_NONE)
+    test_assert_int("two sprites open", ed_document_count(st.ed), 2)
+    -- Both are back with what was drawn, and both count as unsaved.
+    test_assert("unsaved changes", st_any_unsaved_changes(st))
+    pilot a = ed_document_id_at(st.ed, 0)
+    pilot b = ed_document_id_at(st.ed, 1)
+    test_assert("both unsaved", st_is_unsaved(st, a) and st_is_unsaved(st, b))
+    test_assert("the first has its file", st_has_path_of(st, a) and st_path_of(st, a) == saved)
+    test_assert("the second has none", not st_has_path_of(st, b))
+    pilot first = doc_sprite(ed_document_by_id(st.ed, a))
+    test_assert_int("the first's line", sprite_pixel(first, 1, 0, 5, 3), FX_RED)
+    test_assert_int("the second's line", pixel(st, 5, 9), FX_RED)
+    -- The file on disk still has the old picture: recovering changed nothing there.
+    pilot on_disk = acms_load(saved)
+    test_assert("the file is unchanged", not sprite_equal(on_disk, first))
+    sprite_free(on_disk)
+    -- The copies are gone, and the question is not asked again.
+    test_assert_int("no copies", copies(dir).length(), 0)
+    test_assert("file.recover disabled", not is_enabled(st, "file.recover"))
+
+    -- Saving a recovered sprite goes to its own file, and then it is saved.
+    run_with(st, "doc.activate", params_with_int(params_new(), "doc", a))
+    run(st, "file.save")
+    test_assert("saved", not st_has_unsaved_changes(st))
+    test_assert("the file has it now", file_has_sprite(saved, st))
+    -- (Last: the open sprites' parked state is module-wide, so a second app here would
+    -- take it over.)
+    pilot again = fixture_in(dir)
+    test_assert("not asked again", again.dlg_kind == DLG_NONE)
+}
+
+task recovered_sprites_can_be_discarded_or_left_for_later() -> void {
+    pilot dir = temp_dir("recover-discard")
+    crashed(dir)
+    -- Later: the dialog is closed, the copies stay, and the question comes again.
+    pilot st = fixture_in(dir)
+    st.dlg_kind = DLG_NONE
+    test_assert_int("copies stay", copies(dir).length(), 4)
+    test_assert("file.recover enabled", is_enabled(st, "file.recover"))
+
+    pilot st2 = fixture_in(dir)
+    test_assert("asked again", st2.dlg_kind == DLG_RECOVER)
+    st2.dlg_kind = DLG_NONE
+    run_with(st2, "file.recover", params_with_bool(params_new(), "discard", true))
+    test_assert_int("nothing opened", ed_document_count(st2.ed), 0)
+    test_assert_int("copies gone", copies(dir).length(), 0)
+}
+
+task a_damaged_copy_is_reported_and_kept() -> void {
+    pilot dir = temp_dir("recover-damaged")
+    pilot folder = dir + "/recovery"
+    fs::result_release(fs::mkdir_checked(folder))
+    fs::write(folder + "/1-1.acms", "not a sprite")
+    pilot st = fixture_in(dir)
+    test_assert("asked", st.dlg_kind == DLG_RECOVER)
+    st.dlg_kind = DLG_NONE
+    -- No note next to it: it is offered all the same, as a sprite without a file.
+    test_assert_word("untitled", leftover_title(0), "Untitled")
+    run(st, "file.recover")
+    test_assert("a message", st.dlg_kind == DLG_MESSAGE)
+    test_assert("it says so: " + st.dlg_text, string_contains(st.dlg_text, "Could not recover"))
+    test_assert_word("the kept stays", joined(copies(dir)), "1-1.acms")
+    test_assert_int("nothing opened", ed_document_count(st.ed), 0)
+}
+
+task the_copies_of_an_app_that_is_still_running_are_left_alone() -> void {
+    pilot dir = temp_dir("recover-running")
+    pilot folder = dir + "/recovery"
+    fs::result_release(fs::mkdir_checked(folder))
+    -- Another app, number 1, is running: it holds its lock.
+    pilot other = try_lock(folder + "/1.lock")
+    test_assert("the other app's lock", other >= 0)
+    fs::write(folder + "/1-1.acms", "a sprite being worked on")
+    -- App number 2 crashed: its lock is there, but nobody holds it.
+    fs::write(folder + "/2.lock", "")
+    fs::write(folder + "/2-1.acms", "a sprite left behind")
+
+    pilot st = fixture_in(dir)
+    test_assert_int("one found", rc_found.length(), 1)
+    test_assert_word("the crashed app's", rc_found[0], folder + "/2-1.acms")
+    -- Discarding what was left behind does not touch the running app's kept.
+    run_with(st, "file.recover", params_with_bool(params_new(), "discard", true))
+    test_assert("the running app's kept stays", fs::exists(folder + "/1-1.acms"))
+    test_assert("the crashed app's kept goes", not fs::exists(folder + "/2-1.acms"))
+    test_assert("and its lock", not fs::exists(folder + "/2.lock"))
+}
+
+task a_recovered_sprite_is_only_saved_where_a_sprite_file_was() -> void {
+    recovery_reset()
+    rc_found = ["1-1.acms", "1-1.acms", "1-1.acms", "1-1.acms"]
+    rc_original = ["/tmp/hero.acms", "/tmp/notes.txt", "relative.acms", "/tmp/HERO.ACMS"]
+    rc_has_original = [true, true, true, true]
+    test_assert("an absolute sprite file", leftover_has_target(0))
+    test_assert_word("its target", leftover_target(0), "/tmp/hero.acms")
+    test_assert("not another kind of file", not leftover_has_target(1))
+    test_assert("not a relative path", not leftover_has_target(2))
+    test_assert("the extension in capitals", leftover_has_target(3))
+    recovery_reset()
+}
+
+task many_sprites_are_written_in_one_round() -> void {
+    pilot dir = temp_dir("autosave-many")
+    pilot st = fixture_in(dir)
+    for each i in 0..20 {
+        new_sprite(st)
+        draw_line(st, 2)
+    }
+    recovery_autosave(st, false)
+    test_assert_int("forty files", copies(dir).length(), 40)
+}
+
+task without_a_recovery_folder_nothing_happens() -> void {
+    recovery_reset()
+    pilot st = fixture_with_sprite()
+    draw_line(st, 3)
+    pilot logged = log_len()
+    recovery_autosave(st, true)
+    test_assert("no tick", recovery_tick(st, 1000000000.0) < 0.0)
+    recovery_clean_exit(st)
+    recovery_check_at_start(st)
+    test_assert("no dialog", st.dlg_kind == DLG_NONE)
+    test_assert_int("nothing logged", log_len(), logged)
+}
+
+task main() {
+    sprites_with_unsaved_changes_are_copied_and_the_copies_follow_them()
+    autosave_follows_the_interval_in_the_preferences()
+    a_normal_exit_leaves_nothing_behind()
+    after_a_crash_the_sprites_are_offered_and_recovered()
+    recovered_sprites_can_be_discarded_or_left_for_later()
+    a_damaged_copy_is_reported_and_kept()
+    the_copies_of_an_app_that_is_still_running_are_left_alone()
+    a_recovered_sprite_is_only_saved_where_a_sprite_file_was()
+    many_sprites_are_written_in_one_round()
+    without_a_recovery_folder_nothing_happens()
+    say "10 recovery.rs tests pass"
+}
