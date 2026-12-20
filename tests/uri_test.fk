@@ -1,0 +1,24 @@
+-- File drops (XDND text/uri-list) only open files on this machine: uri_path turns a
+-- file:// URI into a local path the way url's to_file_path does for winit, and refuses a
+-- URI that names another host.
+use std::test::{test_assert}
+use self::glx::{uri_path}
+
+task local_uris_give_paths() -> void {
+    test_assert("no host", uri_path("file:///home/a/b.png") == "/home/a/b.png")
+    test_assert("localhost", uri_path("file://localhost/tmp/x.acms") == "/tmp/x.acms")
+    test_assert("LOCALHOST", uri_path("file://LocalHost/tmp/x.acms") == "/tmp/x.acms")
+    test_assert("percent escapes", uri_path("file:///a%20b/c%25.png") == "/a b/c%.png")
+}
+
+task other_uris_give_nothing() -> void {
+    test_assert("remote host", uri_path("file://server/share/x.png") == "")
+    test_assert("remote host with port", uri_path("file://server:80/x.png") == "")
+    test_assert("not a file uri", uri_path("http://localhost/x.png") == "")
+    test_assert("no path", uri_path("file://localhost") == "")
+}
+
+task main() {
+    local_uris_give_paths()
+    other_uris_give_nothing()
+}

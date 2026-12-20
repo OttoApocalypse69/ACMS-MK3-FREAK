@@ -570,14 +570,29 @@ task hex_value(c: int) -> int {
     give back -1
 }
 
+task lower_host(w: word) -> word {
+    pilot b = ByteBuffer::new()
+    for each i in 0..w.byte_length() {
+        pilot c = w.byte_at(i)
+        if c >= 65 and c <= 90 { b.write_byte(c + 32) } else { b.write_byte(c) }
+    }
+    pilot out = b.to_word()
+    b.release()
+    give back out
+}
+
 -- The local path of a file:// URI ("file:///a%20b" or "file://localhost/a"), or "".
 task uri_path(uri: word) -> word {
     pilot n = uri.byte_length()
     if n < 8 or uri.substring(0, 7) != "file://" { give back "" }
-    -- The host part ends at the next slash; only this machine's files can be opened.
+    -- The host part ends at the next slash; only this machine's files can be opened. As
+    -- url's to_file_path (winit), a host other than none or "localhost" is refused rather
+    -- than taken as a local path.
     pilot mut start = 7
     while start < n and uri.byte_at(start) != 47 { start = start + 1 }
     if start >= n { give back "" }
+    pilot host = uri.substring(7, start - 7)
+    if host != "" and lower_host(host) != "localhost" { give back "" }
     pilot out = ByteBuffer::new()
     pilot mut i = start
     while i < n {
