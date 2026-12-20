@@ -68,6 +68,8 @@ pilot mut gw_ctx = 0
 pilot mut gw_map = 0
 pilot mut gw_w = 0
 pilot mut gw_h = 0
+-- Physical pixels per point (egui's pixels_per_point): event positions are divided by it.
+pilot mut gw_ppp = 1.0
 pilot mut gw_delete_atom = 0
 -- The window manager asked to close the window: gw_closed once the app let it close.
 pilot mut gw_closed = false
@@ -701,7 +703,7 @@ task x_key(sym: int) -> int {
     give back -1
 }
 
--- Turns every pending X event into raw input events (positions in points = pixels here).
+-- Turns every pending X event into raw input events (positions in points: pixels / gw_ppp).
 -- gw_w / gw_h follow resizes; a press of the close button sets gw_close_asked and sends
 -- EV_CLOSE, and the window closes after the frame unless the app cancels it.
 task gw_poll() -> void {
@@ -717,12 +719,12 @@ task gw_poll() -> void {
         if kind == X_MOTION_NOTIFY {
             -- XMotionEvent: x at 64, y at 68, state at 80.
             gw_note_mods(ffi::read_u32(ev + 80))
-            raw_pointer_moved(ffi::read_i32(ev + 64).to_num(), ffi::read_i32(ev + 68).to_num())
+            raw_pointer_moved(ffi::read_i32(ev + 64).to_num() / gw_ppp, ffi::read_i32(ev + 68).to_num() / gw_ppp)
         }
         if kind == X_BUTTON_PRESS or kind == X_BUTTON_RELEASE {
             -- XButtonEvent: x 64, y 68, state 80, button 84.
-            pilot x = ffi::read_i32(ev + 64).to_num()
-            pilot y = ffi::read_i32(ev + 68).to_num()
+            pilot x = ffi::read_i32(ev + 64).to_num() / gw_ppp
+            pilot y = ffi::read_i32(ev + 68).to_num() / gw_ppp
             gw_note_mods(ffi::read_u32(ev + 80))
             pilot b = ffi::read_u32(ev + 84)
             pilot pressed = kind == X_BUTTON_PRESS

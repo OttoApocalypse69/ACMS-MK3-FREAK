@@ -16,8 +16,9 @@ use self::app::{app_init, app_frame_at, app_file_new, app_open_files, app_use_fi
 use self::icondata::{icon_png}
 use self::png::{png_decode}
 use self::image::{img_get, img_free}
-use self::glx::{gw_set_app_id, gw_set_min_size, gw_set_icon, gw_open, gw_close, gw_swap, gw_poll, gw_error, gw_closed, gw_close_asked, gw_w, gw_h, gw_clip_set_text}
+use self::glx::{gw_set_app_id, gw_set_min_size, gw_set_icon, gw_open, gw_close, gw_swap, gw_poll, gw_error, gw_closed, gw_close_asked, gw_w, gw_h, gw_clip_set_text, gw_ppp}
 use self::input::{out_close, out_cancel_close, out_has_copy, out_copy, out_copy_taken}
+use self::context::{in_ppp}
 use self::gpaint::{gp_tessellate, gp_sync_textures, gp_fill, gp_draw}
 use self::inputscript::{script_load, script_queue}
 
@@ -88,11 +89,13 @@ task main() {
     pilot mut pass = 0
     pilot mut closing = false
     while not closing and not gw_closed and frames_left != 0 {
+        -- egui-winit: the screen in points is the window's pixels over pixels_per_point.
+        gw_ppp = in_ppp
         gw_poll()
         if script != "" { script_queue(pass) }
         pilot t0 = time::monotonic_ns()
         pilot now = (t0 - start).to_num() / 1000000000.0
-        app_frame_at(gw_w.to_num(), gw_h.to_num(), now)
+        app_frame_at(gw_w.to_num() / in_ppp, gw_h.to_num() / in_ppp, now)
         -- ViewportCommand::Close, or the close button unless the app said CancelClose.
         if out_close or (gw_close_asked and not out_cancel_close) { closing = true }
         -- OutputCommand::CopyText: copied text goes to the system clipboard.
@@ -100,10 +103,10 @@ task main() {
             gw_clip_set_text(out_copy)
             out_copy_taken()
         }
-        gp_tessellate(1.0)
+        gp_tessellate(in_ppp)
         gp_sync_textures()
-        gp_fill(1.0)
-        gp_draw(gw_w, gw_h, 1.0, 0x000000FF)
+        gp_fill(in_ppp)
+        gp_draw(gw_w, gw_h, in_ppp, 0x000000FF)
         work_ns = work_ns + (time::monotonic_ns() - t0)
         gw_swap()
         pass = pass + 1
