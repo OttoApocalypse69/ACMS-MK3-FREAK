@@ -313,6 +313,11 @@ pilot mut in_stable_dt = 0.01666666753590107
 pilot mut in_screen_w = 1280.0
 pilot mut in_screen_h = 800.0
 pilot mut in_ppp = 1.0
+-- Options::zoom_factor, and one asked for with ctx_set_zoom_factor (-1 = none), taken at
+-- the start of the next pass. pixels_per_point = zoom factor * native pixels per point.
+pilot mut ctx_zoom = 1.0
+pilot mut ctx_new_zoom = -1.0
+pilot mut ctx_native_ppp = 1.0
 pilot mut in_has_pointer = false
 pilot mut in_px = 0.0
 pilot mut in_py = 0.0
@@ -328,6 +333,11 @@ pilot mut in_dy = 0.0
 pilot mut in_scroll_x = 0.0
 pilot mut in_scroll_y = 0.0
 pilot mut in_secondary_pressed = false
+
+-- Context::set_zoom_factor: in force from the next pass.
+task ctx_set_zoom_factor(z: num) -> void {
+    if z != ctx_zoom { ctx_new_zoom = z }
+}
 
 task screen_rect() -> ERect {
     give back rect(0.0, 0.0, in_screen_w, in_screen_h)
@@ -1024,10 +1034,21 @@ task ctx_begin_pass(w: num, h: num, time: num) -> void {
     if in_dt > 0.0 { in_stable_dt = f32r(in_dt) }
     -- A pass run again in the same frame: no time has gone by (immediate repaint).
     if dc_completed > 0 { in_stable_dt = 0.0 }
-    in_screen_w = w
-    in_screen_h = h
+    pilot mut sw = w
+    pilot mut sh = h
+    if ctx_new_zoom > 0.0 {
+        -- begin_pass: the old screen rect is scaled for the new size ("to avoid jitter").
+        pilot ratio = fdiv(ctx_zoom, ctx_new_zoom)
+        ctx_zoom = ctx_new_zoom
+        ctx_new_zoom = -1.0
+        sw = fmul(ratio, in_screen_w)
+        sh = fmul(ratio, in_screen_h)
+    }
+    in_ppp = fmul(ctx_zoom, ctx_native_ppp)
+    in_screen_w = sw
+    in_screen_h = sh
     in_time = time
-    input_begin_pass(time, in_stable_dt, h)
+    input_begin_pass(time, in_stable_dt, sh)
     focus_begin_pass()
     -- The pointer as the widgets of this port read it.
     in_has_pointer = ps_has_latest
@@ -1054,7 +1075,7 @@ task ctx_begin_pass(w: num, h: num, time: num) -> void {
         ht_drag = -1
     }
     interact()
-    area_set(layer_background(), rect(0.0, 0.0, w, h), true)
+    area_set(layer_background(), rect(0.0, 0.0, sw, sh), true)
     sh_reset()
     en_reset()
     wr_reset()

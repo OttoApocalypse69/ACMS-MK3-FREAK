@@ -10,10 +10,10 @@
 use self::editor::{ed_new, ed_document, ed_document_count, ed_active_document, ed_add_document, ed_set_active_document}
 use self::document::{doc_new, doc_sprite, doc_active_frame}
 use self::sprite::{sprite_new, sprite_width, sprite_height, sprite_frame_count}
-use self::fmath::{fmul}
+use self::fmath::{fmul, fsub, fabs}
 use self::style::{THEME_DARK, theme_style, tokens, style_text_transfer}
 use self::font::{fn_begin_pass}
-use self::context::{ctx_begin_pass, ctx_end_pass, ctx_another_pass, id_word}
+use self::context::{ctx_begin_pass, ctx_end_pass, ctx_another_pass, id_word, ctx_zoom, ctx_set_zoom_factor}
 use self::mesh::{sm_reset}
 use self::text::{tl_reset}
 use self::emath::{ALIGN_CENTER}
@@ -356,6 +356,8 @@ task app_pass_at(w: num, h: num, time: num) -> void {
     sm_reset()
     app_apply_keymap_changes()
     settings_apply_pending(app_flags)
+    -- The interface size is egui's zoom factor (in force from the next pass).
+    if fabs(fsub(ctx_zoom, app_flags.ui_scale)) > 0.001 { ctx_set_zoom_factor(app_flags.ui_scale) }
     pilot style = theme_style(app_theme)
     fn_begin_pass(style_text_transfer(style))
     pilot root = ui_new_root(id_word("root"), style)
