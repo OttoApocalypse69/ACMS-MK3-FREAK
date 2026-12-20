@@ -26,7 +26,6 @@ but is slow or surprising), **wish** (an API that would make code clearer).
 | gap | No float32 arithmetic (egui rounds through f32 everywhere) | `src/ui/fmath.fk` `f32r`: round a `num` to the nearest f32 with Veltkamp splitting, called after every operation to match Rust bit for bit | `float32` as a real value type with f32 arithmetic in both backends |
 | gap | No exponent literals (`1e300` fails) | `"inf".to_num()`, `1.0 / zero` | Exponent literals |
 | trap | Two modules with the same key in `hangar.toml` (ACMS has `palette` for the colour palette, so the command palette couldn't be `palette` too) fail the build, and module keys are global names | Named it `command_palette` | Module keys scoped by folder (`app::palette`), or a clear duplicate-key diagnostic naming both files |
-| trap | An imported module global can be read but not assigned from another module (`out_has_copy = false` in the window) | A setter task next to the global (`out_copy_taken` in `src/egui/input.fk`) | Allow assignment to imported `pilot mut` globals, or say so in the diagnostic |
 
 ## Standard library
 
