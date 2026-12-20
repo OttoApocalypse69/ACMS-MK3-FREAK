@@ -16,7 +16,7 @@ use self::mesh::{TEX_FONT, ms_x, ms_y, ms_u, ms_v, ms_c, ms_i, pr_x0, pr_y0, pr_
 use self::fmath::{f32r, fround}
 use self::atlas::{at_w, at_h, at_get, at_dirty_x0, at_clear_dirty, at_disc_count, at_disc_r, at_disc_w, at_disc_u0, at_disc_v0, at_disc_u1, at_disc_v1}
 use self::tess::{ts_begin, ts_add_disc, tessellate_shapes}
-use self::textures::{tx_ids, tx_imgs, tx_linear, tx_repeat, tx_gen, tx_full, tx_dx0, tx_dy0, tx_dx1, tx_dy1, tx_clear_dirty}
+use self::textures::{tx_ids, tx_imgs, tx_linear, tx_repeat, tx_gen, tx_full, tx_dx0, tx_dy0, tx_dx1, tx_dy1, tx_clear_dirty, tx_freed}
 use self::ecolor::{color32_from_rgba_unmultiplied}
 use self::image::{img_get}
 
@@ -158,7 +158,40 @@ task gp_upload_textures() -> void {
 
 -- Uploads only what changed since the last upload (egui's TexturesDelta): the atlas when
 -- it grew or got new glyphs, user textures that are new or were set again.
+-- Deletes the GL texture of a user texture that was freed.
+task gp_forget(id: int) -> void {
+    pilot k = gp_find(id)
+    if k >= 0 {
+        pilot name = ffi::alloc(8)
+        ffi::write_u32(name, gp_tex_gl[k])
+        glDeleteTextures(1, name)
+        ffi::free(name)
+        pilot mut ids: List<int> = []
+        pilot mut gls: List<int> = []
+        for each i in 0..gp_tex_id.length() {
+            if i != k {
+                ids.push(gp_tex_id[i])
+                gls.push(gp_tex_gl[i])
+            }
+        }
+        gp_tex_id = ids
+        gp_tex_gl = gls
+    }
+    pilot mut up_ids: List<int> = []
+    pilot mut up_gens: List<int> = []
+    for each i in 0..gp_up_id.length() {
+        if gp_up_id[i] != id {
+            up_ids.push(gp_up_id[i])
+            up_gens.push(gp_up_gen[i])
+        }
+    }
+    gp_up_id = up_ids
+    gp_up_gen = up_gens
+}
+
 task gp_sync_textures() -> void {
+    for each i in 0..tx_freed.length() { gp_forget(tx_freed[i]) }
+    tx_freed.clear()
     if gp_font_w != at_w or gp_font_h != at_h or at_dirty_x0 >= 0 { gp_upload_font() }
     for each t in 0..tx_ids.length() {
         pilot id = tx_ids[t]

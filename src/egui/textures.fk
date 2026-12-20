@@ -24,10 +24,15 @@ pilot mut tx_dx0: List<int> = []
 pilot mut tx_dy0: List<int> = []
 pilot mut tx_dx1: List<int> = []
 pilot mut tx_dy1: List<int> = []
+-- Ids freed since the painter last looked (TexturesDelta::free): it deletes their copies.
+pilot mut tx_freed: List<int> = []
 
 -- Forgets every texture (a new Context).
 task tx_reset() -> void {
-    for each k in 0..tx_imgs.length() { img_free(tx_imgs[k]) }
+    for each k in 0..tx_imgs.length() {
+        img_free(tx_imgs[k])
+        if tx_ids[k] >= 0 { tx_freed.push(tx_ids[k]) }
+    }
     tx_next = 1
     tx_ids.clear()
     tx_imgs.clear()
@@ -46,6 +51,21 @@ task tx_reset() -> void {
 task tx_load(img: Image, linear: bool, wrap: bool) -> int {
     pilot id = TEX_USER + tx_next
     tx_next = tx_next + 1
+    -- A freed texture's slot is taken again, so loading one per change doesn't grow these.
+    pilot free_slot = tx_find(-1)
+    if free_slot >= 0 {
+        tx_ids[free_slot] = id
+        tx_imgs[free_slot] = img_clone(img)
+        tx_linear[free_slot] = linear
+        tx_repeat[free_slot] = wrap
+        tx_gen[free_slot] = 1
+        tx_full[free_slot] = true
+        tx_dx0[free_slot] = -1
+        tx_dy0[free_slot] = -1
+        tx_dx1[free_slot] = -1
+        tx_dy1[free_slot] = -1
+        give back id
+    }
     tx_ids.push(id)
     tx_imgs.push(img_clone(img))
     tx_linear.push(linear)
@@ -121,4 +141,5 @@ task tx_free(id: int) -> void {
     img_free(tx_imgs[k])
     tx_imgs[k] = img_none()
     tx_ids[k] = -1
+    tx_freed.push(id)
 }
