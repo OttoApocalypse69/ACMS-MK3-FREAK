@@ -25,12 +25,14 @@ but is slow or surprising), **wish** (an API that would make code clearer).
 | trap | `"{ x"` inside a string literal starts interpolation | Write `"{\""` or split the string | A documented escape for a literal `{` (`{{`) |
 | gap | No float32 arithmetic (egui rounds through f32 everywhere) | `src/ui/fmath.fk` `f32r`: round a `num` to the nearest f32 with Veltkamp splitting, called after every operation to match Rust bit for bit | `float32` as a real value type with f32 arithmetic in both backends |
 | gap | No exponent literals (`1e300` fails) | `"inf".to_num()`, `1.0 / zero` | Exponent literals |
+| trap | Two modules with the same key in `hangar.toml` (ACMS has `palette` for the colour palette, so the command palette couldn't be `palette` too) fail the build, and module keys are global names | Named it `command_palette` | Module keys scoped by folder (`app::palette`), or a clear duplicate-key diagnostic naming both files |
+| trap | An imported module global can be read but not assigned from another module (`out_has_copy = false` in the window) | A setter task next to the global (`out_copy_taken` in `src/egui/input.fk`) | Allow assignment to imported `pilot mut` globals, or say so in the diagnostic |
 
 ## Standard library
 
 | Kind | What we hit | Workaround here | Upstream change |
 |---|---|---|---|
-| gap | `std::math` has `sqrt pow sin cos tan floor ceil` only: no `log`, `log10`, `exp`, `atan2`, `round`, `hypot` | `log10` written in pure FREAK in `src/egui/drag_value.fk`; `atan2` and friends avoided | Add the libm set (`log log2 log10 exp atan atan2 round trunc hypot`) as runtime calls, like `sqrt` already is |
+| gap | `std::math` has `sqrt pow sin cos tan floor ceil` only: no `log`, `log10`, `exp`, `atan2`, `round`, `hypot`, and no `abs` for `num` | `log10` written in pure FREAK in `src/egui/drag_value.fk`; `atan2` and friends avoided | Add the libm set (`log log2 log10 exp atan atan2 round trunc hypot`) as runtime calls, like `sqrt` already is |
 | wish | `word` has no `index_of`, `to_upper`, `find` methods (std::string has `string_index_of` but nothing for case) | Scan with `substring` against character lists (`ascii_upper` in `src/app/cmdkit.fk`), or scan a `ByteBuffer` | `word.index_of`, `word.to_upper/to_lower` (ASCII at least), `word.split` returning a list |
 | trap | `word.substring(start, length)` takes a length, where most languages (and the port's Rust source, `&s[a..b]`) take an end index. Passing an end index silently works whenever it runs past the end, so the bug hides: `sentence()` in `src/app/cmdkit.fk` never capitalised and comma lists split wrong until a ported test caught it | Fixed call sites; ported tests compare exact text | A `word.slice(start, end)` method, and a lint for `substring(i, i + 1)` |
 | trap | `word.substring/length` are byte based | Fine for ASCII paths; anything user-facing needs care | Document it next to the methods; add char-based variants |
@@ -38,6 +40,8 @@ but is slow or surprising), **wish** (an API that would make code clearer).
 | trap | `fs` read limit 64 MiB (Rust app allows 256 MB) | `io_read_file` refuses above 64 MiB | A streaming read, or a higher cap for explicit opt-in |
 | gap | `List` has `push`, `pop`, `clear` only: no `remove_at`, `insert`, `truncate` | Undo stacks rebuild the list without the entry (`rm_int/rm_bool/rm_num/rm_word` in `src/egui/text_edit.fk`) | `List.remove_at(i)` and `List.insert(i, v)` in the runtime (one memmove each) |
 | gap | No char iteration on `word` (bytes only) | Text cursors walk UTF-8 by hand (`char_count`, `byte_of_char`, `chars_of` in `src/egui/text_select.fk`) | `word.chars()` / `word.char_count()` and char-indexed slicing |
+| gap | No bulk copy between `ffi` memory and a `ByteBuffer`: clipboard data (PNGs, text) is copied byte by byte with `ffi::read_u8`/`write_u8` (`clip_read_property`, `clip_answer` in `src/gpu/glx.fk`) | Byte loops (fine for sprite-sized PNGs) | `ffi::copy_to_buffer(ptr, n) -> ByteBuffer` and `ffi::copy_from_buffer(ptr, buf)` |
+| trap | `use std::time` is refused ("unsupported standard module") although `time::monotonic_ns()` and `time::sleep(ms)` work with no import at all | Call `time::` without a `use` | Accept `use std::time` like `std::math`, or document which std modules are built in |
 | wish | No file modification time in `fs` | Not needed yet; any "newer than" check (autosave, recovery) will want it | `fs::modified_ms` (Freak-lang #439 added `result_changed_ms`; a plain mtime helper would cover apps) |
 
 ## Tooling
