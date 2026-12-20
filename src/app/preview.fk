@@ -1,0 +1,129 @@
+-- acms::preview: the Preview panel (preview.rs): the sprite at a small scale, always
+-- playing, optionally tiled 3 x 3 to show how it repeats.
+--
+-- PreviewUi lives in module globals (pv_*): what the panel keeps between frames, none of it
+-- part of the document.
+use self::heap::{hp_set}
+use self::fmath::{fadd, fmul, fdiv}
+use self::emath::{ERect, intersect, rect_from_min_size}
+use self::playback::{playback_at, playback_free, playback_frame, playback_advance, playback_until_next}
+use self::compositor::{compose}
+use self::image::{img_free}
+use self::sprite::{sprite_width, sprite_height, sprite_frame_count}
+use self::document::{doc_sprite, doc_active_frame, doc_revision}
+use self::editor::{ed_document, ed_generation}
+use self::context::{in_time, in_ppp, SENSE_HOVER}
+use self::input::{ctx_request_repaint_after}
+use self::ui::{Ui, ui_horizontal_begin, ui_scope_end, ui_allocate_exact_size, ae_rect, painter_with_clip, painter_rect_filled, painter_image}
+use self::widgets::{rich, wt_weak, label, checkbox}
+use self::drag_value::{dv_int, dv_suffix, dv_show}
+use self::popup::{on_hover_text}
+use self::style::{tokens, WHITE}
+use self::textures::{tx_load, tx_free}
+use self::command::{params_new, params_free, params_with_int, params_with_bool}
+use self::commands::{cmd_run}
+use self::appstate::{AppState, MAX_PREVIEW_SCALE}
+
+-- The playback (0 = none yet) and the time up to which it has been advanced.
+pilot mut pv_pb = 0
+pilot mut pv_has_clock = false
+pilot mut pv_clock = 0.0
+-- The picture being shown (-1 = none) and what it is a picture of: the editor generation,
+-- the document's revision and the frame.
+pilot mut pv_tex = -1
+pilot mut pv_gen = 0
+pilot mut pv_rev = 0
+pilot mut pv_frame = 0
+
+-- PreviewUi::default: forgets the playback and the picture.
+task preview_reset() -> void {
+    if pv_pb != 0 { playback_free(pv_pb) }
+    pv_pb = 0
+    pv_has_clock = false
+    pv_clock = 0.0
+    if pv_tex >= 0 { tx_free(pv_tex) }
+    pv_tex = -1
+}
+
+-- preview::show.
+task preview(u: Ui, reg: int, st: AppState, theme: int) -> void {
+    pilot d = ed_document(st.ed)
+    if d == 0 {
+        preview_reset()
+        label(u, wt_weak(rich("No sprite open")))
+        give back
+    }
+    pilot s = doc_sprite(d)
+
+    -- The animation runs on its own clock, whatever the canvas shows.
+    pilot now = in_time
+    if pv_pb == 0 { pv_pb = playback_at(doc_active_frame(d)) }
+    pilot mut last = now
+    if pv_has_clock { last = pv_clock }
+    pilot mut elapsed = math::floor((now - last) * 1000.0)
+    if elapsed < 0.0 { elapsed = 0.0 }
+    if elapsed > 1000000000.0 { elapsed = 1000000000.0 }
+    pv_clock = last + elapsed / 1000.0
+    pv_has_clock = true
+    if sprite_frame_count(s) > 1 {
+        playback_advance(pv_pb, s, st.play_tag, elapsed.to_int())
+        pilot wait = playback_until_next(pv_pb, s)
+        ctx_request_repaint_after(wait.to_num() / 1000.0)
+    } else {
+        -- playback.frame = 0 (slot 0 of the record).
+        hp_set(pv_pb, 0, 0)
+    }
+    pilot mut frame = playback_frame(pv_pb)
+    if frame > sprite_frame_count(s) - 1 { frame = sprite_frame_count(s) - 1 }
+
+    pilot generation = ed_generation(st.ed)
+    pilot revision = doc_revision(d)
+    if pv_tex < 0 or pv_gen != generation or pv_rev != revision or pv_frame != frame {
+        pilot flat = compose(s, frame)
+        -- A new texture each time, as ctx.load_texture makes one (the old one goes).
+        if pv_tex >= 0 { tx_free(pv_tex) }
+        pv_tex = tx_load(flat, false, false)
+        img_free(flat)
+        pv_gen = generation
+        pv_rev = revision
+        pv_frame = frame
+    }
+
+    -- The settings as they were when the panel started (state.preview, copied): a change
+    -- made below shows from the next frame.
+    pilot scale = st.preview_scale
+    pilot tiled_was = st.preview_tiled
+    pilot h = ui_horizontal_begin(u)
+    pilot dv = dv_suffix(dv_int(scale, 1, MAX_PREVIEW_SCALE), "×")
+    pilot field = dv_show(h, dv)
+    on_hover_text(h, field, "Preview scale")
+    if field.changed {
+        pilot params = params_with_int(params_new(), "scale", dv.value.to_int())
+        cmd_run(reg, st, "preview.set", params)
+        params_free(params)
+    }
+    pilot tiled = checkbox(h, tiled_was, "Tiled")
+    on_hover_text(h, tiled, "Repeat the sprite 3 × 3")
+    if tiled.changed {
+        pilot params = params_with_bool(params_new(), "tiled", not tiled_was)
+        cmd_run(reg, st, "preview.set", params)
+        params_free(params)
+    }
+    ui_scope_end(u, h)
+
+    -- In screen pixels, so that every sprite pixel is the same size.
+    pilot one_w = fdiv(fmul(sprite_width(s).to_num(), scale.to_num()), in_ppp)
+    pilot one_h = fdiv(fmul(sprite_height(s).to_num(), scale.to_num()), in_ppp)
+    pilot mut copies = 1
+    if tiled_was { copies = 3 }
+    ui_allocate_exact_size(u, fmul(one_w, copies.to_num()), fmul(one_h, copies.to_num()), SENSE_HOVER)
+    pilot area = ae_rect
+    pilot painter = painter_with_clip(u.painter, intersect(u.painter.clip, area))
+    painter_rect_filled(painter, area, 0, tokens(theme).surface)
+    for each y in 0..copies {
+        for each x in 0..copies {
+            pilot r = rect_from_min_size(fadd(area.x0, fmul(x.to_num(), one_w)), fadd(area.y0, fmul(y.to_num(), one_h)), one_w, one_h)
+            painter_image(painter, pv_tex, r, 0.0, 0.0, 1.0, 1.0, WHITE)
+        }
+    }
+}

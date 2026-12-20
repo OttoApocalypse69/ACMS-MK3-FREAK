@@ -46,6 +46,7 @@ use self::timeline::{TimelineUi, timeline_ui_new, timeline}
 use self::canvas::{CanvasView, canvas_view_new, canvas}
 use self::layers::{LayersUi, layers_ui_new, layers}
 use self::appstate::{view_zoom}
+use self::preview::{preview, preview_reset}
 use self::panels::{ColourUi, colour_ui_new, palette_panel, no_sprite, tools, tool_options, colour, canvas_empty, history, log_panel}
 
 -- AppState.
@@ -66,6 +67,7 @@ task app_init() -> void {
     recovery_reset()
     konami_reset()
     if fp_open { fp_close() }
+    preview_reset()
     flappy_best = 0
     app_theme = THEME_DARK
     app_colour = colour_ui_new()
@@ -411,6 +413,7 @@ task app_pass_at(w: num, h: num, time: num) -> void {
         if tab == P_LAYERS { layers(dock_tab_ui(), app_reg, app_flags, app_layers) }
         if tab == P_HISTORY { history(dock_tab_ui(), app_reg, app_flags, app_ed) }
         if tab == P_LOG { log_panel(dock_tab_ui()) }
+        if tab == P_PREVIEW { preview(dock_tab_ui(), app_reg, app_flags, app_theme) }
         if tab == P_TOOLS { tools(dock_tab_ui(), app_reg, app_flags, app_ed) }
         if tab == P_TOOL_OPTIONS { tool_options(dock_tab_ui(), app_reg, app_flags) }
         dock_leaf_end(du)
