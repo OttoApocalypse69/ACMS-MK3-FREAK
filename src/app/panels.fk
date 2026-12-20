@@ -15,7 +15,7 @@ use self::style::{Style, TS_MONOSPACE, WRAP_TRUNCATE, tokens, strong_text_color}
 use self::context::{SENSE_CLICK, SENSE_DRAG, id_word, SENSE_FOCUSABLE, lost_focus}
 use self::shapes::{SK_INSIDE, SK_MIDDLE}
 use self::ui::{Ui, Response, ui_horizontal_begin, ui_scope_begin, ui_scope_end, ui_style_mut, ui_available_width, ui_available_rect_before_wrap, ui_allocate_exact_size, ae_rect, painter_with_clip, painter_rect_filled, painter_rect_stroke, ub_new, ub_max_rect, ui_with_layout_begin, layout_top_down, layout_top_down_justified, ui_add_space, ui_horizontal_wrapped_begin, painter_path}
-use self::widgets::{WText, rich, wt_weak, label, ui_label, checkbox, ui_button, ui_heading, button_new, button_selected, button_frame, button_ui, button_small, button_enabled, wt, Button, selectable_label}
+use self::widgets::{WText, rich, wt_weak, label, ui_label, checkbox, ui_button, ui_heading, button_new, button_selected, button_frame, button_ui, button_small, button_enabled, wt, Button, selectable_label, selectable_label_w, ui_monospace}
 use self::text_edit::{te_singleline, te_font, te_desired_width, te_show}
 use self::ecolor::{Hsva, hsva_from_srgba_unmultiplied, hsva_to_srgba_unmultiplied, color32_from_rgba_unmultiplied}
 use self::color_picker::{color_picker_hsva_2d, show_color_at, ALPHA_ONLY_BLEND}
@@ -24,9 +24,9 @@ use self::sprite::{sprite_slices, sprite_palette, sprite_symmetry, sprite_symmet
 use self::layer::{SYM_RADIAL, MAX_RADIAL, sym_name, sym_id}
 use self::combo_box::{combo_box, combo_begin, combo_ui, combo_end}
 use self::drag_value::{dv_int, dv_show}
-use self::document::{doc_sprite, doc_active_slice}
+use self::document::{doc_sprite, doc_active_slice, doc_history_len, doc_history_name, doc_history_cursor}
 use self::tiles::{slice_name, slice_rect}
-use self::appstate::{AppState}
+use self::appstate::{AppState, log_len, log_at}
 use self::commands::{cmd_run, cmd_run0}
 use self::command::{params_new, params_free, params_with_color, params_with_text, params_with_int}
 use self::popup::{on_hover_text}
@@ -396,4 +396,43 @@ task palette_panel(u: Ui, ed: int, st: AppState) -> void {
         button_ui(rh, button_small(button_new(wt("×"))))
         ui_scope_end(u, rh)
     }
+}
+
+-- ---------------------------------------------------------------------------
+-- History and Log.
+
+-- panels.rs history: "Start", then every undo step; the current one is selected, undone
+-- ones are weak, and a click jumps there (edit.history_jump).
+task history(u: Ui, reg: int, st: AppState, ed: int) -> void {
+    pilot d = ed_document(ed)
+    if d == 0 {
+        no_sprite(u)
+        give back
+    }
+    pilot cursor = doc_history_cursor(d)
+    pilot names: List<word> = ["Start"]
+    for each i in 0..doc_history_len(d) { names.push(doc_history_name(d, i)) }
+    pilot l = ui_with_layout_begin(u, layout_top_down_justified(ALIGN_MIN))
+    for each steps in 0..names.length() {
+        pilot mut w = rich(names[steps])
+        -- Steps after the cursor have been undone and can still be redone.
+        if steps > cursor { w = wt_weak(w) }
+        pilot mut tip = "Undone; click to do it again"
+        if steps < cursor { tip = "Go back to the sprite as it was after this step" }
+        if steps == cursor { tip = "The sprite as it is now" }
+        pilot row = selectable_label_w(l, steps == cursor, w)
+        on_hover_text(l, row, tip)
+        if row.clicked and steps != cursor {
+            pilot params = params_with_int(params_new(), "steps", steps)
+            cmd_run(reg, st, "edit.history_jump", params)
+            params_free(params)
+        }
+    }
+    ui_scope_end(u, l)
+}
+
+-- panels.rs log: the log's lines in monospace.
+task log_panel(u: Ui) -> void {
+    if log_len() == 0 { label(u, wt_weak(rich("Nothing logged yet."))) }
+    for each i in 0..log_len() { ui_monospace(u, log_at(i)) }
 }
