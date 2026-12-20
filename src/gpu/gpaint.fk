@@ -11,12 +11,12 @@
 -- What GL 1.1 cannot do that the wgpu renderer does: the dithering noise (about one pixel
 -- level on gradients).
 use std::ffi
-use self::gl::{GL_TRIANGLES, GL_COLOR_BUFFER_BIT, GL_BLEND, GL_SCISSOR_TEST, GL_DEPTH_TEST, GL_CULL_FACE, GL_LIGHTING, GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_PROJECTION, GL_MODELVIEW, GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER, GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_NEAREST, GL_LINEAR, GL_REPEAT, GL_CLAMP_TO_EDGE, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE, GL_UNPACK_ALIGNMENT, GL_PACK_ALIGNMENT, GL_RGBA, GL_RGBA8, GL_UNSIGNED_BYTE, GL_UNSIGNED_INT, GL_FLOAT, GL_VERTEX_ARRAY, GL_COLOR_ARRAY, GL_TEXTURE_COORD_ARRAY, glViewport, glClearColor, glClear, glEnable, glDisable, glBlendFunc, glScissor, glMatrixMode, glLoadIdentity, glOrtho, glGenTextures, glDeleteTextures, glBindTexture, glTexParameteri, glTexEnvi, glPixelStorei, glTexImage2D, glEnableClientState, glVertexPointer, glTexCoordPointer, glColorPointer, glDrawElements, glReadPixels, glFinish}
+use self::gl::{GL_TRIANGLES, GL_COLOR_BUFFER_BIT, GL_BLEND, GL_SCISSOR_TEST, GL_DEPTH_TEST, GL_CULL_FACE, GL_LIGHTING, GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_PROJECTION, GL_MODELVIEW, GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER, GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_NEAREST, GL_LINEAR, GL_REPEAT, GL_CLAMP_TO_EDGE, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE, GL_UNPACK_ALIGNMENT, GL_PACK_ALIGNMENT, GL_RGBA, GL_RGBA8, GL_UNSIGNED_BYTE, GL_UNSIGNED_INT, GL_FLOAT, GL_VERTEX_ARRAY, GL_COLOR_ARRAY, GL_TEXTURE_COORD_ARRAY, glViewport, glClearColor, glClear, glEnable, glDisable, glBlendFunc, glScissor, glMatrixMode, glLoadIdentity, glOrtho, glGenTextures, glDeleteTextures, glBindTexture, glTexParameteri, glTexEnvi, glPixelStorei, glTexImage2D, glTexSubImage2D, glEnableClientState, glVertexPointer, glTexCoordPointer, glColorPointer, glDrawElements, glReadPixels, glFinish}
 use self::mesh::{TEX_FONT, ms_x, ms_y, ms_u, ms_v, ms_c, ms_i, pr_x0, pr_y0, pr_x1, pr_y1, pr_tex, pr_v0, pr_i0, pr_count, pr_index_end}
 use self::fmath::{f32r, fround}
 use self::atlas::{at_w, at_h, at_get, at_dirty_x0, at_clear_dirty, at_disc_count, at_disc_r, at_disc_w, at_disc_u0, at_disc_v0, at_disc_u1, at_disc_v1}
 use self::tess::{ts_begin, ts_add_disc, tessellate_shapes}
-use self::textures::{tx_ids, tx_imgs, tx_linear, tx_repeat, tx_gen}
+use self::textures::{tx_ids, tx_imgs, tx_linear, tx_repeat, tx_gen, tx_full, tx_dx0, tx_dy0, tx_dx1, tx_dy1, tx_clear_dirty}
 use self::ecolor::{color32_from_rgba_unmultiplied}
 use self::image::{img_get}
 
@@ -106,6 +106,41 @@ task gp_upload_user(t: int) -> void {
     ffi::free(px)
 }
 
+-- The changed rectangle of user texture t (TextureHandle::set_partial): glTexSubImage2D of
+-- just that part, premultiplied like the rasterizer.
+task gp_upload_user_part(t: int, x0: int, y0: int, x1: int, y1: int) -> void {
+    pilot k = gp_find(tx_ids[t])
+    if k < 0 {
+        gp_upload_user(t)
+        give back
+    }
+    pilot img = tx_imgs[t]
+    pilot w = x1 - x0
+    pilot h = y1 - y0
+    pilot px = ffi::alloc(w * h * 4 + 4)
+    for each y in 0..h {
+        pilot row = px + y * w * 4
+        for each x in 0..w {
+            pilot c = img_get(img, x0 + x, y0 + y)
+            ffi::write_u32(row + x * 4, gp_bytes(color32_from_rgba_unmultiplied((c >> 24) & 255, (c >> 16) & 255, (c >> 8) & 255, c & 255)))
+        }
+    }
+    glBindTexture(GL_TEXTURE_2D, gp_tex_gl[k])
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
+    glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px)
+    ffi::free(px)
+}
+
+-- User texture t as its changes say: whole, the changed part, or (nothing recorded) whole.
+task gp_upload_user_changes(t: int) -> void {
+    if not tx_full[t] and tx_dx0[t] >= 0 {
+        gp_upload_user_part(t, tx_dx0[t], tx_dy0[t], tx_dx1[t], tx_dy1[t])
+    } else {
+        gp_upload_user(t)
+    }
+    tx_clear_dirty(t)
+}
+
 -- Uploads the font atlas and every user texture.
 task gp_upload_textures() -> void {
     gp_upload_font()
@@ -114,6 +149,7 @@ task gp_upload_textures() -> void {
     for each t in 0..tx_ids.length() {
         if tx_ids[t] >= 0 {
             gp_upload_user(t)
+            tx_clear_dirty(t)
             gp_up_id.push(tx_ids[t])
             gp_up_gen.push(tx_gen[t])
         }
@@ -133,11 +169,12 @@ task gp_sync_textures() -> void {
             }
             if k < 0 {
                 gp_upload_user(t)
+                tx_clear_dirty(t)
                 gp_up_id.push(id)
                 gp_up_gen.push(tx_gen[t])
             } else {
                 if gp_up_gen[k] != tx_gen[t] {
-                    gp_upload_user(t)
+                    gp_upload_user_changes(t)
                     gp_up_gen[k] = tx_gen[t]
                 }
             }
