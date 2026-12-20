@@ -33,11 +33,12 @@ use self::settings::{settings_paths_user, settings_paths_in_dir, settings_load, 
 use self::iofile::{io_read_file, io_status, io_message}
 use self::text_edit::{text_edit_focused}
 use self::command_palette::{palette_show}
-use self::input::{ie_kind, ie_a, ie_b, ie_c, EV_KEY, EV_CUT, EV_COPY, EV_PASTE, KEY_X, KEY_C, KEY_V, MOD_COMMAND, input_push_key, close_requested, out_close, out_cancel_close, out_repaint_after, ctx_request_repaint_after, in_dropped}
+use self::input::{ie_kind, ie_a, ie_b, ie_c, EV_KEY, EV_CUT, EV_COPY, EV_PASTE, KEY_X, KEY_C, KEY_V, MOD_COMMAND, input_push_key, close_requested, out_close, out_cancel_close, out_repaint_after, ctx_request_repaint_after, in_dropped, ke_key, ke_pressed}
 use self::layouts::{P_CANVAS, P_TOOLS, P_TOOL_OPTIONS, P_COLOUR, P_PALETTE, P_LAYERS, P_TIMELINE, P_TILESET, P_HISTORY, P_PREVIEW, P_SCRIPT_CONSOLE, P_LOG, layout_default}
 use self::dock::{dock_tab_info, dock_tab_body_override, acms_dock_style, dock_begin, dock_next, dock_tab, dock_tab_ui, dock_leaf_end, dock_end}
 use self::appstate::{AppState, DLG_NONE, KC_BIND, KC_UNBIND, KC_CLEAR, KC_RESET, kc_kind, kc_command, kc_keys, kc_clear, log_push, app_state_new, st_any_unsaved_changes, st_tick_playback, st_open_document, st_document_title, st_title_of}
 use self::commands::{commands_new, cmd_run, cmd_run0}
+use self::flappy::{fp_open, fp_close, flappy_best, flappy_show, konami_press, konami_reset}
 use self::recovery::{recovery_reset, recovery_check_at_start, recovery_clean_exit, recovery_tick}
 use self::command::{reg_get, params_new, params_with_int, params_with_text, params_free}
 use self::editor::{ed_document_id_at}
@@ -63,6 +64,9 @@ pilot mut app_closing = false
 task app_init() -> void {
     app_closing = false
     recovery_reset()
+    konami_reset()
+    if fp_open { fp_close() }
+    flappy_best = 0
     app_theme = THEME_DARK
     app_colour = colour_ui_new()
     app_flags = app_state_new()
@@ -364,8 +368,15 @@ task app_pass_at(w: num, h: num, time: num) -> void {
     if autosave_wait >= 0.0 { ctx_request_repaint_after(autosave_wait) }
     pilot wait = st_tick_playback(app_flags, time)
     if wait >= 0 { ctx_request_repaint_after(wait.to_num() / 1000.0) }
+    -- The hidden minigame takes the keyboard while it is open.
+    if not fp_open and app_flags.dlg_kind == DLG_NONE and not text_edit_focused() {
+        -- A key held down repeats; that is still the key.
+        for each i in 0..ke_key.length() {
+            if ke_pressed[i] and konami_press(ke_key[i]) { cmd_run0(app_reg, app_flags, "fun.flappy") }
+        }
+    }
     -- A dialog is modal: shortcuts wait until it is closed.
-    if app_flags.dlg_kind == DLG_NONE {
+    if app_flags.dlg_kind == DLG_NONE and not fp_open {
         if not text_edit_focused() { adapt_clipboard_keys() }
         pilot b = km_triggered(text_edit_focused())
         if b >= 0 {
@@ -408,6 +419,7 @@ task app_pass_at(w: num, h: num, time: num) -> void {
     pilot picked = palette_show(root, app_reg, app_flags)
     if picked != "" { cmd_run0(app_reg, app_flags, picked) }
     dialogs_show(root, app_reg, app_flags)
+    if fp_open and flappy_show(root, "Best") { cmd_run0(app_reg, app_flags, "fun.flappy") }
     -- A new theme (Preferences, View > Toggle Theme) shows from the next pass.
     app_theme = app_flags.theme
     if app_flags.quit_requested {
