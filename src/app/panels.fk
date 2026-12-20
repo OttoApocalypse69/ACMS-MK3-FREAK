@@ -20,11 +20,12 @@ use self::text_edit::{te_singleline, te_font, te_desired_width, te_show}
 use self::ecolor::{Hsva, hsva_from_srgba_unmultiplied, hsva_to_srgba_unmultiplied, color32_from_rgba_unmultiplied}
 use self::color_picker::{color_picker_hsva_2d, show_color_at, ALPHA_ONLY_BLEND}
 use self::palette::{pal_len, pal_color, pal_ramp_count, pal_ramp}
-use self::sprite::{sprite_palette, sprite_symmetry, sprite_symmetry_count}
+use self::sprite::{sprite_slices, sprite_palette, sprite_symmetry, sprite_symmetry_count}
 use self::layer::{SYM_RADIAL, MAX_RADIAL, sym_name, sym_id}
 use self::combo_box::{combo_box, combo_begin, combo_ui, combo_end}
 use self::drag_value::{dv_int, dv_show}
-use self::document::{doc_sprite}
+use self::document::{doc_sprite, doc_active_slice}
+use self::tiles::{slice_name, slice_rect}
 use self::appstate::{AppState}
 use self::commands::{cmd_run, cmd_run0}
 use self::command::{params_new, params_free, params_with_color, params_with_text, params_with_int}
@@ -186,8 +187,24 @@ task tool_options(u: Ui, reg: int, st: AppState) -> void {
             weak_label(u, "The right button clears a cell.")
         }
         if kind == OPTION_SLICES {
-            -- TODO: the selected slice's name and its Edit/Delete buttons.
-            weak_label(u, "No slice selected.")
+            pilot d = ed_document(ed)
+            pilot mut index = -1
+            if d != 0 { index = doc_active_slice(d) }
+            if index >= 0 and index < hp_len(sprite_slices(doc_sprite(d))) {
+                pilot sl = hp_get(sprite_slices(doc_sprite(d)), index)
+                pilot r = slice_rect(sl)
+                ui_label(u, "{slice_name(sl)} ({r.w} × {r.h})")
+                pilot h = ui_horizontal_begin(u)
+                pilot edit = ui_button(h, "Edit…")
+                on_hover_text(h, edit, "Name, position, 9-slice centre and pivot")
+                if edit.clicked { cmd_run0(reg, st, "slice.edit") }
+                pilot del = ui_button(h, "Delete")
+                on_hover_text(h, del, "Delete this slice")
+                if del.clicked { cmd_run0(reg, st, "slice.delete") }
+                ui_scope_end(u, h)
+            } else {
+                weak_label(u, "No slice selected.")
+            }
             weak_label(u, "Drag to make a slice. Click one to select it.")
         }
         if kind == OPTION_SELECTION_MODE { weak_label(u, "Shift adds, Alt subtracts, both intersect.") }
