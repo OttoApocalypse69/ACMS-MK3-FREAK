@@ -705,6 +705,13 @@ pilot mut is_scroll_x = 0.0
 pilot mut is_scroll_y = 0.0
 pilot mut is_zoom_delta = 1.0
 
+-- A new Context's InputState: no keys held and no modifiers (for test harnesses that start
+-- a fresh app in the same process).
+task input_forget_keys() -> void {
+    is_keys_down.clear()
+    is_mods = 0
+}
+
 task key_is_down(key: int) -> bool {
     for each i in 0..is_keys_down.length() {
         if is_keys_down[i] == key { give back true }
@@ -781,11 +788,11 @@ task key_released(key: int) -> bool {
     give back false
 }
 
--- InputState::begin_pass: everything queued with raw_* since the last pass. `dt` is the
--- pass's stable_dt.
 -- InputState.raw.dropped_files of this pass: the paths of the files dropped onto the window.
 pilot mut in_dropped: List<word> = []
 
+-- InputState::begin_pass: everything queued with raw_* since the last pass. `dt` is the
+-- pass's stable_dt.
 task input_begin_pass(time: num, dt: num, viewport_h: num) -> void {
     ps_begin_pass(time)
     in_dropped.clear()

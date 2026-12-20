@@ -12,7 +12,7 @@
 use self::atlas::{TF_TWO_COVERAGE, at_new}
 use self::font::{fn_forget_allocations}
 use self::fmath::{fadd, fmul}
-use self::input::{raw_pointer_gone, raw_key, raw_text, raw_pointer_moved, raw_pointer_button}
+use self::input::{raw_pointer_gone, input_forget_keys, raw_key, raw_text, raw_pointer_moved, raw_pointer_button}
 use self::sprite::{sprite_pixel, sprite_walk_top_down}
 use self::document::{doc_sprite, doc_active_layer, doc_history_len, doc_history_name}
 use self::editor::{ed_document}
@@ -38,6 +38,8 @@ task ah_new() -> void {
     km_defaults()
     -- A new Context has no pointer: let go of where the last test left it.
     raw_pointer_gone()
+    -- Nor keys held down (the harness presses keys without letting go).
+    input_forget_keys()
     ah_frame()
 }
 
