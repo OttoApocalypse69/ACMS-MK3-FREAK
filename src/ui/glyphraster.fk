@@ -42,6 +42,10 @@ pilot mut gr_ready = false
 -- FD_GLYF as numbers (kinds: 0 = empty, 1 = simple, 2 = composite) and where each glyph's
 -- record starts, by (face, glyph id).
 pilot mut gd: List<int> = [0]
+-- Glyph records in gd: kind (0 empty, 1 simple, 2 composite), x_min, y_max, lsb, advance,
+-- instruction offset and length in gi_bytes, then the outline from GD_REST on.
+pilot GD_REST = 7
+pilot mut gi_bytes: List<int> = [0]
 pilot mut gk_key: List<int> = [0]
 pilot mut gk_at: List<int> = [0]
 
@@ -102,9 +106,10 @@ task gr_load() -> void {
         gk_at.push(0)
     }
     gd.clear()
+    gi_bytes.clear()
     pilot t = FD_GLYF.split(" ")
     pilot mut i = 0
-    while i + 2 < t.length() {
+    while i + 7 < t.length() {
         pilot face = t[i].to_int()
         pilot gid = t[i + 1].to_int()
         pilot kind = t[i + 2]
@@ -113,24 +118,45 @@ task gr_load() -> void {
         while gk_key[s] >= 0 { s = (s + 1) & (GR_CAP - 1) }
         gk_key[s] = k
         gk_at[s] = gd.length()
-        i = i + 3
         if kind == "S" {
             gd.push(1)
+        } else if kind == "C" {
+            gd.push(2)
+        } else {
+            gd.push(0)
+        }
+        -- x_min, y_max, lsb, advance, instructions (offset and length in gi_bytes).
+        for each j in 3..7 { gd.push(t[i + j].to_int()) }
+        pilot ins = t[i + 7]
+        gd.push(gi_bytes.length())
+        if ins == "-" {
+            gd.push(0)
+        } else {
+            pilot nb = ins.byte_length() / 2
+            for each j in 0..nb {
+                gi_bytes.push(hex_nibble(ins.byte_at(2 * j)) * 16 + hex_nibble(ins.byte_at(2 * j + 1)))
+            }
+            gd.push(nb)
+        }
+        i = i + 8
+        if kind == "S" {
             pilot nc = t[i].to_int()
             pilot np = t[i + 1 + nc].to_int()
             pilot n = 2 + nc + 3 * np
             for each j in 0..n { gd.push(t[i + j].to_int()) }
             i = i + n
         } else if kind == "C" {
-            gd.push(2)
             pilot nk = t[i].to_int()
             pilot n = 1 + 9 * nk
             for each j in 0..n { gd.push(t[i + j].to_int()) }
             i = i + n
-        } else {
-            gd.push(0)
         }
     }
+}
+
+task hex_nibble(c: int) -> int {
+    if c >= 97 { give back c - 87 }
+    give back c - 48
 }
 
 -- ---------------------------------------------------------------------------------------
@@ -194,10 +220,10 @@ task gr_load_glyph(face: int, gid: int, depth: int) -> void {
     pilot kind = gd[at]
     if kind == 1 {
         pilot base = op_x.length()
-        pilot nc = gd[at + 1]
-        for each c in 0..nc { oc_end.push(base + gd[at + 2 + c]) }
-        pilot np = gd[at + 2 + nc]
-        pilot p0 = at + 3 + nc
+        pilot nc = gd[at + GD_REST]
+        for each c in 0..nc { oc_end.push(base + gd[at + GD_REST + 1 + c]) }
+        pilot np = gd[at + GD_REST + 1 + nc]
+        pilot p0 = at + GD_REST + 2 + nc
         for each p in 0..np {
             op_x.push(fixed_mul(gd[p0 + 3 * p], gr_scale))
             op_y.push(fixed_mul(gd[p0 + 3 * p + 1], gr_scale))
@@ -205,9 +231,9 @@ task gr_load_glyph(face: int, gid: int, depth: int) -> void {
         }
     } else if kind == 2 {
         pilot point_base = op_x.length()
-        pilot nk = gd[at + 1]
+        pilot nk = gd[at + GD_REST]
         for each k in 0..nk {
-            pilot r = at + 2 + 9 * k
+            pilot r = at + GD_REST + 1 + 9 * k
             pilot cg = gd[r]
             pilot flags = gd[r + 1]
             pilot start = op_x.length()
@@ -625,6 +651,11 @@ task box_add(x: num, y: num) -> void {
 -- right by x_offset pixels (the subpixel bin), into gr_*.
 task gr_rasterize(face: int, gid: int, ppem: num, upem: int, x_offset: num) -> void {
     gr_outline(face, gid, ppem, upem)
+    gr_fill(x_offset)
+}
+
+-- Fills the outline in op_* (shifted right by x_offset pixels) into gr_*.
+task gr_fill(x_offset: num) -> void {
     gr_path(x_offset)
     gr_cov.clear()
     gr_w = 0

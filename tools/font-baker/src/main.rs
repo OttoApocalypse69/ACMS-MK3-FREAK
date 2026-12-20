@@ -270,6 +270,11 @@ fn main() {
         }
     }
     writeln!(o, "pilot FD_GLYF = \"{}\"", glyf_txt.trim_end()).unwrap();
+    let mut hint_txt = String::new();
+    for f in 0..FACES.len() {
+        write_hint(&mut hint_txt, &faces[f].font, f);
+    }
+    writeln!(o, "pilot FD_HINT = \"{}\"", hint_txt.trim_end()).unwrap();
     eprintln!("{} outlines", done.len());
 
     // Rasters, from epaint's own atlas with the transfer function off (raw coverage).
@@ -317,25 +322,38 @@ fn main() {
     std::fs::write(&out_path, o).unwrap();
 }
 
+fn hex_bytes(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return "-".into();
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Writes one glyph's glyf record to `out` and gives back the glyphs it uses as components.
-///   simple:    "{face} {gid} S {contours} {end..} {points} {x y on..}"
-///   composite: "{face} {gid} C {components} {gid flags kind a b xx yx xy yy..}" where kind 0
-///              is an offset (a, b) = (x, y), kind 1 matches points (a, b) = (base, component),
-///              and the transform is F2Dot14 bits;
-///   empty:     "{face} {gid} E".
+/// Every record starts "{face} {gid} {kind} {x_min} {y_max} {lsb} {advance} {instructions}"
+/// (instructions as hex, "-" for none), then:
+///   simple (S):    "{contours} {end..} {points} {x y on..}"
+///   composite (C): "{components} {gid flags kind a b xx yx xy yy..}" where kind 0 is an
+///                  offset (a, b) = (x, y), kind 1 matches points (a, b) = (base, component),
+///                  and the transform is F2Dot14 bits;
+///   empty (E):     nothing more.
 fn write_glyf(out: &mut String, font: &skrifa::FontRef<'_>, f: usize, g: u32) -> Vec<u32> {
     use skrifa::raw::TableProvider as _;
     use skrifa::raw::tables::glyf::{Anchor, Glyph};
     let glyf = font.glyf().unwrap();
     let loca = font.loca(None).unwrap();
-    match loca.get_glyf(skrifa::GlyphId::new(g), &glyf).unwrap() {
+    let hmtx = font.hmtx().unwrap();
+    let gid = skrifa::GlyphId::new(g);
+    let lsb = hmtx.side_bearing(gid).unwrap_or_default() as i32;
+    let adv = hmtx.advance(gid).unwrap_or_default() as i32;
+    match loca.get_glyf(gid, &glyf).unwrap() {
         None => {
-            write!(out, "{f} {g} E ").unwrap();
+            write!(out, "{f} {g} E 0 0 {lsb} {adv} - ").unwrap();
             Vec::new()
         }
         Some(Glyph::Simple(s)) => {
             let ends = s.end_pts_of_contours();
-            write!(out, "{f} {g} S {} ", ends.len()).unwrap();
+            write!(out, "{f} {g} S {} {} {lsb} {adv} {} {} ", s.x_min(), s.y_max(), hex_bytes(s.instructions()), ends.len()).unwrap();
             for e in ends {
                 write!(out, "{} ", e.get()).unwrap();
             }
@@ -348,7 +366,8 @@ fn write_glyf(out: &mut String, font: &skrifa::FontRef<'_>, f: usize, g: u32) ->
         }
         Some(Glyph::Composite(c)) => {
             let comps: Vec<_> = c.components().collect();
-            write!(out, "{f} {g} C {} ", comps.len()).unwrap();
+            let ins = c.instructions().unwrap_or_default();
+            write!(out, "{f} {g} C {} {} {lsb} {adv} {} {} ", c.x_min(), c.y_max(), hex_bytes(ins), comps.len()).unwrap();
             let mut ids = Vec::new();
             for k in comps {
                 let (kind, a, b) = match k.anchor {
@@ -372,6 +391,36 @@ fn write_glyf(out: &mut String, font: &skrifa::FontRef<'_>, f: usize, g: u32) ->
             ids
         }
     }
+}
+
+/// One face's TrueType hinting data:
+/// "{face} {head flags} {units per em} {typo ascender} {typo descender} {max stack}
+///  {max storage} {max function defs} {max instruction defs} {max twilight points}
+///  {cvt count} {cvt..} {fpgm} {prep}" (maxp values as maxp stores them, programs as hex).
+fn write_hint(out: &mut String, font: &skrifa::FontRef<'_>, f: usize) {
+    use skrifa::raw::TableProvider as _;
+    let head = font.head().unwrap();
+    let maxp = font.maxp().unwrap();
+    let (asc, desc) = font.os2().map(|o| (o.s_typo_ascender(), o.s_typo_descender())).unwrap_or_default();
+    let cvt: Vec<i16> = font.cvt().map(|c| c.iter().map(|v| v.get()).collect()).unwrap_or_default();
+    let data = |tag: &[u8; 4]| font.data_for_tag(skrifa::Tag::new(tag)).map(|d| d.as_bytes().to_vec()).unwrap_or_default();
+    write!(
+        out,
+        "{f} {} {} {asc} {desc} {} {} {} {} {} {} ",
+        head.flags().bits(),
+        head.units_per_em(),
+        maxp.max_stack_elements().unwrap_or_default(),
+        maxp.max_storage().unwrap_or_default(),
+        maxp.max_function_defs().unwrap_or_default(),
+        maxp.max_instruction_defs().unwrap_or_default(),
+        maxp.max_twilight_points().unwrap_or_default(),
+        cvt.len()
+    )
+    .unwrap();
+    for v in cvt {
+        write!(out, "{v} ").unwrap();
+    }
+    write!(out, "{} {} ", hex_bytes(&data(b"fpgm")), hex_bytes(&data(b"prep"))).unwrap();
 }
 
 /// One glyph raster record, laid out by epaint at `size` points and `ppp`, subpixel `bin`:
