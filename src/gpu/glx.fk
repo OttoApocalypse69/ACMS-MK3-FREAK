@@ -6,7 +6,7 @@
 --     if gw_open(1280, 800, "ACMS") { ...draw with acms::gl...; gw_swap() }
 --     gw_close()
 use std::ffi
-use self::input::{raw_copy, raw_cut, raw_paste, KEY_C, KEY_V, KEY_X, raw_close, raw_pointer_moved, raw_pointer_button, raw_pointer_gone, raw_wheel, raw_key, raw_text, raw_modifiers, raw_focused, key_from_name, WHEEL_LINE, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_COMMAND, KEY_ARROW_DOWN, KEY_ARROW_LEFT, KEY_ARROW_RIGHT, KEY_ARROW_UP, KEY_ESCAPE, KEY_TAB, KEY_BACKSPACE, KEY_ENTER, KEY_INSERT, KEY_DELETE, KEY_HOME, KEY_END, KEY_PAGE_UP, KEY_PAGE_DOWN, KEY_SPACE, KEY_COLON, KEY_COMMA, KEY_MINUS, KEY_PERIOD, KEY_PLUS, KEY_EQUALS, KEY_SEMICOLON, KEY_OPEN_BRACKET, KEY_CLOSE_BRACKET, KEY_OPEN_CURLY_BRACKET, KEY_CLOSE_CURLY_BRACKET, KEY_BACKTICK, KEY_BACKSLASH, KEY_SLASH, KEY_PIPE, KEY_QUESTIONMARK, KEY_EXCLAMATIONMARK, KEY_QUOTE, KEY_NUM0, KEY_A, KEY_F1}
+use self::input::{raw_dropped_file, raw_copy, raw_cut, raw_paste, KEY_C, KEY_V, KEY_X, raw_close, raw_pointer_moved, raw_pointer_button, raw_pointer_gone, raw_wheel, raw_key, raw_text, raw_modifiers, raw_focused, key_from_name, WHEEL_LINE, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_COMMAND, KEY_ARROW_DOWN, KEY_ARROW_LEFT, KEY_ARROW_RIGHT, KEY_ARROW_UP, KEY_ESCAPE, KEY_TAB, KEY_BACKSPACE, KEY_ENTER, KEY_INSERT, KEY_DELETE, KEY_HOME, KEY_END, KEY_PAGE_UP, KEY_PAGE_DOWN, KEY_SPACE, KEY_COLON, KEY_COMMA, KEY_MINUS, KEY_PERIOD, KEY_PLUS, KEY_EQUALS, KEY_SEMICOLON, KEY_OPEN_BRACKET, KEY_CLOSE_BRACKET, KEY_OPEN_CURLY_BRACKET, KEY_CLOSE_CURLY_BRACKET, KEY_BACKTICK, KEY_BACKSLASH, KEY_SLASH, KEY_PIPE, KEY_QUESTIONMARK, KEY_EXCLAMATIONMARK, KEY_QUOTE, KEY_NUM0, KEY_A, KEY_F1}
 
 extern [C, load="libX11.so.6", if target_os = "linux"] {
     task XOpenDisplay(name: *const c_char) -> *mut c_void
@@ -122,6 +122,7 @@ task gw_open(w: int, h: int, title: word) -> bool {
     XSetWMProtocols(gw_dpy, gw_win, protos, 1)
     ffi::free(protos)
     clip_atoms()
+    dnd_setup()
     XMapWindow(gw_dpy, gw_win)
     XSync(gw_dpy, 0)
     gw_ctx = glXCreateContext(gw_dpy, vi, 0, 1)
@@ -413,6 +414,246 @@ task clip_answer(ev: int) -> void {
 }
 
 -- ---------------------------------------------------------------------------
+-- What the window tells the window manager besides its title (winit's ViewportBuilder
+-- with_app_id, with_min_inner_size and with_icon).
+
+pilot XA_CARDINAL = 6
+pilot XA_WM_CLASS = 67
+pilot XA_WM_NORMAL_HINTS = 40
+pilot XA_WM_SIZE_HINTS = 41
+pilot PROP_REPLACE = 0
+
+-- WM_CLASS: what desktops match the window to its desktop file by (instance and class).
+task gw_set_app_id(name: word) -> void {
+    if gw_win == 0 { give back }
+    pilot n = name.byte_length()
+    pilot data = ffi::alloc(2 * n + 2)
+    for each k in 0..2 {
+        for each i in 0..n { ffi::write_u8(data + k * (n + 1) + i, name.byte_at(i)) }
+        ffi::write_u8(data + k * (n + 1) + n, 0)
+    }
+    XChangeProperty(gw_dpy, gw_win, XA_WM_CLASS, XA_STRING, 8, PROP_REPLACE, data, 2 * n + 2)
+    ffi::free(data)
+}
+
+-- WM_NORMAL_HINTS with only PMinSize: XSizeHints as 18 longs, min_width and min_height
+-- the sixth and seventh.
+task gw_set_min_size(w: int, h: int) -> void {
+    if gw_win == 0 { give back }
+    pilot hints = ffi::alloc(8 * 18)
+    for each i in 0..18 { ffi::write_i64(hints + 8 * i, 0) }
+    ffi::write_i64(hints, 16)
+    ffi::write_i64(hints + 8 * 5, w)
+    ffi::write_i64(hints + 8 * 6, h)
+    XChangeProperty(gw_dpy, gw_win, XA_WM_NORMAL_HINTS, XA_WM_SIZE_HINTS, 32, PROP_REPLACE, hints, 18)
+    ffi::free(hints)
+}
+
+-- _NET_WM_ICON: width, height, then the pixels as 0xAARRGGBB, one C long each.
+task gw_set_icon(w: int, h: int, argb: List<int>) -> void {
+    if gw_win == 0 or argb.length() != w * h { give back }
+    pilot n = 2 + w * h
+    pilot data = ffi::alloc(8 * n)
+    ffi::write_i64(data, w)
+    ffi::write_i64(data + 8, h)
+    for each i in 0..argb.length() { ffi::write_i64(data + 16 + 8 * i, argb[i]) }
+    pilot atom = clip_atom("_NET_WM_ICON")
+    XChangeProperty(gw_dpy, gw_win, atom, XA_CARDINAL, 32, PROP_REPLACE, data, n)
+    ffi::free(data)
+}
+
+-- ---------------------------------------------------------------------------
+-- Files dropped onto the window: the target side of XDND version 5 (what winit does), for
+-- drops that offer text/uri-list. Each local file (file:// URI) becomes a raw dropped file.
+
+pilot XDND_VERSION = 5
+pilot mut xa_aware = 0
+pilot mut xa_enter = 0
+pilot mut xa_position = 0
+pilot mut xa_status = 0
+pilot mut xa_leave = 0
+pilot mut xa_drop = 0
+pilot mut xa_finished = 0
+pilot mut xa_selection = 0
+pilot mut xa_uri_list = 0
+pilot mut xa_action_copy = 0
+-- The window a drag comes from (0 when none is over this one), and whether it offers a
+-- URI list.
+pilot mut dnd_source = 0
+pilot mut dnd_uris = false
+
+task dnd_setup() -> void {
+    xa_aware = clip_atom("XdndAware")
+    xa_enter = clip_atom("XdndEnter")
+    xa_position = clip_atom("XdndPosition")
+    xa_status = clip_atom("XdndStatus")
+    xa_leave = clip_atom("XdndLeave")
+    xa_drop = clip_atom("XdndDrop")
+    xa_finished = clip_atom("XdndFinished")
+    xa_selection = clip_atom("XdndSelection")
+    xa_uri_list = clip_atom("text/uri-list")
+    xa_action_copy = clip_atom("XdndActionCopy")
+    pilot version = ffi::alloc(8)
+    ffi::write_i64(version, XDND_VERSION)
+    XChangeProperty(gw_dpy, gw_win, xa_aware, XA_ATOM, 32, PROP_REPLACE, version, 1)
+    ffi::free(version)
+}
+
+-- Sends a format-32 client message to the drag's source window.
+task dnd_send(kind: int, l1: int, l2: int, l3: int, l4: int) -> void {
+    -- XClientMessageEvent: type 0, send_event 16, display 24, window 32, message_type 40,
+    -- format 48, data.l[0..5] at 56.
+    pilot m = ffi::alloc(192)
+    for each i in 0..24 { ffi::write_i64(m + 8 * i, 0) }
+    ffi::write_i32(m, X_CLIENT_MESSAGE)
+    ffi::write_i32(m + 16, 1)
+    ffi::write_i64(m + 24, gw_dpy)
+    ffi::write_i64(m + 32, dnd_source)
+    ffi::write_i64(m + 40, kind)
+    ffi::write_i32(m + 48, 32)
+    ffi::write_i64(m + 56, gw_win)
+    ffi::write_i64(m + 64, l1)
+    ffi::write_i64(m + 72, l2)
+    ffi::write_i64(m + 80, l3)
+    ffi::write_i64(m + 88, l4)
+    XSendEvent(gw_dpy, dnd_source, 0, 0, m)
+    XFlush(gw_dpy)
+    ffi::free(m)
+}
+
+-- Whether the source window offers text/uri-list: in the message for up to three types,
+-- or in its XdndTypeList property for more.
+task dnd_offers_uris(ev: int) -> bool {
+    pilot flags = ffi::read_i64(ev + 64)
+    if (flags & 1) == 0 {
+        for each i in 0..3 {
+            if ffi::read_i64(ev + 72 + 8 * i) == xa_uri_list { give back true }
+        }
+        give back false
+    }
+    pilot o = ffi::alloc(40)
+    for each i in 0..5 { ffi::write_i64(o + 8 * i, 0) }
+    pilot list = clip_atom("XdndTypeList")
+    pilot status = XGetWindowProperty(gw_dpy, dnd_source, list, 0, 0x1FFFFFFF, 0, XA_ATOM, o, o + 8, o + 16, o + 24, o + 32)
+    pilot n = ffi::read_i64(o + 16)
+    pilot data = ffi::read_i64(o + 32)
+    ffi::free(o)
+    pilot mut found = false
+    if status == 0 and data != 0 {
+        for each i in 0..n {
+            if ffi::read_i64(data + 8 * i) == xa_uri_list { found = true }
+        }
+    }
+    if data != 0 { XFree(data) }
+    give back found
+}
+
+task hex_value(c: int) -> int {
+    if c >= 48 and c <= 57 { give back c - 48 }
+    if c >= 65 and c <= 70 { give back c - 55 }
+    if c >= 97 and c <= 102 { give back c - 87 }
+    give back -1
+}
+
+-- The local path of a file:// URI ("file:///a%20b" or "file://localhost/a"), or "".
+task uri_path(uri: word) -> word {
+    pilot n = uri.byte_length()
+    if n < 8 or uri.substring(0, 7) != "file://" { give back "" }
+    -- The host part ends at the next slash; only this machine's files can be opened.
+    pilot mut start = 7
+    while start < n and uri.byte_at(start) != 47 { start = start + 1 }
+    if start >= n { give back "" }
+    pilot out = ByteBuffer::new()
+    pilot mut i = start
+    while i < n {
+        pilot c = uri.byte_at(i)
+        if c == 37 and i + 2 < n and hex_value(uri.byte_at(i + 1)) >= 0 and hex_value(uri.byte_at(i + 2)) >= 0 {
+            out.write_byte(hex_value(uri.byte_at(i + 1)) * 16 + hex_value(uri.byte_at(i + 2)))
+            i = i + 3
+        } else {
+            out.write_byte(c)
+            i = i + 1
+        }
+    }
+    pilot path = out.to_word()
+    out.release()
+    give back path
+}
+
+-- Each line of a text/uri-list (CR LF ended, # starts a comment) that names a local file.
+task uri_list_paths(text: word) -> List<word> {
+    pilot mut paths: List<word> = []
+    pilot n = text.byte_length()
+    pilot mut start = 0
+    for each i in 0..n + 1 {
+        if i == n or text.byte_at(i) == 10 {
+            pilot mut end = i
+            if end > start and text.byte_at(end - 1) == 13 { end = end - 1 }
+            if end > start and text.byte_at(start) != 35 {
+                pilot path = uri_path(text.substring(start, end - start))
+                if path != "" { paths.push(path) }
+            }
+            start = i + 1
+        }
+    }
+    give back paths
+}
+
+-- A drop: asks the source for the URI list, gives each file to acms::input, says it is done.
+task dnd_take_drop(time: int) -> void {
+    pilot mut accepted = false
+    if dnd_uris {
+        XDeleteProperty(gw_dpy, gw_win, ca_property)
+        XConvertSelection(gw_dpy, xa_selection, xa_uri_list, ca_property, gw_win, time)
+        XFlush(gw_dpy)
+        pilot ev = ffi::alloc(192)
+        if clip_wait(X_SELECTION_NOTIFY, ev) and ffi::read_i64(ev + 56) != 0 {
+            pilot out = ByteBuffer::new()
+            clip_read_property(out)
+            pilot paths = uri_list_paths(out.to_word())
+            out.release()
+            for each i in 0..paths.length() { raw_dropped_file(paths[i]) }
+            accepted = paths.length() > 0
+        }
+        ffi::free(ev)
+    }
+    pilot mut action = 0
+    if accepted { action = xa_action_copy }
+    pilot mut flag = 0
+    if accepted { flag = 1 }
+    dnd_send(xa_finished, flag, action, 0, 0)
+    dnd_source = 0
+    dnd_uris = false
+}
+
+-- An XDND client message (XClientMessageEvent data.l[0] at 56 is the source window).
+task dnd_message(ev: int, kind: int) -> void {
+    if kind == xa_enter {
+        dnd_source = ffi::read_i64(ev + 56)
+        dnd_uris = dnd_offers_uris(ev)
+    }
+    if kind == xa_position {
+        dnd_source = ffi::read_i64(ev + 56)
+        -- Accepted (bit 0) when there is a URI list, with position messages wanted (bit 1).
+        pilot mut flags = 2
+        pilot mut action = 0
+        if dnd_uris {
+            flags = 3
+            action = xa_action_copy
+        }
+        dnd_send(xa_status, flags, 0, 0, action)
+    }
+    if kind == xa_leave {
+        dnd_source = 0
+        dnd_uris = false
+    }
+    if kind == xa_drop {
+        dnd_source = ffi::read_i64(ev + 56)
+        dnd_take_drop(ffi::read_i64(ev + 72))
+    }
+}
+
+-- ---------------------------------------------------------------------------
 -- Events: X11 events into acms::input raw events (what egui-winit does for winit's).
 
 -- X11 event types (X11/X.h).
@@ -543,8 +784,10 @@ task gw_poll() -> void {
             gw_h = ffi::read_i32(ev + 60)
         }
         if kind == X_CLIENT_MESSAGE {
-            -- XClientMessageEvent: data.l[0] at 56.
-            if ffi::read_i64(ev + 56) == gw_delete_atom {
+            -- XClientMessageEvent: message_type at 40, data.l[0] at 56.
+            pilot message = ffi::read_i64(ev + 40)
+            if message == xa_enter or message == xa_position or message == xa_leave or message == xa_drop { dnd_message(ev, message) }
+            if message != xa_enter and message != xa_position and message != xa_leave and message != xa_drop and ffi::read_i64(ev + 56) == gw_delete_atom {
                 gw_close_asked = true
                 raw_close()
             }
