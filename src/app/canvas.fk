@@ -6,27 +6,35 @@
 -- a border, with the pixel grid when zoomed in far enough and the mirror lines of a
 -- symmetry. The sprite and the checkerboard are user textures (acms::textures). The wheel
 -- zooms around the pointer, a middle drag (or Space + drag) pans, and the other pointer
--- events go to the active tool; the brush outline follows the pointer. Not ported yet:
--- tiled mode, reference layers, onion skin, the tilemap grid, slices, radial symmetry
--- spokes and the selection's marching ants.
-use self::heap::{hp_len}
-use self::fmath::{fadd, fsub, fmul, fdiv, fround, fabs, gamma_multiply}
-use self::emath::{ERect, rect_from_min_size, intersect, width, height, center_x, center_y}
+-- events go to the active tool; the brush outline follows the pointer. Reference layers
+-- (under or over the sprite), the onion skin, tiled mode, the tilemap grid, slices, radial
+-- symmetry spokes and the selection's marching ants are drawn as in canvas.rs.
+use self::heap::{hp_len, hp_get, hp_free}
+use self::fmath::{fadd, fsub, fmul, fdiv, fround, fabs, fsqrt, f32r, gamma_multiply}
+use self::emath::{ERect, ALIGN_MIN, ALIGN_MAX, rect_from_min_size, intersect, intersects, translate, width, height, center_x, center_y}
+use self::tool::{OPT_TILED, OUTLINE_RECT, OUTLINE_PATH}
+use self::tiles::{tileset_tile_width, tileset_tile_height, slice_name, slice_rect, slice_color, slice_has_center, slice_center, slice_has_pivot, slice_pivot_x, slice_pivot_y}
+use self::selection::{mask_outline}
+use self::layer::{SYM_RADIAL, walk_len, walk_layer, walk_shown, layer_has_pixels, layer_is_reference, layer_ref_image, layer_ref_rect, layer_opacity}
+use self::compositor::{onion_skin}
+use self::style::{TS_SMALL}
+use self::widgets::{painter_text}
+use self::input::{ctx_request_repaint_after}
 use self::image::{Image, img_new, img_set, img_get, img_free}
 use self::geom::{Rect, rect, rect_empty}
-use self::sprite::{sprite_width, sprite_height, sprite_symmetry}
+use self::sprite::{sprite_width, sprite_height, sprite_symmetry, sprite_symmetry_count, sprite_walk, sprite_tileset_of, sprite_slices, sprite_selection, sprite_frame_count}
 use self::layer::{SYM_HORIZONTAL, SYM_VERTICAL, SYM_BOTH}
 use self::stroke::{stroke_layer, stroke_frame, stroke_buffer, brush_bounds_at}
 use self::compositor::{frame_cache_new, frame_cache_invalidate, frame_cache_refresh, frame_cache_image, frame_cache_note_revision}
-use self::document::{doc_sprite, doc_active_frame, doc_revision}
-use self::editor::{ed_brush, ed_cursor_hint, ed_draw_block, ed_pointer_down, ed_pointer_move, ed_pointer_up, ed_cancel_interaction, ed_is_interacting, ed_document, ed_document_count, ed_document_id_at, ed_active_document, ed_generation, ed_take_damage, ed_overlay}
+use self::document::{doc_sprite, doc_active_frame, doc_active_layer, doc_active_slice, doc_revision}
+use self::editor::{ed_options, ed_outline, ed_brush, ed_cursor_hint, ed_draw_block, ed_pointer_down, ed_pointer_move, ed_pointer_up, ed_cancel_interaction, ed_is_interacting, ed_document, ed_document_count, ed_document_id_at, ed_active_document, ed_generation, ed_take_damage, ed_overlay}
 use self::style::{tokens, WHITE}
-use self::context::{SENSE_CLICK, SENSE_DRAG, in_ppp, in_dx, in_dy, SENSE_FOCUSABLE}
+use self::context::{in_time, SENSE_CLICK, SENSE_DRAG, in_ppp, in_dx, in_dy, SENSE_FOCUSABLE}
 use self::shapes::{SK_OUTSIDE, SK_INSIDE}
-use self::ui::{Ui, Response, ui_horizontal_wrapped_begin, ui_scope_end, ui_style_mut, ui_add_space, ui_available_rect_before_wrap, ui_allocate_rect, painter_with_clip, painter_rect_filled, painter_rect_stroke, painter_image, painter_hline, painter_vline}
+use self::ui::{Ui, Response, Painter, ui_horizontal_wrapped_begin, ui_scope_end, ui_style_mut, ui_add_space, ui_available_rect_before_wrap, ui_allocate_rect, painter_with_clip, painter_rect_filled, painter_rect_stroke, painter_image, painter_hline, painter_vline, painter_line_segment}
 use self::widgets::{wt, button_new, button_small, button_ui, selectable_label}
 use self::containers::{frame_new, frame_inner_margin, frame_begin, frame_end}
-use self::textures::{tx_load, tx_set}
+use self::textures::{tx_load, tx_set, tx_free}
 use self::ecolor::{color32_from_rgba_unmultiplied}
 use self::appstate::{AppState, view_zoom}
 use self::commands::{cmd_run, cmd_run0}
@@ -67,10 +75,32 @@ shape CanvasView {
     origin_x: num
     origin_y: num
     scale: num
+    -- The onion skin's texture (-1: none) and what it was made for: editor generation,
+    -- document revision, frame, and the onion settings packed into one number.
+    onion_tex: int
+    onion_gen: int
+    onion_rev: int
+    onion_frame: int
+    onion_settings: int
+    -- The selection's border (a heap vector of x0, y0, x1, y1; 0: none) and the selection
+    -- mask it was worked out for.
+    outline: int
+    outline_for: int
 }
 
+-- One texture per reference picture in use: the picture (its pixel vector) and the
+-- texture (CanvasView.references in Rust; one canvas at a time).
+pilot mut rv_px: List<int> = []
+pilot mut rv_tex: List<int> = []
+-- The reference views of this frame (reference_views): texture, canvas area, opacity and
+-- whether it is drawn under the sprite.
+pilot mut rf_tex: List<int> = []
+pilot mut rf_rect: List<Rect> = []
+pilot mut rf_opacity: List<int> = []
+pilot mut rf_below: List<bool> = []
+
 task canvas_view_new() -> CanvasView {
-    give back CanvasView { wheel: 0.0, drawing: -1, last_px: 0, last_py: 0, has_hover: false, hover_x: 0, hover_y: 0, hover_color: 0, checker: -1, checker_theme: -1, sprite_tex: -1, sprite_gen: -1, sprite_w: 0, sprite_h: 0, cache: frame_cache_new(), has_geometry: false, origin_x: 0.0, origin_y: 0.0, scale: 1.0 }
+    give back CanvasView { wheel: 0.0, drawing: -1, last_px: 0, last_py: 0, has_hover: false, hover_x: 0, hover_y: 0, hover_color: 0, checker: -1, checker_theme: -1, sprite_tex: -1, sprite_gen: -1, sprite_w: 0, sprite_h: 0, cache: frame_cache_new(), has_geometry: false, origin_x: 0.0, origin_y: 0.0, scale: 1.0, onion_tex: -1, onion_gen: 0, onion_rev: 0, onion_frame: 0, onion_settings: 0, outline: 0, outline_for: 0 }
 }
 
 -- The sprite tabs above the canvas: one selectable label and close button per open sprite.
@@ -180,8 +210,29 @@ task canvas(u: Ui, reg: int, ed: int, st: AppState, theme: int, cv: CanvasView, 
     pilot sq_w = fdiv(fmul(width(sr), ppp), fmul(2.0, CHECKER_SIZE))
     pilot sq_h = fdiv(fmul(height(sr), ppp), fmul(2.0, CHECKER_SIZE))
     painter_image(p, checker, sr, 0.0, 0.0, sq_w, sq_h, WHITE)
+    reference_views(ed)
+    draw_references(p, sr, viewport, ox, oy, scale, true)
+    pilot onion = onion_texture(cv, ed, st)
+    if onion >= 0 { painter_image(p, onion, sr, 0.0, 0.0, 1.0, 1.0, WHITE) }
     pilot tex = sprite_texture(cv, ed)
     if tex >= 0 { painter_image(p, tex, sr, 0.0, 0.0, 1.0, 1.0, WHITE) }
+    draw_references(p, sr, viewport, ox, oy, scale, false)
+    -- Tiled mode: the sprite repeated all around, to see how its edges meet.
+    if tex >= 0 and hp_get(ed_options(ed), OPT_TILED) != 0 {
+        pilot dim = gamma_multiply(t.surface, 0.35)
+        for each iy in 0..3 {
+            for each ix in 0..3 {
+                pilot dx = ix - 1
+                pilot dy = iy - 1
+                pilot tile = translate(sr, fmul(dx.to_num(), width(sr)), fmul(dy.to_num(), height(sr)))
+                if (dx != 0 or dy != 0) and intersects(tile, viewport) {
+                    painter_image(p, checker, tile, 0.0, 0.0, sq_w, sq_h, WHITE)
+                    painter_image(p, tex, tile, 0.0, 0.0, 1.0, 1.0, WHITE)
+                    painter_rect_filled(p, tile, 0, dim)
+                }
+            }
+        }
+    }
     if st.show_grid and view_zoom(st) >= GRID_MIN_ZOOM {
         pilot gw = fdiv(1.0, ppp)
         pilot vis = intersect(sr, viewport)
@@ -207,12 +258,46 @@ task canvas(u: Ui, reg: int, ed: int, st: AppState, theme: int, cv: CanvasView, 
         }
     }
     painter_rect_stroke(p, sr, 0, 1.0, t.border, SK_OUTSIDE)
-    -- The mirror lines.
+    pilot clipped = painter_with_clip(p, intersect(p.clip, intersect(sr, viewport)))
+    -- The grid of a tilemap layer, when that is the layer being worked on.
+    pilot tileset = sprite_tileset_of(s, doc_active_layer(d))
+    if tileset != 0 {
+        pilot tw = tileset_tile_width(tileset)
+        pilot th = tileset_tile_height(tileset)
+        pilot tile_c = gamma_multiply(t.accent, 0.45)
+        pilot mut gx = tw
+        while gx < sprite_width(s) {
+            painter_vline(clipped, fadd(ox, fmul(gx.to_num(), scale)), sr.y0, sr.y1, 1.0, tile_c)
+            gx = gx + tw
+        }
+        pilot mut gy = th
+        while gy < sprite_height(s) {
+            painter_hline(clipped, sr.x0, sr.x1, fadd(oy, fmul(gy.to_num(), scale)), 1.0, tile_c)
+            gy = gy + th
+        }
+    }
+    draw_slices(u, p, d, ox, oy, scale)
+    -- The mirror lines, or the spokes between the copies of a radial symmetry.
     pilot sym = sprite_symmetry(s)
     pilot axis = gamma_multiply(t.accent, 0.8)
-    pilot clipped = painter_with_clip(p, intersect(p.clip, intersect(sr, viewport)))
     if sym == SYM_HORIZONTAL or sym == SYM_BOTH { painter_vline(clipped, center_x(sr), sr.y0, sr.y1, 1.0, axis) }
     if sym == SYM_VERTICAL or sym == SYM_BOTH { painter_hline(clipped, sr.x0, sr.x1, center_y(sr), 1.0, axis) }
+    if sym == SYM_RADIAL {
+        pilot count = sprite_symmetry_count(s)
+        pilot reach = fsqrt(fadd(fmul(width(sr), width(sr)), fmul(height(sr), height(sr))))
+        pilot mut most = count
+        if most < 1 { most = 1 }
+        -- std::f32::consts::TAU and FRAC_PI_2.
+        pilot tau = f32r(6.283185307179586)
+        pilot half_pi = f32r(1.5707963267948966)
+        for each spoke in 0..count {
+            pilot angle = fsub(fdiv(fmul(tau, spoke.to_num()), most.to_num()), half_pi)
+            pilot ex = fadd(center_x(sr), fmul(f32r(math::cos(angle)), reach))
+            pilot ey = fadd(center_y(sr), fmul(f32r(math::sin(angle)), reach))
+            painter_line_segment(clipped, center_x(sr), center_y(sr), ex, ey, 1.0, axis)
+        }
+    }
+    marching_ants(cv, ed, p, s, ox, oy, scale)
     -- The pixel under the pointer, and what the tool would touch there.
     cv.has_hover = false
     if response.hovered and ps_has_latest {
@@ -232,6 +317,245 @@ task canvas(u: Ui, reg: int, ed: int, st: AppState, theme: int, cv: CanvasView, 
             painter_rect_stroke(p, outline, 0, 1.0, 0xD2D2D2D2, SK_INSIDE)
         }
     }
+}
+
+-- Geometry::screen_rect: a sprite rectangle on screen.
+task screen_rect(ox: num, oy: num, scale: num, r: Rect) -> ERect {
+    give back rect_from_min_size(fadd(ox, fmul(r.x.to_num(), scale)), fadd(oy, fmul(r.y.to_num(), scale)), fmul(r.w.to_num(), scale), fmul(r.h.to_num(), scale))
+}
+
+-- CanvasView::reference_views: the visible reference layers this frame into rf_*, with a
+-- texture for each picture (new pictures get one; pictures no longer in use lose theirs).
+-- A reference below every image layer is drawn under the sprite; any other one over it.
+task reference_views(ed: int) -> void {
+    rf_tex.clear()
+    rf_rect.clear()
+    rf_opacity.clear()
+    rf_below.clear()
+    pilot d = ed_document(ed)
+    pilot mut in_use: List<int> = []
+    if d != 0 {
+        pilot walk = sprite_walk(doc_sprite(d))
+        pilot n = walk_len(walk)
+        pilot mut first_image = -1
+        for each i in 0..n {
+            if first_image < 0 and layer_has_pixels(walk_layer(walk, i)) { first_image = i }
+        }
+        for each i in 0..n {
+            pilot l = walk_layer(walk, i)
+            if layer_is_reference(l) {
+                pilot img = layer_ref_image(l)
+                pilot mut slot = -1
+                for each k in 0..rv_px.length() {
+                    if rv_px[k] == img.px { slot = k }
+                }
+                if slot < 0 {
+                    rv_px.push(img.px)
+                    rv_tex.push(tx_load(img, true, false))
+                    slot = rv_px.length() - 1
+                }
+                in_use.push(rv_tex[slot])
+                if walk_shown(walk, i) and layer_opacity(l) > 0 {
+                    rf_tex.push(rv_tex[slot])
+                    rf_rect.push(layer_ref_rect(l))
+                    rf_opacity.push(layer_opacity(l))
+                    rf_below.push(first_image < 0 or i < first_image)
+                }
+            }
+        }
+        hp_free(walk)
+    }
+    pilot mut kept_px: List<int> = []
+    pilot mut kept_tex: List<int> = []
+    for each k in 0..rv_px.length() {
+        pilot mut used = false
+        for each j in 0..in_use.length() {
+            if in_use[j] == rv_tex[k] { used = true }
+        }
+        if used {
+            kept_px.push(rv_px[k])
+            kept_tex.push(rv_tex[k])
+        } else {
+            tx_free(rv_tex[k])
+        }
+    }
+    rv_px.clear()
+    rv_tex.clear()
+    for each k in 0..kept_px.length() {
+        rv_px.push(kept_px[k])
+        rv_tex.push(kept_tex[k])
+    }
+}
+
+-- The reference views under (below) or over the sprite, clipped to the sprite like
+-- everything else that belongs to it.
+task draw_references(p: Painter, sr: ERect, viewport: ERect, ox: num, oy: num, scale: num, below: bool) -> void {
+    pilot clipped = painter_with_clip(p, intersect(p.clip, intersect(sr, viewport)))
+    for each i in 0..rf_tex.length() {
+        if rf_below[i] == below {
+            -- Color32::from_white_alpha(opacity): premultiplied white.
+            pilot a = rf_opacity[i]
+            pilot tint = a * 16777216 + a * 65536 + a * 256 + a
+            painter_image(clipped, rf_tex[i], screen_rect(ox, oy, scale, rf_rect[i]), 0.0, 0.0, 1.0, 1.0, tint)
+        }
+    }
+}
+
+-- CanvasView::onion: the onion skin for the frame being shown, redone only when the sprite,
+-- the frame or the settings change; -1 when it is off, when playing, or with one frame.
+task onion_texture(cv: CanvasView, ed: int, st: AppState) -> int {
+    pilot d = ed_document(ed)
+    if d == 0 { give back -1 }
+    pilot s = doc_sprite(d)
+    if not st.onion_enabled or st.playing or sprite_frame_count(s) < 2 {
+        if cv.onion_tex >= 0 { tx_free(cv.onion_tex) }
+        cv.onion_tex = -1
+        give back -1
+    }
+    pilot generation = ed_generation(ed)
+    pilot revision = doc_revision(d)
+    pilot frame = doc_active_frame(d)
+    pilot mut tint = 0
+    if st.onion_tint { tint = 1 }
+    pilot settings = ((st.onion_before * 16 + st.onion_after) * 256 + st.onion_opacity) * 2 + tint
+    pilot same = cv.onion_tex >= 0 and cv.onion_gen == generation and cv.onion_rev == revision and cv.onion_frame == frame and cv.onion_settings == settings
+    if not same {
+        pilot skin = onion_skin(s, frame, st.onion_before, st.onion_after, st.onion_opacity, st.onion_tint)
+        -- A new texture each time, as ctx.load_texture makes one (the old one goes).
+        if cv.onion_tex >= 0 { tx_free(cv.onion_tex) }
+        cv.onion_tex = tx_load(skin, false, false)
+        img_free(skin)
+        cv.onion_gen = generation
+        cv.onion_rev = revision
+        cv.onion_frame = frame
+        cv.onion_settings = settings
+    }
+    give back cv.onion_tex
+}
+
+-- Slices: each an outlined rectangle with its name; the selected one stronger, with its
+-- 9-slice centre and pivot.
+task draw_slices(u: Ui, p: Painter, d: int, ox: num, oy: num, scale: num) -> void {
+    pilot slices = sprite_slices(doc_sprite(d))
+    pilot active = doc_active_slice(d)
+    for each i in 0..hp_len(slices) {
+        pilot sl = hp_get(slices, i)
+        pilot color = slice_color(sl) | 255
+        pilot area = screen_rect(ox, oy, scale, slice_rect(sl))
+        pilot selected = active == i
+        pilot mut w = 1.0
+        if selected { w = 2.0 }
+        painter_rect_stroke(p, area, 0, w, color, SK_INSIDE)
+        painter_text(p, u.style, fadd(area.x0, 2.0), fsub(area.y0, 1.0), ALIGN_MIN, ALIGN_MAX, slice_name(sl), TS_SMALL, color)
+        if selected {
+            if slice_has_center(sl) {
+                pilot c = slice_center(sl)
+                pilot r = slice_rect(sl)
+                pilot inner = screen_rect(ox, oy, scale, rect(c.x + r.x, c.y + r.y, c.w, c.h))
+                pilot thin = gamma_multiply(color, 0.7)
+                painter_vline(p, inner.x0, area.y0, area.y1, 1.0, thin)
+                painter_vline(p, inner.x1, area.y0, area.y1, 1.0, thin)
+                painter_hline(p, area.x0, area.x1, inner.y0, 1.0, thin)
+                painter_hline(p, area.x0, area.x1, inner.y1, 1.0, thin)
+            }
+            if slice_has_pivot(sl) {
+                pilot r = slice_rect(sl)
+                pilot at = screen_rect(ox, oy, scale, rect(r.x + slice_pivot_x(sl), r.y + slice_pivot_y(sl), 1, 1))
+                pilot ax = center_x(at)
+                pilot ay = center_y(at)
+                painter_line_segment(p, fsub(ax, 5.0), ay, fadd(ax, 5.0), ay, 2.0, color)
+                painter_line_segment(p, ax, fsub(ay, 5.0), ax, fadd(ay, 5.0), 2.0, color)
+            }
+        }
+    }
+}
+
+-- Shape::dashed_line_many_with_offset for one segment path: dashes of `dash` with gaps of
+-- `gap`, starting `offset` along (epaint's dashes_from_line, f32 arithmetic).
+task dashed_segment(p: Painter, ax: num, ay: num, bx: num, by: num, w: num, c: int, dash: num, gap: num, offset: num) -> void {
+    pilot vx = fsub(bx, ax)
+    pilot vy = fsub(by, ay)
+    pilot len = fsqrt(fadd(fmul(vx, vx), fmul(vy, vy)))
+    pilot mut at = offset
+    pilot mut drawing = false
+    pilot mut sx = ax
+    pilot mut sy = ay
+    while at < len {
+        pilot t = fdiv(at, len)
+        pilot nx = fadd(ax, fmul(vx, t))
+        pilot ny = fadd(ay, fmul(vy, t))
+        if drawing {
+            painter_line_segment(p, sx, sy, nx, ny, w, c)
+            at = fadd(at, gap)
+        } else {
+            sx = nx
+            sy = ny
+            at = fadd(at, dash)
+        }
+        drawing = not drawing
+    }
+    if drawing { painter_line_segment(p, sx, sy, bx, by, w, c) }
+}
+
+-- The selection, and whatever shape the tool is dragging out, as marching ants: each
+-- segment black with white dashes that crawl with the clock.
+task marching_ants(cv: CanvasView, ed: int, p: Painter, s: int, ox: num, oy: num, scale: num) -> void {
+    pilot mut xs: List<num> = []
+    pilot m = sprite_selection(s)
+    if m.v == 0 {
+        if cv.outline != 0 { hp_free(cv.outline) }
+        cv.outline = 0
+        cv.outline_for = 0
+    } else {
+        -- A selection is replaced, never changed in place, so its vector identifies it.
+        if cv.outline == 0 or cv.outline_for != m.v {
+            if cv.outline != 0 { hp_free(cv.outline) }
+            cv.outline = mask_outline(m)
+            cv.outline_for = m.v
+        }
+        for each i in 0..hp_len(cv.outline) {
+            if i % 2 == 0 { xs.push(fadd(ox, fmul(hp_get(cv.outline, i).to_num(), scale))) } else { xs.push(fadd(oy, fmul(hp_get(cv.outline, i).to_num(), scale))) }
+        }
+    }
+    pilot o = ed_outline(ed)
+    if o != 0 {
+        if hp_get(o, 0) == OUTLINE_RECT {
+            pilot r = screen_rect(ox, oy, scale, rect(hp_get(o, 1), hp_get(o, 2), hp_get(o, 3), hp_get(o, 4)))
+            pilot cxs = [r.x0, r.x1, r.x1, r.x0]
+            pilot cys = [r.y0, r.y0, r.y1, r.y1]
+            for each k in 0..4 {
+                xs.push(cxs[k])
+                xs.push(cys[k])
+                xs.push(cxs[(k + 1) % 4])
+                xs.push(cys[(k + 1) % 4])
+            }
+        }
+        if hp_get(o, 0) == OUTLINE_PATH {
+            pilot points = (hp_len(o) - 1) / 2
+            for each k in 0..(points - 1) {
+                pilot a = screen_rect(ox, oy, scale, rect(hp_get(o, 1 + 2 * k), hp_get(o, 2 + 2 * k), 1, 1))
+                pilot b = screen_rect(ox, oy, scale, rect(hp_get(o, 3 + 2 * k), hp_get(o, 4 + 2 * k), 1, 1))
+                xs.push(center_x(a))
+                xs.push(center_y(a))
+                xs.push(center_x(b))
+                xs.push(center_y(b))
+            }
+        }
+        hp_free(o)
+    }
+    if xs.length() == 0 { give back }
+    -- The dashes crawl, which is what makes a selection easy to tell from the drawing.
+    pilot t8 = in_time * 8.0
+    pilot offset = f32r(t8 - math::floor(t8 / 8.0) * 8.0)
+    for each k in 0..(xs.length() / 4) {
+        pilot ax = xs[4 * k]
+        pilot ay = xs[4 * k + 1]
+        pilot bx = xs[4 * k + 2]
+        pilot by = xs[4 * k + 3]
+        painter_line_segment(p, ax, ay, bx, by, 1.0, 0x000000FF)
+        dashed_segment(p, ax, ay, bx, by, 1.0, WHITE, 4.0, 4.0, offset)
+    }
+    ctx_request_repaint_after(0.12)
 }
 
 -- Geometry::pixel_at along one axis: the sprite pixel under screen coordinate v.
