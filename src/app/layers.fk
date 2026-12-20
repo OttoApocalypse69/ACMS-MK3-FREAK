@@ -48,10 +48,12 @@ shape LayersUi {
     rename_focused: bool
     -- The layer whose row is being dragged to a new place (0: none).
     dragged: int
+    -- The document the rename and the drag belong to (the panel is shared by every sprite).
+    doc: int
 }
 
 task layers_ui_new() -> LayersUi {
-    give back LayersUi { opacity_drag: 0, rename_id: 0, rename_text: "", rename_focused: false, dragged: 0 }
+    give back LayersUi { opacity_drag: 0, rename_id: 0, rename_text: "", rename_focused: false, dragged: 0, doc: 0 }
 }
 
 -- layer_commands.rs can_delete: the layer is inside a group or has siblings.
@@ -517,6 +519,13 @@ task layers(u: Ui, reg: int, st: AppState, me: LayersUi) -> void {
         lr_id.clear()
         label(u, wt_weak(rich("No sprite open")))
         give back
+    }
+    -- Another sprite became active: a rename or drag begun in the last one is dropped, so
+    -- it can't land on this sprite's layer with the same id.
+    if me.doc != d {
+        me.rename_id = 0
+        me.dragged = 0
+        me.doc = d
     }
     pilot s = doc_sprite(d)
     pilot active = doc_active_layer(d)

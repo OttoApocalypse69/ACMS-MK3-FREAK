@@ -52,10 +52,12 @@ shape TimelineUi {
     drag_frame: int
     duration_frame: int
     duration_ms: int
+    -- The document the pending duration belongs to (the panel is shared by every sprite).
+    duration_doc: int
 }
 
 task timeline_ui_new() -> TimelineUi {
-    give back TimelineUi { drag_kind: SP_NONE, drag_layer: 0, drag_frame: 0, duration_frame: -1, duration_ms: 0 }
+    give back TimelineUi { drag_kind: SP_NONE, drag_layer: 0, drag_frame: 0, duration_frame: -1, duration_ms: 0, duration_doc: 0 }
 }
 
 -- The top-left corner of the grid, as of the last frame it was shown (for tests).
@@ -119,7 +121,12 @@ task controls(u: Ui, reg: int, ed: int, st: AppState, me: TimelineUi) -> void {
     command_button(h, reg, st, "cel.unlink", "Unlink")
     command_button(h, reg, st, "tag.new", "Tag…")
     ui_separator(h)
-    -- The duration is committed when the drag or the typing ends, as one undo step.
+    -- The duration is committed when the drag or the typing ends, as one undo step. One
+    -- begun in another sprite is dropped when that sprite stops being the active one.
+    if me.duration_doc != d {
+        me.duration_frame = -1
+        me.duration_doc = d
+    }
     pilot mut ms = stored_ms
     if me.duration_frame == frame { ms = me.duration_ms }
     pilot dv = dv_suffix(dv_int(ms, 1, MAX_FRAME_MS), " ms")
