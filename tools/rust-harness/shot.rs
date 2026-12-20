@@ -84,19 +84,21 @@ mod shot {
         g - g.floor()
     }
 
-    fn rasterize(prims: &[ClippedPrimitive], textures: &HashMap<TextureId, Tex>, w: usize, h: usize, clear: [f32; 4], fixed: bool) -> Vec<[f32; 4]> {
+    // Positions and clip rects are in points: scaled by ppp to physical pixels, as the
+    // renderer's vertex shader and scissor do.
+    fn rasterize(prims: &[ClippedPrimitive], textures: &HashMap<TextureId, Tex>, w: usize, h: usize, ppp: f32, clear: [f32; 4], fixed: bool) -> Vec<[f32; 4]> {
         let mut fb = vec![clear; w * h];
         for p in prims {
             let Primitive::Mesh(mesh) = &p.primitive else { continue };
             let Some(tex) = textures.get(&mesh.texture_id) else { continue };
             let c = p.clip_rect;
-            let x0 = (c.min.x.round() as i64).clamp(0, w as i64);
-            let y0 = (c.min.y.round() as i64).clamp(0, h as i64);
-            let x1 = (c.max.x.round() as i64).clamp(x0, w as i64);
-            let y1 = (c.max.y.round() as i64).clamp(y0, h as i64);
+            let x0 = ((c.min.x * ppp).round() as i64).clamp(0, w as i64);
+            let y0 = ((c.min.y * ppp).round() as i64).clamp(0, h as i64);
+            let x1 = ((c.max.x * ppp).round() as i64).clamp(x0, w as i64);
+            let y1 = ((c.max.y * ppp).round() as i64).clamp(y0, h as i64);
             for tri in mesh.indices.chunks_exact(3) {
                 let v = [mesh.vertices[tri[0] as usize], mesh.vertices[tri[1] as usize], mesh.vertices[tri[2] as usize]];
-                let (ax, ay, bx, by, cx, cy) = (v[0].pos.x, v[0].pos.y, v[1].pos.x, v[1].pos.y, v[2].pos.x, v[2].pos.y);
+                let (ax, ay, bx, by, cx, cy) = (v[0].pos.x * ppp, v[0].pos.y * ppp, v[1].pos.x * ppp, v[1].pos.y * ppp, v[2].pos.x * ppp, v[2].pos.y * ppp);
                 let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
                 if area == 0.0 { continue; }
                 let minx = (ax.min(bx).min(cx).floor() as i64).max(x0);
@@ -320,6 +322,11 @@ mod shot {
             events: events_at.get(i).cloned().unwrap_or_default(),
             ..Default::default()
         };
+        // SHOT_UI_SCALE: the interface size (prefs ui_scale = egui's zoom factor), in force
+        // from the second pass. The frame is then rendered at that many pixels per point.
+        if let Some(scale) = std::env::var("SHOT_UI_SCALE").ok().and_then(|v| v.parse().ok()) {
+            app.state.prefs.ui_scale = scale;
+        }
         let passes: usize = std::env::var("SHOT_PASSES").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
         let mut last = None;
         for i in 0..passes {
@@ -351,10 +358,12 @@ mod shot {
         }
         std::fs::write(out.join("prims.lines"), pl).unwrap();
         for (fixed, name) in [(false, "soft.png"), (true, "soft8.png")] {
-            let fb = rasterize(&prims, &textures, 1280, 800, [0.0, 0.0, 0.0, 1.0], fixed);
+            let fw = (1280.0 * output.pixels_per_point).round() as usize;
+            let fh = (800.0 * output.pixels_per_point).round() as usize;
+            let fb = rasterize(&prims, &textures, fw, fh, output.pixels_per_point, [0.0, 0.0, 0.0, 1.0], fixed);
             let mut bytes = Vec::new();
             for p in &fb { for i in 0..4 { bytes.push((p[i] * 255.0).round() as u8); } }
-            let img = acms_core::image::Image::from_rgba_bytes(1280, 800, &bytes).unwrap();
+            let img = acms_core::image::Image::from_rgba_bytes(fw as u32, fh as u32, &bytes).unwrap();
             let mut png = Vec::new();
             acms_io::png::encode_png(&img, &mut png).unwrap();
             std::fs::write(out.join(name), png).unwrap();

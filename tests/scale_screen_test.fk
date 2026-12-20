@@ -1,0 +1,44 @@
+-- acms::app at interface size 1.5 (prefs ui_scale = egui's zoom factor), against the Rust
+-- build.
+--
+-- tools/rust-harness (SHOT_SCENE=doc SHOT_UI_SCALE=1.5 SHOT_PASSES=12) runs file.new 64 x 64
+-- at 1.5 pixels per point and dumps that frame's shapes (tests/samples/screens/doc15). Its
+-- glyphs were drawn by epaint at sizes that were not baked, so they come from the outlines
+-- (acms::glyphraster with TrueType hinting) and land in the atlas in the same places.
+use std::test::{test_assert, test_assert_int}
+use self::atlas::{TF_TWO_COVERAGE, at_new}
+use self::font::{fn_forget_allocations, fn_drawn}
+use self::editor::{ed_add_tool}
+use self::tools::{tool_custom}
+use self::shapes::{sh_count}
+use self::context::{in_ppp}
+use self::app::{app_ed, app_flags, app_init, app_frame, app_file_new}
+use self::shapecmp::{sc_compare, sc_paint_at, sc_bad, sc_rust_count}
+
+pilot DOC = "tests/samples/screens/doc15/"
+
+task the_new_sprite_screen_at_one_and_a_half_matches_rust() -> void {
+    at_new(2048, 32, TF_TWO_COVERAGE)
+    fn_forget_allocations()
+    app_init()
+    ed_add_tool(app_ed, tool_custom("spray", "Spray", true))
+    app_file_new(64, 64)
+    app_flags.ui_scale = 1.5
+    for each i in 0..12 { app_frame(i.to_num() / 60.0) }
+    test_assert("1.5 pixels per point", in_ppp == 1.5)
+    say "{fn_drawn} glyphs drawn from their outlines"
+    sc_compare(DOC)
+    test_assert_int("shapes at 1.5", sh_count(), sc_rust_count)
+    test_assert("every shape at 1.5 matches Rust", sc_bad == 0)
+}
+
+-- 1920 x 1200 physical pixels through the FREAK tessellator and rasterizer.
+task the_new_sprite_screen_at_one_and_a_half_paints_like_rust() -> void {
+    pilot same = sc_paint_at(DOC + "soft8.png", 1.5)
+    test_assert("at least 99.5% of the Rust frame", same * 1000 >= 1920 * 1200 * 995)
+}
+
+task main() {
+    the_new_sprite_screen_at_one_and_a_half_matches_rust()
+    the_new_sprite_screen_at_one_and_a_half_paints_like_rust()
+}
