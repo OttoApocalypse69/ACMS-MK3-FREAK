@@ -20,6 +20,8 @@ to OpenGL. Its pixels and shapes are checked against Rust egui pass by pass.
 | Tessellator | `src/ui/tess.fk` | epaint tessellator | done, vertex-exact | none |
 | Texture atlas | `src/ui/atlas.fk`, `src/egui/textures.fk` | epaint TextureAtlas | done | none |
 | Fonts + text layout | `src/ui/font.fk`, `src/ui/text.fk`, `src/ui/fontdata.fk`, `tools/font-baker` | epaint text, harfrust | done for baked fonts and sizes | font data is baked for egui's default fonts; needs a "bake your fonts" path |
+| Glyphs at any size | `src/ui/glyphraster.fk` (glyf outlines, 26.6 scaling, FreeType path style, vello flattening + exact-area fill), `src/ui/tthint.fk` (TrueType bytecode interpreter), FD_GLYF/FD_HINT from `tools/font-baker` | skrifa 0.44 glyf scaler + hinter (FreeType v40), vello_cpu fill as epaint drives it | done 2026-12-20: every check raster of the baker matches epaint (2496 unhinted, 2442 hinted); new sprite screen at UI scale 1.5 = Rust shape for shape | emoji faces (no instructions) are auto-hinted by skrifa: autohinter not ported, they come out unhinted; outlines are baked for egui's default fonts only |
+| Zoom factor / pixels per point | `ctx_set_zoom_factor`, `ctx_zoom`, `in_ppp` in `src/egui/context.fk`; `gw_ppp` in `src/gpu/glx.fk` | egui Context::set_zoom_factor, begin_pass screen rect scaling; egui-winit points = pixels / ppp | done 2026-12-20 | native pixels per point (HiDPI scale of the monitor) is fixed at 1: the X11 window does not read Xft.dpi yet |
 | Software rasterizer | `src/ui/raster.fk` | (llvmpipe model) | done, test oracle | none |
 | OpenGL backend (Linux) | `src/gpu/gl.fk`, `src/gpu/glx.fk`, `src/gpu/gpaint.fk` | eframe/glow | done, pure FREAK extern | X11 only; Windows needs FFI callbacks (WndProc) |
 | Input | `src/egui/input.fk` (+ `tools/gen_keys.py` for keys and Key::from_name aliases) | egui input_state, PointerState, Key::from_name | done (aliases like "ArrowDown" 2026-12-19) | none |
@@ -66,7 +68,8 @@ to OpenGL. Its pixels and shapes are checked against Rust egui pass by pass.
 
 - No FFI callbacks: blocks the Windows GL window (WndProc). The runtime `std::ui`
   window is the Windows path until then.
-- Baked fonts only: other fonts or sizes need the font baker run ahead of time.
+- Baked fonts only: other fonts need the font baker run ahead of time (any size of a baked
+  font works since 2026-12-20: glyphs are drawn from the baked outlines).
 - V3.5 shapes can't hold lists, so state lives in module-level parallel lists keyed by
   ids. That is fine for one UI per process, which is cockpit's model too.
 - One Context per process: egui's Context state (input, memory, layers, focus) is module
