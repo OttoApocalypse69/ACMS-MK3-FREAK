@@ -1,0 +1,78 @@
+-- The unit tests of fuzzy.rs and palette.rs: fuzzy scores, which commands the palette
+-- lists and in what order, and opening it afresh.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::command::{PARAM_INT, cmd_new, cmd_param, cmd_id, reg_new, reg_register}
+use self::command_palette::{NO_MATCH, fuzzy_score, palette_matching}
+use self::cmdfixture::{fixture_new, run}
+
+task matches(query: word, text: word) -> bool {
+    give back fuzzy_score(query, text) != NO_MATCH
+}
+
+task registry() -> int {
+    pilot r = reg_new()
+    reg_register(r, cmd_new("view.toggle_theme", "Toggle Light / Dark Theme", 0))
+    reg_register(r, cmd_new("view.reset_layout", "Reset Panel Layout", 0))
+    reg_register(r, cmd_new("view.clear_log", "Clear Log", 0))
+    give back r
+}
+
+-- The ids palette.rs's matching gives back, joined by spaces.
+task ids(r: int, query: word) -> word {
+    pilot found = palette_matching(r, query)
+    pilot mut text = ""
+    for each i in 0..found.length() {
+        if i > 0 { text = text + " " }
+        text = text + cmd_id(found[i])
+    }
+    give back text
+}
+
+task main() {
+    -- fuzzy.rs empty_query_matches_everything
+    test_assert_int("empty query", 0, fuzzy_score("", "Anything"))
+    test_assert_int("blank query", 0, fuzzy_score("   ", "Anything"))
+
+    -- matches_subsequences_ignoring_case_and_spaces
+    test_assert("tgl", matches("tgl", "Toggle Theme"))
+    test_assert("case", matches("TOGGLE THEME", "toggle theme"))
+    test_assert("spaces", matches("reset lay", "Reset Panel Layout"))
+
+    -- rejects_out_of_order_or_missing_characters
+    test_assert("xyz", not matches("xyz", "Toggle Theme"))
+    test_assert("out of order", not matches("eht", "The"))
+    test_assert("too long", not matches("themes", "Theme"))
+
+    -- prefers_word_starts_and_adjacent_runs
+    test_assert("initials beat scattered", fuzzy_score("tt", "Toggle Theme") > fuzzy_score("tt", "Reset Layout"))
+    test_assert("runs beat spread", fuzzy_score("log", "Clear Log") > fuzzy_score("log", "Toggle Light / Dark Theme"))
+
+    -- palette.rs commands_that_need_arguments_are_not_listed
+    pilot with_args = registry()
+    pilot needs_size = cmd_new("brush.set_size", "Set Brush Size", 0)
+    cmd_param(needs_size, "size", PARAM_INT)
+    reg_register(with_args, needs_size)
+    test_assert_word("needs arguments", "", ids(with_args, "brush"))
+    test_assert_int("three listed", 3, palette_matching(with_args, "").length())
+
+    -- empty_query_lists_everything_in_registration_order
+    pilot r = registry()
+    test_assert_word("registration order", "view.toggle_theme view.reset_layout view.clear_log", ids(r, ""))
+
+    -- query_filters_and_ranks
+    test_assert_word("reset", "view.reset_layout", ids(r, "reset"))
+    test_assert_word("clear log first", "view.clear_log", ids(r, "clear log").substring(0, 14))
+    test_assert_word("zzz", "", ids(r, "zzz"))
+
+    -- commands_can_be_found_by_id
+    test_assert_word("by id", "view.reset_layout", ids(r, "view.reset"))
+
+    -- opening_resets_the_previous_search
+    pilot st = fixture_new()
+    st.palette_query = "old"
+    st.palette_selected = 3
+    run(st, "view.command_palette")
+    test_assert("open", st.palette_open)
+    test_assert_word("query cleared", "", st.palette_query)
+    test_assert_int("selection reset", 0, st.palette_selected)
+}
