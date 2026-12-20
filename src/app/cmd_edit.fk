@@ -70,8 +70,13 @@ task copy_cmd(st: AppState) -> int {
 -- clipboard.rs read_image: the image on the system clipboard (none when it holds none).
 task system_clipboard_image() -> Image {
     pilot png = gw_clip_png()
-    if png.length() == 0 { give back img_none() }
-    give back png_decode(png)
+    if png.length() == 0 {
+        png.release()
+        give back img_none()
+    }
+    pilot img = png_decode(png)
+    png.release()
+    give back img
 }
 
 task clear_cmd(st: AppState, name: word) -> int {

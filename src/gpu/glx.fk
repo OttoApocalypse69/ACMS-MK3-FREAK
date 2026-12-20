@@ -70,6 +70,8 @@ pilot mut gw_w = 0
 pilot mut gw_h = 0
 -- Physical pixels per point (egui's pixels_per_point): event positions are divided by it.
 pilot mut gw_ppp = 1.0
+-- V went down with Ctrl (or Command) held: see gw_poll.
+pilot mut gw_v_command = false
 pilot mut gw_delete_atom = 0
 -- The window manager asked to close the window: gw_closed once the app let it close.
 pilot mut gw_closed = false
@@ -218,6 +220,8 @@ task clip_atoms() -> void {
 task clip_take(kind: int, data: ByteBuffer) -> bool {
     if gw_dpy == 0 { give back false }
     gw_clip_kind = kind
+    -- The bytes offered before are no one's any more.
+    gw_clip_data.release()
     gw_clip_data = data
     XSetSelectionOwner(gw_dpy, ca_clipboard, gw_win, 0)
     XFlush(gw_dpy)
@@ -311,8 +315,13 @@ task clip_get(target: int) -> ByteBuffer {
                     if clip_wait(X_PROPERTY_NOTIFY, ev) {
                         -- XPropertyEvent: atom at 40, state at 56 (0 = new value).
                         if ffi::read_i64(ev + 40) == ca_property and ffi::read_i32(ev + 56) == 0 {
-                            clip_read_property(out)
-                            more = clip_count > 0
+                            -- No property (type None) is not the empty last part: that is
+                            -- the stale notice of the INCR header itself, still queued.
+                            if clip_read_property(out) == 0 {
+                                waiting = true
+                            } else {
+                                more = clip_count > 0
+                            }
                         } else {
                             waiting = true
                         }
@@ -331,6 +340,7 @@ task gw_clip_text() -> word {
     pilot mut b = clip_get(ca_utf8)
     pilot mut latin1 = false
     if b.length() == 0 and gw_clip_kind == CLIP_NONE {
+        b.release()
         b = clip_get(XA_STRING)
         latin1 = true
     }
@@ -346,7 +356,10 @@ task gw_clip_text() -> word {
             if not crlf { text.write_byte(c) }
         }
     }
-    give back text.to_word()
+    b.release()
+    pilot w = text.to_word()
+    text.release()
+    give back w
 }
 
 -- The clipboard's PNG bytes (empty when it holds no image/png).
@@ -766,7 +779,18 @@ task gw_poll() -> void {
                     if text != "" { raw_paste(text) }
                 }
             }
-            if key >= 0 and not clip_key { raw_key(key, pressed, gw_mods) }
+            -- Ctrl+V with no text on the clipboard (an image) sends no Paste: the app takes
+            -- the release of V as the paste, so it carries the Ctrl it was pressed with even
+            -- when Ctrl was let go first.
+            pilot mut key_mods = gw_mods
+            if key == KEY_V {
+                if pressed { gw_v_command = command }
+                if not pressed and gw_v_command {
+                    key_mods = key_mods | MOD_COMMAND
+                    gw_v_command = false
+                }
+            }
+            if key >= 0 and not clip_key { raw_key(key, pressed, key_mods) }
             -- Text: printable ASCII typed without Ctrl or Alt (egui-winit skips those too).
             if pressed and n == 1 and (gw_mods & (MOD_CTRL | MOD_ALT)) == 0 {
                 pilot c = ffi::read_u8(buf)
