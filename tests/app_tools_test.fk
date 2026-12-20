@@ -1,0 +1,123 @@
+-- app.rs tests, the drawing batch: mirrored and wrapped drawing with the overlays shown,
+-- Tool Options for every tool and ink, Ctrl+B, and Reset Layout from a shortcut.
+-- Each one is a Rust test of the same name, driven through acms::appharness.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::input::{KEY_B, KEY_R, MOD_SHIFT}
+use self::image::{img_filled}
+use self::layer::{slot}
+use self::stroke::{brush_is_custom}
+use self::editor::{ed_document, ed_set_primary, ed_brush, ed_active_tool, ed_tool_count, ed_tool_id}
+use self::document::{doc_begin, doc_end, doc_set_active_layer, tx_add_reference_layer}
+use self::appstate::{DLG_NONE}
+use self::command::{params_new, params_free, params_with_text, params_with_int}
+use self::commands::{cmd_run}
+use self::app::{app_reg, app_ed, app_flags}
+use self::dock::{dock_all_tabs, dock_find_tab, df_index, dock_remove_tab}
+use self::layouts::{P_LOG}
+use self::appharness::{ah_new, ah_with_sprite, ah_frame, ah_press, ah_command, ah_drag_pixels, ah_pixel, ah_history}
+
+pilot CTRL = 10
+pilot RED = 0xC80000FF
+
+task last_step() -> word {
+    pilot h = ah_history()
+    pilot mut start = 0
+    for each i in 0..h.length() {
+        if h.substring(i, 1) == "|" { start = i + 2 }
+    }
+    give back h.substring(start, h.length() - start)
+}
+
+task run_text(id: word, key: word, value: word) -> void {
+    pilot p = params_with_text(params_new(), key, value)
+    cmd_run(app_reg, app_flags, id, p)
+    params_free(p)
+}
+
+task drawing_on_the_canvas_is_mirrored_and_wraps_with_the_overlays_shown() -> void {
+    ah_with_sprite()
+    ah_command("symmetry.horizontal")
+    ah_command("view.toggle_tiled")
+    -- A reference picture under the drawing layer and one over it.
+    pilot d = ed_document(app_ed)
+    doc_begin(d)
+    pilot mut r = tx_add_reference_layer(d, slot(0, 0), "Under", img_filled(2, 1, 0xFFFFFFFF))
+    if r >= 0 { r = tx_add_reference_layer(d, slot(0, 2), "Over", img_filled(2, 1, 0xFFFFFFFF)) }
+    doc_end(d, "References", r)
+    test_assert("references added", r >= 0)
+    doc_set_active_layer(d, 1)
+    ah_frame()
+
+    ed_set_primary(app_ed, RED)
+    ah_drag_pixels(0, [1, 3], [3, 3])
+    for each x in [1, 2, 3, 12, 13, 14] {
+        test_assert_int("x = {x}", ah_pixel(x, 3), RED)
+    }
+    test_assert_int("x = 8 stays clear", ah_pixel(8, 3), 0)
+    test_assert_word("last step", last_step(), "Pencil")
+
+    -- Radial symmetry draws its spokes without trouble too.
+    ah_command("symmetry.radial")
+    ah_frame()
+}
+
+task tool_options_show_for_every_tool_and_ink() -> void {
+    ah_with_sprite()
+    pilot mut tools: List<word> = []
+    for each i in 0..ed_tool_count(app_ed) { tools.push(ed_tool_id(app_ed, i)) }
+    for each ink in ["simple", "dither", "shade"] {
+        run_text("tool.set_ink", "ink", ink)
+        for each tool in tools {
+            ah_command("tool." + tool)
+            ah_frame()
+        }
+    }
+    -- With a custom brush, a custom pattern and a ramp in the palette.
+    ah_command("tool.pencil")
+    ah_command("ink.simple")
+    ah_drag_pixels(0, [1, 4], [1, 2])
+    ah_command("brush.from_selection")
+    ah_command("pattern.from_selection")
+    pilot steps = params_with_int(params_new(), "steps", 4)
+    cmd_run(app_reg, app_flags, "palette.generate_ramp", steps)
+    params_free(steps)
+    ah_command("ink.shade")
+    ah_frame()
+    ah_frame()
+    test_assert("the brush is custom", brush_is_custom(ed_brush(app_ed)))
+    test_assert("no dialog", app_flags.dlg_kind == DLG_NONE)
+}
+
+task ctrl_b_makes_a_brush_from_the_selection() -> void {
+    ah_with_sprite()
+    ah_drag_pixels(0, [2, 5], [2, 2])
+    ah_press(CTRL, KEY_B)
+    pilot brush = ed_brush(app_ed)
+    test_assert("a custom brush", brush_is_custom(brush))
+    test_assert_int("its width", brush.image.w, 4)
+    -- B alone still picks the pencil.
+    ah_command("tool.eraser")
+    ah_press(0, KEY_B)
+    test_assert_word("B picks", ed_active_tool(app_ed), "pencil")
+}
+
+task reset_layout_from_the_palette_survives_the_frame_it_runs_in() -> void {
+    ah_new()
+    pilot all = dock_all_tabs().length()
+    pilot leaf = dock_find_tab(P_LOG)
+    test_assert("the Log tab is docked", leaf >= 0)
+    dock_remove_tab(leaf, df_index)
+    ah_frame()
+    test_assert_int("one tab fewer", dock_all_tabs().length(), all - 1)
+
+    ah_press(CTRL + MOD_SHIFT, KEY_R)
+    test_assert_int("every tab back", dock_all_tabs().length(), all)
+}
+
+task main() {
+    drawing_on_the_canvas_is_mirrored_and_wraps_with_the_overlays_shown()
+    tool_options_show_for_every_tool_and_ink()
+    ctrl_b_makes_a_brush_from_the_selection()
+    reset_layout_from_the_palette_survives_the_frame_it_runs_in()
+    say "4 app.rs drawing tests pass"
+}
