@@ -1,14 +1,426 @@
--- acms::recovery: the autosave copies of unsaved sprites (acms-app recovery.rs). Only the
--- command is here so far: the copies themselves (written every autosave_minutes, looked for
--- at start) are not ported yet, so nothing is ever found and file.recover stays disabled.
-use self::command::{PARAM_BOOL, cmd_new, cmd_optional_param, cmd_enabled_when, reg_register}
-use self::appstate::{AppState}
+-- acms::recovery: autosave and crash recovery (acms-app recovery.rs).
+--
+-- Every few minutes each sprite with unsaved changes is written to the recovery folder, next
+-- to a small note saying which file it belongs to. The copies are removed when the sprite is
+-- saved or closed, and when the app exits normally. Copies found at start mean the app did
+-- not exit normally last time: the user is asked whether to open them.
+--
+-- Each running app holds a lock on a file of its own in the recovery folder, so that the
+-- copies of an app that is still running are never taken for those of one that crashed.
+--
+-- Unlike recovery.rs the copies are written on the app's own thread (V3.5 has no threads),
+-- so `wait` changes nothing and a round never overlaps the next. The lock is flock(2), what
+-- Rust's File::try_lock is on Unix; it is Linux only for now (the extern below).
+use self::command::{PARAM_BOOL, cmd_new, cmd_optional_param, cmd_enabled_when, reg_register, params_bool, params_has}
+use self::appstate::{AppState, DLG_RECOVER, log_push, st_is_unsaved, st_has_path_of, st_path_of, st_any_unsaved_changes, st_open_document}
+use self::cmdkit::{sentence}
+use self::command::{ce_failed}
+use self::editor::{ed_document_count, ed_document_id_at, ed_document_by_id}
+use self::document::{doc_new, doc_sprite, doc_revision}
+use self::acms::{acms_save, acms_load}
+use self::iofile::{io_read_file, io_status, io_message}
+use self::json::{js_parse, js_free, js_kind, js_get, js_text, JS_OBJECT, JS_STRING, JS_NULL, jw_quoted}
+use self::settings::{settings_write_text, make_dirs}
+use self::command::{wd_compare}
+
+extern [C, load="libc.so.6", if target_os = "linux"] {
+    task creat(path: *const c_char, mode: c_int) -> c_int
+    task flock(fd: c_int, operation: c_int) -> c_int
+    task close(fd: c_int) -> c_int
+}
+
+pilot LOCK_EX = 2
+pilot LOCK_NB = 4
+-- 0644: the lock file is the user's, readable by others like any file they make.
+pilot LOCK_MODE = 420
 
 pilot A_FILE_RECOVER = 951
 pilot EN_HAS_LEFTOVERS = 951
 
--- RecoveryState.found: the leftover copies (their titles), none until the autosave is ported.
+-- RecoveryState.saved: for each sprite with a kept in the recovery folder, the revision the
+-- kept is of (parallel lists, by document id).
+pilot mut rc_saved_ids: List<int> = []
+pilot mut rc_saved_revs: List<int> = []
+-- RecoveryState.last: when sprites were last autosaved, in seconds of the app's clock.
+pilot mut rc_has_last = false
+pilot mut rc_last = 0.0
+-- RecoveryState.found: what was found at start, until the user has decided about it. Each
+-- Leftover is its kept and the original file it names ("" with rc_has_original false).
 pilot mut rc_found: List<word> = []
+pilot mut rc_original: List<word> = []
+pilot mut rc_has_original: List<bool> = []
+-- RecoveryState.lock: the file this app holds a lock on while it runs, and its descriptor.
+pilot mut rc_lock_path = ""
+pilot mut rc_lock_fd = -1
+
+-- A new app: nothing saved, found or locked (the lock of an earlier app in this process
+-- is let go, as dropping its RecoveryState would).
+task recovery_reset() -> void {
+    rc_saved_ids.clear()
+    rc_saved_revs.clear()
+    rc_has_last = false
+    rc_last = 0.0
+    rc_found.clear()
+    rc_original.clear()
+    rc_has_original.clear()
+    if rc_lock_fd >= 0 { close(rc_lock_fd) }
+    rc_lock_fd = -1
+    rc_lock_path = ""
+}
+
+task copy_path(folder: word, id: int) -> word {
+    pilot pid = process::pid()
+    give back folder + "/{pid}-{id}.acms"
+}
+
+task lock_path(folder: word, pid: int) -> word {
+    give back folder + "/{pid}.lock"
+}
+
+-- Opens (making it if need be) and locks a file: its descriptor, or -1 if it can't be made;
+-- with lk_blocked true when another holds the lock (the descriptor is closed then).
+pilot mut lk_blocked = false
+
+task try_lock(path: word) -> int {
+    lk_blocked = false
+    pilot c = ffi::cstring(path)
+    pilot fd = creat(c, LOCK_MODE)
+    ffi::free(c)
+    if fd < 0 { give back -1 }
+    if flock(fd, LOCK_EX + LOCK_NB) != 0 {
+        close(fd)
+        lk_blocked = true
+        give back -1
+    }
+    give back fd
+}
+
+-- Takes the lock that says this app is running. Without it, nothing is lost: another app
+-- may only take this one's copies for leftovers.
+task take_lock(folder: word) -> void {
+    if not make_dirs(folder) { give back }
+    pilot path = lock_path(folder, process::pid())
+    pilot fd = try_lock(path)
+    if fd < 0 { give back }
+    rc_lock_fd = fd
+    rc_lock_path = path
+}
+
+task remove_file(path: word) -> void {
+    if fs::exists(path) { fs::result_release(fs::remove_checked(path)) }
+}
+
+-- Whether the app that wrote copies under `pid` is still running: it holds its lock.
+task still_running(folder: word, pid: int) -> bool {
+    -- This app has not written anything yet: an earlier one with the same number did.
+    if pid == process::pid() { give back false }
+    pilot path = lock_path(folder, pid)
+    if not fs::exists(path) { give back false }
+    pilot fd = try_lock(path)
+    if lk_blocked { give back true }
+    -- Nobody holds it: what is left of a run that ended.
+    if fd >= 0 { close(fd) }
+    remove_file(path)
+    give back false
+}
+
+-- The number of the app that wrote a kept, from its name `<pid>-<sprite>.acms`, or -1.
+task writer_of(name: word) -> int {
+    pilot n = name.length()
+    for each i in 0..n {
+        if name.substring(i, 1) == "-" {
+            if i == 0 { give back -1 }
+            pilot digits = name.substring(0, i)
+            for each k in 0..i {
+                pilot ch = digits.byte_at(k)
+                if ch < 48 or ch > 57 { give back -1 }
+            }
+            -- A u32 in Rust: more digits than that is no app's number.
+            if i > 10 { give back -1 }
+            pilot v = digits.to_int()
+            if v > 4294967295 { give back -1 }
+            give back v
+        }
+    }
+    give back -1
+}
+
+-- Path::with_extension("json") for a kept's path (ending in ".acms").
+task note_path(kept: word) -> word {
+    give back kept.substring(0, kept.length() - 5) + ".json"
+}
+
+task remove(kept: word) -> void {
+    remove_file(kept)
+    remove_file(note_path(kept))
+}
+
+task saved_at(id: int) -> int {
+    for each i in 0..rc_saved_ids.length() {
+        if rc_saved_ids[i] == id { give back i }
+    }
+    give back -1
+}
+
+task forget_saved(at: int) -> void {
+    pilot mut ids: List<int> = []
+    pilot mut revs: List<int> = []
+    for each i in 0..rc_saved_ids.length() {
+        if i != at {
+            ids.push(rc_saved_ids[i])
+            revs.push(rc_saved_revs[i])
+        }
+    }
+    rc_saved_ids = ids
+    rc_saved_revs = revs
+}
+
+task is_open(st: AppState, id: int) -> bool {
+    give back ed_document_by_id(st.ed, id) != 0
+}
+
+-- Note { path } as serde_json::to_string writes it.
+task note_text(st: AppState, id: int) -> word {
+    if not st_has_path_of(st, id) { give back "\{\"path\":null}" }
+    pilot out = ByteBuffer::new()
+    jw_quoted(out, st_path_of(st, id))
+    pilot quoted = out.to_word()
+    out.release()
+    give back "\{\"path\":" + quoted + "}"
+}
+
+-- Writes one kept and its note: "" or what went wrong.
+task write_copy(st: AppState, folder: word, id: int) -> word {
+    pilot kept = copy_path(folder, id)
+    if not make_dirs(folder) { give back "could not write {kept} (its folder could not be made)" }
+    pilot r = acms_save(doc_sprite(ed_document_by_id(st.ed, id)), kept)
+    if r < 0 {
+        pilot why = io_message(r)
+        give back "could not write {kept} ({why})"
+    }
+    pilot problem = settings_write_text(note_path(kept), note_text(st, id))
+    if problem != "" { give back "could not write {kept} ({problem})" }
+    give back ""
+}
+
+-- Writes a kept of every sprite that has unsaved changes the last kept does not have, and
+-- removes the copies of sprites that no longer need one.
+task recovery_autosave(st: AppState, wait: bool) -> void {
+    pilot folder = st.p_recovery
+    if folder == "" { give back }
+    pilot mut i = 0
+    while i < rc_saved_ids.length() {
+        pilot id = rc_saved_ids[i]
+        if not is_open(st, id) or not st_is_unsaved(st, id) {
+            forget_saved(i)
+            remove(copy_path(folder, id))
+        } else {
+            i = i + 1
+        }
+    }
+    for each k in 0..ed_document_count(st.ed) {
+        pilot id = ed_document_id_at(st.ed, k)
+        pilot revision = doc_revision(ed_document_by_id(st.ed, id))
+        pilot at = saved_at(id)
+        pilot fresh = at >= 0 and rc_saved_revs[at] == revision
+        if st_is_unsaved(st, id) and not fresh {
+            if at >= 0 { rc_saved_revs[at] = revision } else {
+                rc_saved_ids.push(id)
+                rc_saved_revs.push(revision)
+            }
+            pilot problem = write_copy(st, folder, id)
+            if problem != "" { log_push("Autosave: " + problem) }
+        }
+    }
+}
+
+-- Autosaves when the interval set in the preferences has passed. `now` is the app's clock,
+-- in seconds. Gives back how many seconds to wait before the next call is worth making, or
+-- -1.0 if autosave is off or nothing needs saving.
+task recovery_tick(st: AppState, now: num) -> num {
+    pilot minutes = st.autosave_minutes
+    if minutes == 0 or st.p_recovery == "" { give back -1.0 }
+    pilot interval = minutes.to_num() * 60.0
+    if not rc_has_last {
+        rc_has_last = true
+        rc_last = now
+    }
+    if now - rc_last >= interval {
+        rc_last = now
+        recovery_autosave(st, false)
+    }
+    if not st_any_unsaved_changes(st) and rc_saved_ids.length() == 0 { give back -1.0 }
+    pilot due = rc_last + interval - now
+    if due < 1.0 { give back 1.0 }
+    give back due
+}
+
+task ends_with_acms(name: word) -> bool {
+    pilot n = name.length()
+    give back n >= 5 and name.substring(n - 5, 5) == ".acms"
+}
+
+-- The note next to a kept: whether it names a file (rd_has) and which (rd_path).
+pilot mut rd_has = false
+pilot mut rd_path = ""
+
+task read_note(kept: word) -> void {
+    rd_has = false
+    rd_path = ""
+    pilot path = note_path(kept)
+    if not fs::exists(path) { give back }
+    pilot b = io_read_file(path)
+    if io_status < 0 {
+        b.release()
+        give back
+    }
+    pilot root = js_parse(b, 0, b.length())
+    b.release()
+    if root == 0 { give back }
+    if js_kind(root) == JS_OBJECT {
+        pilot p = js_get(root, "path")
+        if p != 0 and js_kind(p) == JS_STRING {
+            rd_has = true
+            rd_path = js_text(p)
+        }
+    }
+    js_free(root)
+}
+
+-- The autosaved sprites in the recovery folder, sorted by kept, into rc_found.
+task find_leftovers(folder: word) -> void {
+    rc_found.clear()
+    rc_original.clear()
+    rc_has_original.clear()
+    pilot t = fs::list_dir_checked(folder)
+    pilot mut names: List<word> = []
+    if fs::result_ok(t) {
+        for each i in 0..fs::result_count(t) { names.push(fs::result_entry(t, i)) }
+    }
+    fs::result_release(t)
+    for each i in 1..names.length() {
+        pilot mut j = i
+        while j > 0 and wd_compare(names[j - 1], names[j]) > 0 {
+            pilot tmp = names[j]
+            names[j] = names[j - 1]
+            names[j - 1] = tmp
+            j = j - 1
+        }
+    }
+    for each i in 0..names.length() {
+        pilot name = names[i]
+        if ends_with_acms(name) {
+            -- The copies of an app that is running now are its own business.
+            pilot pid = writer_of(name)
+            if pid < 0 or not still_running(folder, pid) {
+                pilot kept = folder + "/" + name
+                read_note(kept)
+                rc_found.push(kept)
+                rc_original.push(rd_path)
+                rc_has_original.push(rd_has)
+            }
+        }
+    }
+}
+
+-- Leftover::target: the file a recovered sprite is saved to. The note saying so is only
+-- trusted as far as naming a sprite file goes: anything else, and it comes back without one.
+task leftover_has_target(i: int) -> bool {
+    if not rc_has_original[i] { give back false }
+    pilot p = rc_original[i]
+    if p.length() < 6 or p.substring(0, 1) != "/" or p.substring(p.length() - 6, 1) == "/" { give back false }
+    pilot ext = p.substring(p.length() - 5, 5)
+    give back lower_ascii(ext) == ".acms"
+}
+
+task lower_ascii(w: word) -> word {
+    pilot out = ByteBuffer::new()
+    for each i in 0..w.byte_length() {
+        pilot ch = w.byte_at(i)
+        if ch >= 65 and ch <= 90 { out.write_byte(ch + 32) } else { out.write_byte(ch) }
+    }
+    pilot t = out.to_word()
+    out.release()
+    give back t
+}
+
+task leftover_target(i: int) -> word {
+    give back rc_original[i]
+}
+
+-- Leftover::title: what to call the sprite when asking about it.
+task leftover_title(i: int) -> word {
+    if not rc_has_original[i] { give back "Untitled" }
+    pilot p = rc_original[i]
+    pilot mut start = 0
+    for each k in 0..p.length() {
+        if p.substring(k, 1) == "/" { start = k + 1 }
+    }
+    if start >= p.length() { give back "Untitled" }
+    give back p.substring(start, p.length() - start)
+}
+
+-- Looks for sprites left behind by a run that did not end normally, and asks about them.
+-- Called once, at start.
+task recovery_check_at_start(st: AppState) -> void {
+    pilot folder = st.p_recovery
+    if folder == "" { give back }
+    take_lock(folder)
+    find_leftovers(folder)
+    if rc_found.length() > 0 { st.dlg_kind = DLG_RECOVER }
+}
+
+-- Removes this run's copies: the app is closing normally, so nothing needs recovering.
+task recovery_clean_exit(st: AppState) -> void {
+    pilot folder = st.p_recovery
+    if folder == "" { give back }
+    for each i in 0..rc_saved_ids.length() { remove(copy_path(folder, rc_saved_ids[i])) }
+    rc_saved_ids.clear()
+    rc_saved_revs.clear()
+    if rc_lock_fd >= 0 {
+        close(rc_lock_fd)
+        rc_lock_fd = -1
+        remove_file(rc_lock_path)
+        rc_lock_path = ""
+    }
+}
+
+task recover(st: AppState, discard: bool) -> int {
+    pilot found = rc_found
+    pilot originals = rc_original
+    pilot has = rc_has_original
+    pilot mut problems = ""
+    for each i in 0..found.length() {
+        pilot kept = found[i]
+        pilot mut keep = false
+        if not discard {
+            pilot s = acms_load(kept)
+            if s < 0 {
+                -- The kept stays where it is, for another try or a look by hand.
+                pilot why = io_message(s)
+                if problems != "" { problems = problems + "; " }
+                problems = problems + kept + ": " + why
+                keep = true
+            } else {
+                -- leftover_* read rc_*, which still hold this list until the loop ends.
+                if leftover_has_target(i) {
+                    st_open_document(st, doc_new(s), leftover_target(i), true)
+                } else {
+                    st_open_document(st, doc_new(s), "", false)
+                }
+                -- It differs from what is on disk, whatever its history says.
+                st.saved_revision = -1
+                log_push("Recovered " + leftover_title(i))
+            }
+        }
+        if not keep { remove(kept) }
+    }
+    rc_found.clear()
+    rc_original.clear()
+    rc_has_original.clear()
+    if problems == "" { give back 0 }
+    give back ce_failed(sentence("could not recover " + problems))
+}
 
 task recovery_owns(action: int) -> bool {
     give back action == A_FILE_RECOVER
@@ -20,8 +432,7 @@ task recovery_enabled(st: AppState, code: int) -> bool {
 }
 
 task recovery_run(st: AppState, action: int, p: int) -> int {
-    -- Unreachable while rc_found stays empty (the command is disabled).
-    give back 0
+    give back recover(st, params_has(p, "discard") and params_bool(p, "discard", false))
 }
 
 -- recovery.rs register_commands.
