@@ -1,0 +1,116 @@
+-- app.rs tests, the keymap batch: keys bound in the app, and the keymap editor taking the
+-- next key press. Each one is a Rust test of the same name, driven through acms::appharness.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::input::{KEY_G, KEY_J, KEY_ESCAPE}
+use self::json::{js_parse, js_free, js_get, js_len}
+use self::iofile::{io_read_file}
+use self::testkit::{testkit_temp_path}
+use self::keymap::{km_count_for}
+use self::appstate::{DLG_NONE, DLG_KEYMAP}
+use self::command::{params_new, params_free, params_with_text}
+use self::commands::{cmd_run}
+use self::app::{app_reg, app_flags}
+use self::appharness::{ah_new, ah_new_with_files, ah_frame, ah_press, ah_command}
+
+pilot CTRL = 10
+
+task temp_dir(name: word) -> word {
+    pilot dir = testkit_temp_path(name)
+    fs::result_release(fs::mkdir_checked(dir))
+    give back dir
+}
+
+-- How many bindings keymap.json holds (file["bindings"].len()), or -1.
+task file_bindings(dir: word) -> int {
+    pilot b = io_read_file(dir + "/keymap.json")
+    pilot root = js_parse(b, 0, b.length())
+    b.release()
+    if root == 0 { give back -1 }
+    pilot list = js_get(root, "bindings")
+    pilot mut n = -1
+    if list != 0 { n = js_len(list) }
+    js_free(root)
+    give back n
+}
+
+task run2(id: word, k1: word, v1: word, k2: word, v2: word) -> void {
+    pilot p = params_with_text(params_with_text(params_new(), k1, v1), k2, v2)
+    cmd_run(app_reg, app_flags, id, p)
+    params_free(p)
+}
+
+task keys_bound_in_the_app_work_at_once_and_next_time() -> void {
+    pilot dir = temp_dir("app-keymap")
+    ah_new_with_files(dir)
+    test_assert("grid shown", app_flags.show_grid)
+    run2("keymap.bind", "command", "view.toggle_grid", "keys", "Ctrl+J")
+    pilot p = params_with_text(params_new(), "command", "edit.undo")
+    cmd_run(app_reg, app_flags, "keymap.clear", p)
+    params_free(p)
+    ah_frame()
+    ah_press(CTRL, KEY_J)
+    test_assert("Ctrl+J hides the grid", not app_flags.show_grid)
+    -- The old key still works: a command can have several.
+    ah_press(CTRL, KEY_G)
+    test_assert("Ctrl+G shows it again", app_flags.show_grid)
+    test_assert_int("undo has no keys", km_count_for("edit.undo"), 0)
+
+    -- The file holds the two changes, and the next run has them.
+    test_assert_int("bindings in the file", file_bindings(dir), 2)
+    ah_new_with_files(dir)
+    ah_press(CTRL, KEY_J)
+    test_assert("next run: Ctrl+J hides the grid", not app_flags.show_grid)
+    test_assert_int("next run: undo has no keys", km_count_for("edit.undo"), 0)
+
+    -- Reset brings the defaults back, here and in the file.
+    ah_command("keymap.reset")
+    ah_frame()
+    test_assert_int("undo's key is back", km_count_for("edit.undo"), 1)
+    test_assert_int("the grid has one key", km_count_for("view.toggle_grid"), 1)
+    test_assert_int("no bindings in the file", file_bindings(dir), 0)
+}
+
+-- Dialog::Keymap { filter: "", capture: Some(command), note: "" }.
+task wait_for_keys(command: word) -> void {
+    app_flags.dlg_kind = DLG_KEYMAP
+    app_flags.dlg_text = ""
+    app_flags.dlg_p = true
+    app_flags.dlg_then = command
+    app_flags.dlg_title = ""
+}
+
+task the_keymap_editor_takes_the_next_key_press() -> void {
+    ah_new()
+    ah_command("keymap.edit")
+    ah_frame()
+    test_assert("the keymap editor is open", app_flags.dlg_kind == DLG_KEYMAP)
+    -- "Change…" was clicked for a command: the dialog waits for keys.
+    wait_for_keys("layer.flatten")
+    ah_frame()
+    -- Escape cancels the waiting, not the dialog.
+    ah_press(0, KEY_ESCAPE)
+    test_assert("still open", app_flags.dlg_kind == DLG_KEYMAP)
+    test_assert("not waiting", not app_flags.dlg_p)
+
+    -- A key that already has a command: it moves, and the dialog says so.
+    wait_for_keys("layer.flatten")
+    ah_frame()
+    ah_press(CTRL, KEY_G)
+    test_assert("the dialog stays open", app_flags.dlg_kind == DLG_KEYMAP)
+    test_assert("not waiting any more", not app_flags.dlg_p)
+    test_assert_word("note", app_flags.dlg_title, "Ctrl+G now runs \"Flatten Layers\"; it was the key for \"Toggle Pixel Grid\".")
+    -- The key press was taken by the dialog, not run as the shortcut it used to be.
+    test_assert("grid still shown", app_flags.show_grid)
+    test_assert_int("flatten has one key", km_count_for("layer.flatten"), 1)
+    test_assert_int("the grid has none", km_count_for("view.toggle_grid"), 0)
+
+    -- Escape now closes the dialog, and the new key works.
+    ah_press(0, KEY_ESCAPE)
+    test_assert("closed", app_flags.dlg_kind == DLG_NONE)
+}
+
+task main() {
+    keys_bound_in_the_app_work_at_once_and_next_time()
+    the_keymap_editor_takes_the_next_key_press()
+    say "2 app.rs keymap tests pass"
+}
