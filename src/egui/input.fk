@@ -746,6 +746,11 @@ task ctx_copy_text(text: word) -> void {
     out_copy = text
 }
 
+-- The window has put out_copy on the system clipboard.
+task out_copy_taken() -> void {
+    out_has_copy = false
+}
+
 -- InputState::key_pressed: a press of the key this pass (repeats count).
 task key_pressed(key: int) -> bool {
     for each i in 0..ke_key.length() {

@@ -6,7 +6,7 @@
 --     if gw_open(1280, 800, "ACMS") { ...draw with acms::gl...; gw_swap() }
 --     gw_close()
 use std::ffi
-use self::input::{raw_close, raw_pointer_moved, raw_pointer_button, raw_pointer_gone, raw_wheel, raw_key, raw_text, raw_modifiers, raw_focused, key_from_name, WHEEL_LINE, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_COMMAND, KEY_ARROW_DOWN, KEY_ARROW_LEFT, KEY_ARROW_RIGHT, KEY_ARROW_UP, KEY_ESCAPE, KEY_TAB, KEY_BACKSPACE, KEY_ENTER, KEY_INSERT, KEY_DELETE, KEY_HOME, KEY_END, KEY_PAGE_UP, KEY_PAGE_DOWN, KEY_SPACE, KEY_COLON, KEY_COMMA, KEY_MINUS, KEY_PERIOD, KEY_PLUS, KEY_EQUALS, KEY_SEMICOLON, KEY_OPEN_BRACKET, KEY_CLOSE_BRACKET, KEY_OPEN_CURLY_BRACKET, KEY_CLOSE_CURLY_BRACKET, KEY_BACKTICK, KEY_BACKSLASH, KEY_SLASH, KEY_PIPE, KEY_QUESTIONMARK, KEY_EXCLAMATIONMARK, KEY_QUOTE, KEY_NUM0, KEY_A, KEY_F1}
+use self::input::{raw_copy, raw_cut, raw_paste, KEY_C, KEY_V, KEY_X, raw_close, raw_pointer_moved, raw_pointer_button, raw_pointer_gone, raw_wheel, raw_key, raw_text, raw_modifiers, raw_focused, key_from_name, WHEEL_LINE, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_COMMAND, KEY_ARROW_DOWN, KEY_ARROW_LEFT, KEY_ARROW_RIGHT, KEY_ARROW_UP, KEY_ESCAPE, KEY_TAB, KEY_BACKSPACE, KEY_ENTER, KEY_INSERT, KEY_DELETE, KEY_HOME, KEY_END, KEY_PAGE_UP, KEY_PAGE_DOWN, KEY_SPACE, KEY_COLON, KEY_COMMA, KEY_MINUS, KEY_PERIOD, KEY_PLUS, KEY_EQUALS, KEY_SEMICOLON, KEY_OPEN_BRACKET, KEY_CLOSE_BRACKET, KEY_OPEN_CURLY_BRACKET, KEY_CLOSE_CURLY_BRACKET, KEY_BACKTICK, KEY_BACKSLASH, KEY_SLASH, KEY_PIPE, KEY_QUESTIONMARK, KEY_EXCLAMATIONMARK, KEY_QUOTE, KEY_NUM0, KEY_A, KEY_F1}
 
 extern [C, load="libX11.so.6", if target_os = "linux"] {
     task XOpenDisplay(name: *const c_char) -> *mut c_void
@@ -26,6 +26,15 @@ extern [C, load="libX11.so.6", if target_os = "linux"] {
     task XLookupString(event: *mut c_void, buf: *mut c_char, len: c_int, keysym: *mut c_void, status: *mut c_void) -> c_int
     task XInternAtom(dpy: *mut c_void, name: *const c_char, only_if_exists: c_int) -> c_ulong
     task XSetWMProtocols(dpy: *mut c_void, w: c_ulong, protocols: *mut c_void, count: c_int) -> c_int
+    task XFlush(dpy: *mut c_void) -> c_int
+    task XSetSelectionOwner(dpy: *mut c_void, selection: c_ulong, owner: c_ulong, time: c_ulong) -> c_int
+    task XGetSelectionOwner(dpy: *mut c_void, selection: c_ulong) -> c_ulong
+    task XConvertSelection(dpy: *mut c_void, selection: c_ulong, target: c_ulong, property: c_ulong, requestor: c_ulong, time: c_ulong) -> c_int
+    task XChangeProperty(dpy: *mut c_void, w: c_ulong, property: c_ulong, kind: c_ulong, format: c_int, mode: c_int, data: *mut c_void, count: c_int) -> c_int
+    task XGetWindowProperty(dpy: *mut c_void, w: c_ulong, property: c_ulong, offset: c_long, length: c_long, delete: c_int, kind: c_ulong, kind_out: *mut c_void, format_out: *mut c_void, count_out: *mut c_void, after_out: *mut c_void, data_out: *mut c_void) -> c_int
+    task XDeleteProperty(dpy: *mut c_void, w: c_ulong, property: c_ulong) -> c_int
+    task XSendEvent(dpy: *mut c_void, w: c_ulong, propagate: c_int, mask: c_long, event: *mut c_void) -> c_int
+    task XCheckTypedWindowEvent(dpy: *mut c_void, w: c_ulong, kind: c_int, event: *mut c_void) -> c_int
 }
 
 extern [C, load="libGL.so.1", if target_os = "linux"] {
@@ -49,8 +58,9 @@ pilot CW_EVENT_MASK = 2048
 pilot CW_COLORMAP = 8192
 pilot INPUT_OUTPUT = 1
 -- Event mask: KeyPress, KeyRelease, ButtonPress, ButtonRelease, EnterWindow, LeaveWindow,
--- PointerMotion, Exposure, StructureNotify, FocusChange.
-pilot GW_EVENTS = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 32768 | 131072 | 2097152
+-- PointerMotion, Exposure, StructureNotify, FocusChange, PropertyChange (for clipboard
+-- data that comes in parts).
+pilot GW_EVENTS = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 32768 | 131072 | 2097152 | 4194304
 
 pilot mut gw_dpy = 0
 pilot mut gw_win = 0
@@ -111,6 +121,7 @@ task gw_open(w: int, h: int, title: word) -> bool {
     ffi::write_i64(protos, gw_delete_atom)
     XSetWMProtocols(gw_dpy, gw_win, protos, 1)
     ffi::free(protos)
+    clip_atoms()
     XMapWindow(gw_dpy, gw_win)
     XSync(gw_dpy, 0)
     gw_ctx = glXCreateContext(gw_dpy, vi, 0, 1)
@@ -143,6 +154,262 @@ task gw_close() -> void {
     gw_win = 0
     gw_ctx = 0
     gw_map = 0
+}
+
+-- ---------------------------------------------------------------------------
+-- The system clipboard (the X11 CLIPBOARD selection), what arboard does for eframe.
+--
+-- Setting it makes this window the selection's owner: gw_poll then answers other
+-- programs' requests with the text (UTF8_STRING, STRING, TEXT, text/plain;charset=utf-8)
+-- or the PNG (image/png) it holds, until another program takes the selection. Getting it
+-- asks the owner to write the data to a property of this window and waits for it (at most
+-- CLIP_WAIT_MS), including data sent in parts (INCR). What this window holds goes away
+-- with it: there is no hand-off to a clipboard manager yet.
+
+-- Predefined atoms (X11/Xatom.h), and the waiting limit.
+pilot XA_ATOM = 4
+pilot XA_STRING = 31
+pilot CLIP_WAIT_MS = 1000
+-- X event types for selections and properties (X11/X.h).
+pilot X_PROPERTY_NOTIFY = 28
+pilot X_SELECTION_CLEAR = 29
+pilot X_SELECTION_REQUEST = 30
+pilot X_SELECTION_NOTIFY = 31
+
+pilot mut ca_clipboard = 0
+pilot mut ca_targets = 0
+pilot mut ca_utf8 = 0
+pilot mut ca_text = 0
+pilot mut ca_plain = 0
+pilot mut ca_png = 0
+pilot mut ca_incr = 0
+pilot mut ca_property = 0
+
+-- What this window offers while it owns the selection: CLIP_TEXT or CLIP_PNG.
+pilot CLIP_NONE = 0
+pilot CLIP_TEXT = 1
+pilot CLIP_PNG = 2
+pilot mut gw_clip_kind = 0
+pilot mut gw_clip_data = ByteBuffer::new()
+
+task clip_atom(name: word) -> int {
+    pilot c = ffi::cstring(name)
+    pilot a = XInternAtom(gw_dpy, c, 0)
+    ffi::free(c)
+    give back a
+}
+
+task clip_atoms() -> void {
+    ca_clipboard = clip_atom("CLIPBOARD")
+    ca_targets = clip_atom("TARGETS")
+    ca_utf8 = clip_atom("UTF8_STRING")
+    ca_text = clip_atom("TEXT")
+    ca_plain = clip_atom("text/plain;charset=utf-8")
+    ca_png = clip_atom("image/png")
+    ca_incr = clip_atom("INCR")
+    ca_property = clip_atom("ACMS_CLIPBOARD")
+}
+
+-- Takes the CLIPBOARD selection with these bytes; false without a window, or when the
+-- X server gave the selection to no one.
+task clip_take(kind: int, data: ByteBuffer) -> bool {
+    if gw_dpy == 0 { give back false }
+    gw_clip_kind = kind
+    gw_clip_data = data
+    XSetSelectionOwner(gw_dpy, ca_clipboard, gw_win, 0)
+    XFlush(gw_dpy)
+    if XGetSelectionOwner(gw_dpy, ca_clipboard) != gw_win {
+        gw_clip_kind = CLIP_NONE
+        give back false
+    }
+    give back true
+}
+
+task gw_clip_set_text(text: word) -> bool {
+    pilot b = ByteBuffer::new()
+    b.write_word(text)
+    give back clip_take(CLIP_TEXT, b)
+}
+
+task gw_clip_set_png(png: ByteBuffer) -> bool {
+    give back clip_take(CLIP_PNG, png)
+}
+
+-- Waits for an event of this type sent to the window, into ev; false after CLIP_WAIT_MS.
+task clip_wait(kind: int, ev: int) -> bool {
+    pilot start = time::monotonic_ns()
+    while time::monotonic_ns() - start < CLIP_WAIT_MS * 1000000 {
+        if XCheckTypedWindowEvent(gw_dpy, gw_win, kind, ev) != 0 { give back true }
+        time::sleep(1)
+    }
+    give back false
+}
+
+-- Reads (and deletes) the clipboard property of the window, adding its bytes to out.
+-- Gives back its type, 0 when it holds nothing, or -1 when it is not 8-bit data.
+pilot mut clip_count = 0
+task clip_read_property(out: ByteBuffer) -> int {
+    -- Outputs: type, format, item count, bytes after, data pointer (8 bytes each).
+    pilot o = ffi::alloc(40)
+    for each i in 0..5 { ffi::write_i64(o + 8 * i, 0) }
+    pilot status = XGetWindowProperty(gw_dpy, gw_win, ca_property, 0, 0x1FFFFFFF, 1, 0, o, o + 8, o + 16, o + 24, o + 32)
+    pilot kind = ffi::read_i64(o)
+    pilot format = ffi::read_i32(o + 8)
+    pilot n = ffi::read_i64(o + 16)
+    pilot data = ffi::read_i64(o + 32)
+    ffi::free(o)
+    clip_count = 0
+    if status != 0 { give back 0 }
+    pilot mut found = kind
+    if kind == ca_incr {
+        clip_count = 0
+    } else {
+        if format != 8 and n > 0 { found = -1 }
+        if format == 8 {
+            for each i in 0..n { out.write_byte(ffi::read_u8(data + i)) }
+            clip_count = n
+        }
+    }
+    if data != 0 { XFree(data) }
+    give back found
+}
+
+-- The clipboard's data as this target (an atom); empty when it has none in that form.
+task clip_get(target: int) -> ByteBuffer {
+    pilot out = ByteBuffer::new()
+    if gw_dpy == 0 { give back out }
+    if gw_clip_kind != CLIP_NONE {
+        -- This window owns it: no need to ask the X server.
+        pilot mut same = gw_clip_kind == CLIP_PNG and target == ca_png
+        if gw_clip_kind == CLIP_TEXT and (target == ca_utf8 or target == XA_STRING) { same = true }
+        if same {
+            for each i in 0..gw_clip_data.length() { out.write_byte(gw_clip_data.byte_at(i)) }
+        }
+        give back out
+    }
+    if XGetSelectionOwner(gw_dpy, ca_clipboard) == 0 { give back out }
+    XDeleteProperty(gw_dpy, gw_win, ca_property)
+    XConvertSelection(gw_dpy, ca_clipboard, target, ca_property, gw_win, 0)
+    XFlush(gw_dpy)
+    pilot ev = ffi::alloc(192)
+    pilot mut ok_so_far = clip_wait(X_SELECTION_NOTIFY, ev)
+    -- XSelectionEvent: property at 56 (None when the owner refused).
+    if ok_so_far and ffi::read_i64(ev + 56) == 0 { ok_so_far = false }
+    if ok_so_far {
+        pilot kind = clip_read_property(out)
+        if kind == ca_incr {
+            -- INCR: deleting the property asked for the first part; an empty part ends it.
+            pilot mut more = true
+            while more {
+                more = false
+                pilot mut waiting = true
+                while waiting {
+                    waiting = false
+                    if clip_wait(X_PROPERTY_NOTIFY, ev) {
+                        -- XPropertyEvent: atom at 40, state at 56 (0 = new value).
+                        if ffi::read_i64(ev + 40) == ca_property and ffi::read_i32(ev + 56) == 0 {
+                            clip_read_property(out)
+                            more = clip_count > 0
+                        } else {
+                            waiting = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ffi::free(ev)
+    give back out
+}
+
+-- The clipboard's text ("" when it holds none), as egui-winit pastes it: CR LF as LF.
+-- STRING is Latin-1, which becomes UTF-8 here.
+task gw_clip_text() -> word {
+    pilot mut b = clip_get(ca_utf8)
+    pilot mut latin1 = false
+    if b.length() == 0 and gw_clip_kind == CLIP_NONE {
+        b = clip_get(XA_STRING)
+        latin1 = true
+    }
+    pilot text = ByteBuffer::new()
+    pilot n = b.length()
+    for each i in 0..n {
+        pilot c = b.byte_at(i)
+        pilot crlf = c == 13 and i + 1 < n and b.byte_at(i + 1) == 10
+        if latin1 and c >= 0x80 {
+            text.write_byte(0xC0 + c / 64)
+            text.write_byte(0x80 + c % 64)
+        } else {
+            if not crlf { text.write_byte(c) }
+        }
+    }
+    give back text.to_word()
+}
+
+-- The clipboard's PNG bytes (empty when it holds no image/png).
+task gw_clip_png() -> ByteBuffer {
+    give back clip_get(ca_png)
+}
+
+-- Answers another program's SelectionRequest (in ev) with what this window holds.
+task clip_answer(ev: int) -> void {
+    -- XSelectionRequestEvent: requestor 40, selection 48, target 56, property 64, time 72.
+    pilot requestor = ffi::read_i64(ev + 40)
+    pilot selection = ffi::read_i64(ev + 48)
+    pilot target = ffi::read_i64(ev + 56)
+    pilot mut property = ffi::read_i64(ev + 64)
+    -- Old clients leave the property None and mean the target.
+    if property == 0 { property = target }
+    pilot mut offers: List<int> = [ca_targets]
+    if gw_clip_kind == CLIP_TEXT {
+        offers.push(ca_utf8)
+        offers.push(ca_plain)
+        offers.push(XA_STRING)
+        offers.push(ca_text)
+    }
+    if gw_clip_kind == CLIP_PNG { offers.push(ca_png) }
+    pilot mut answered = false
+    if selection == ca_clipboard and gw_clip_kind != CLIP_NONE {
+        if target == ca_targets {
+            -- Format 32 data is an array of C longs.
+            pilot atoms = ffi::alloc(8 * offers.length())
+            for each i in 0..offers.length() { ffi::write_i64(atoms + 8 * i, offers[i]) }
+            XChangeProperty(gw_dpy, requestor, property, XA_ATOM, 32, 0, atoms, offers.length())
+            ffi::free(atoms)
+            answered = true
+        } else {
+            pilot mut offered = false
+            for each i in 1..offers.length() {
+                if offers[i] == target { offered = true }
+            }
+            if offered {
+                -- Sent whole: Xlib splits big requests itself (BIG-REQUESTS); no INCR yet.
+                pilot n = gw_clip_data.length()
+                pilot bytes = ffi::alloc(n + 1)
+                for each i in 0..n { ffi::write_u8(bytes + i, gw_clip_data.byte_at(i)) }
+                pilot mut kind = target
+                if target == ca_text { kind = ca_utf8 }
+                XChangeProperty(gw_dpy, requestor, property, kind, 8, 0, bytes, n)
+                ffi::free(bytes)
+                answered = true
+            }
+        }
+    }
+    -- XSelectionEvent: type 0, send_event 16, display 24, requestor 32, selection 40,
+    -- target 48, property 56 (None = refused), time 64.
+    pilot reply = ffi::alloc(192)
+    for each i in 0..24 { ffi::write_i64(reply + 8 * i, 0) }
+    ffi::write_i32(reply, X_SELECTION_NOTIFY)
+    ffi::write_i32(reply + 16, 1)
+    ffi::write_i64(reply + 24, gw_dpy)
+    ffi::write_i64(reply + 32, requestor)
+    ffi::write_i64(reply + 40, selection)
+    ffi::write_i64(reply + 48, target)
+    if answered { ffi::write_i64(reply + 56, property) }
+    ffi::write_i64(reply + 64, ffi::read_i64(ev + 72))
+    XSendEvent(gw_dpy, requestor, 0, 0, reply)
+    XFlush(gw_dpy)
+    ffi::free(reply)
 }
 
 -- ---------------------------------------------------------------------------
@@ -244,12 +511,29 @@ task gw_poll() -> void {
             pilot n = XLookupString(ev, buf, 31, sym, 0)
             pilot key = x_key(ffi::read_i64(sym))
             pilot pressed = kind == X_KEY_PRESS
-            if key >= 0 { raw_key(key, pressed, gw_mods) }
+            -- egui-winit: a press of Ctrl+X / C / V is a Cut / Copy / Paste event instead of
+            -- a key (Paste with the clipboard's text, or nothing when it holds none).
+            pilot command = pressed and (gw_mods & MOD_COMMAND) != 0
+            pilot clip_key = command and (key == KEY_X or key == KEY_C or key == KEY_V)
+            if clip_key {
+                if key == KEY_X { raw_cut() }
+                if key == KEY_C { raw_copy() }
+                if key == KEY_V {
+                    pilot text = gw_clip_text()
+                    if text != "" { raw_paste(text) }
+                }
+            }
+            if key >= 0 and not clip_key { raw_key(key, pressed, gw_mods) }
             -- Text: printable ASCII typed without Ctrl or Alt (egui-winit skips those too).
             if pressed and n == 1 and (gw_mods & (MOD_CTRL | MOD_ALT)) == 0 {
                 pilot c = ffi::read_u8(buf)
                 if c >= 0x20 and c < 0x7F { raw_text(ffi::from_cstring(buf)) }
             }
+        }
+        if kind == X_SELECTION_REQUEST { clip_answer(ev) }
+        if kind == X_SELECTION_CLEAR {
+            -- XSelectionClearEvent: selection at 40. Another program has the clipboard now.
+            if ffi::read_i64(ev + 40) == ca_clipboard { gw_clip_kind = CLIP_NONE }
         }
         if kind == X_FOCUS_IN { raw_focused(true) }
         if kind == X_FOCUS_OUT { raw_focused(false) }
