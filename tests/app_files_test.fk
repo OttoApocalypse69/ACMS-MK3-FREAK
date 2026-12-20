@@ -1,0 +1,53 @@
+-- app.rs tests, the files batch: files named on the command line, files dropped onto the
+-- window, and the window icon. Driven through acms::appharness.
+use std::test::{test_assert, test_assert_int}
+use self::input::{raw_dropped_file}
+use self::png::{png_decode}
+use self::icondata::{icon_png}
+use self::editor::{ed_document_count}
+use self::appstate::{DLG_NONE, DLG_MESSAGE}
+use self::app::{app_ed, app_flags, app_open_files}
+use self::appharness::{ah_new, ah_frame}
+
+pilot SAMPLES = "tests/samples/"
+
+task files_named_on_the_command_line_are_opened() -> void {
+    ah_new()
+    app_open_files([SAMPLES + "phase5-v4.acms", SAMPLES + "aseprite/tags.aseprite"])
+    ah_frame()
+    test_assert_int("two sprites open", ed_document_count(app_ed), 2)
+    test_assert("no dialog", app_flags.dlg_kind == DLG_NONE)
+    app_open_files([SAMPLES + "missing.acms"])
+    test_assert("a missing file says so", app_flags.dlg_kind == DLG_MESSAGE)
+}
+
+task a_file_dropped_on_the_window_is_opened() -> void {
+    ah_new()
+    for each name in ["phase5-v4.acms", "aseprite/layers.aseprite"] {
+        raw_dropped_file(SAMPLES + name)
+        ah_frame()
+        ah_frame()
+    }
+    test_assert_int("two sprites open", ed_document_count(app_ed), 2)
+    test_assert("no dialog", app_flags.dlg_kind == DLG_NONE)
+    -- Something that is not a sprite says so instead of opening.
+    raw_dropped_file(SAMPLES + "aseprite/README.md")
+    ah_frame()
+    test_assert("it says so", app_flags.dlg_kind == DLG_MESSAGE)
+    test_assert_int("still two", ed_document_count(app_ed), 2)
+}
+
+task the_window_icon_is_there() -> void {
+    pilot png = icon_png()
+    pilot icon = png_decode(png)
+    png.release()
+    test_assert_int("width", icon.w, 64)
+    test_assert_int("height", icon.h, 64)
+}
+
+task main() {
+    files_named_on_the_command_line_are_opened()
+    a_file_dropped_on_the_window_is_opened()
+    the_window_icon_is_there()
+    say "3 app.rs file tests pass"
+}
