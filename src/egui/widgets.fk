@@ -759,3 +759,10 @@ task selectable_label(u: Ui, selected: bool, text: word) -> Response {
     b.frame_when_inactive = selected
     give back button_ui(u, b)
 }
+
+-- Ui::selectable_label with a RichText (weak, coloured...).
+task selectable_label_w(u: Ui, selected: bool, w: WText) -> Response {
+    pilot b = button_frame(button_selected(button_new(w), selected), true)
+    b.frame_when_inactive = selected
+    give back button_ui(u, b)
+}
