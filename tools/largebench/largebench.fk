@@ -1,0 +1,156 @@
+-- app.rs frame_time_while_drawing_on_a_large_sprite, as a measurement: a 512 x 512 sprite
+-- with 20 layers (an opaque background, 19 see-through layers above it), drawn on with an
+-- 8 pixel brush in a fast scribble, then idle frames, a frame that flattens every layer
+-- again, and stepping through three frames.
+--
+--     tools/largebench/run.sh
+--
+-- A frame is timed as Rust's timed_frame does: the UI (and so the compositor) plus turning
+-- the shapes into triangles, short of the GPU. The 120 fps budget is 8.333 ms; app.rs wants
+-- the 99th percentile of drawing frames, a frame shown again and the full flattening under
+-- it, and the mean drawing frame under half of it.
+use self::heap::{hp_free}
+use self::image::{Image, img_filled, img_free}
+use self::geom::{rect}
+use self::layer::{walk_len, walk_layer, layer_id}
+use self::sprite::{sprite_walk}
+use self::document::{doc_sprite, doc_begin, doc_end, tx_set_pixels}
+use self::editor::{ed_document}
+use self::command::{params_new, params_free, params_with_int}
+use self::commands::{cmd_run, cmd_run0}
+use self::app::{app_ed, app_reg, app_flags}
+use self::appharness::{ah_new, ah_frame, ah_time, ah_screen_x, ah_screen_y, ah_history}
+use self::input::{raw_pointer_moved, raw_pointer_button}
+use self::app::{app_frame_at}
+use self::gpaint::{gp_tessellate}
+
+pilot BUDGET_NS = 8333000
+
+task run_with_int(id: word, name: word, v: int) -> void {
+    pilot p = params_with_int(params_new(), name, v)
+    cmd_run(app_reg, app_flags, id, p)
+    params_free(p)
+}
+
+-- Milliseconds with three decimals.
+task ms(ns: int) -> word {
+    pilot us = ns / 1000
+    pilot whole = us / 1000
+    pilot frac = us % 1000
+    if frac < 10 { give back "{whole}.00{frac}" }
+    if frac < 100 { give back "{whole}.0{frac}" }
+    give back "{whole}.{frac}"
+}
+
+task sorted(xs: List<int>) -> List<int> {
+    pilot out: List<int> = []
+    for each i in 0..xs.length() { out.push(xs[i]) }
+    for each i in 1..out.length() {
+        pilot mut j = i
+        while j > 0 and out[j - 1] > out[j] {
+            pilot t = out[j]
+            out[j] = out[j - 1]
+            out[j - 1] = t
+            j = j - 1
+        }
+    }
+    give back out
+}
+
+-- app.rs large_sprite.
+task large_sprite() -> void {
+    ah_new()
+    pilot size = params_with_int(params_with_int(params_new(), "width", 512), "height", 512)
+    cmd_run(app_reg, app_flags, "file.new", size)
+    params_free(size)
+    for each i in 1..20 { cmd_run0(app_reg, app_flags, "layer.new") }
+    pilot d = ed_document(app_ed)
+    pilot walk = sprite_walk(doc_sprite(d))
+    pilot layers: List<int> = []
+    for each i in 0..walk_len(walk) { layers.push(layer_id(walk_layer(walk, i))) }
+    hp_free(walk)
+    say "layers: {layers.length()}"
+    for each index in 0..layers.length() {
+        -- An opaque background, and above it layers that all let the ones below show.
+        pilot shade = index * 12
+        pilot mut alpha = 40
+        if index == 0 { alpha = 255 }
+        pilot c = (shade << 24) | ((255 - shade) << 16) | (128 << 8) | alpha
+        pilot image = img_filled(512, 512, c)
+        doc_begin(d)
+        doc_end(d, "Fill", tx_set_pixels(d, layers[index], 0, rect(0, 0, 512, 512), image))
+        img_free(image)
+    }
+    ah_frame()
+    ah_frame()
+}
+
+-- Rust's timed_frame: one harness frame (1280 x 800) and its tessellation.
+task timed_frame() -> int {
+    pilot t0 = time::monotonic_ns()
+    ah_frame()
+    gp_tessellate(1.0)
+    give back time::monotonic_ns() - t0
+}
+
+task main() {
+    large_sprite()
+    run_with_int("brush.set_size", "size", 8)
+    pilot sx = ah_screen_x(40)
+    pilot sy = ah_screen_y(40)
+    raw_pointer_moved(sx, sy)
+    ah_frame()
+    raw_pointer_button(sx, sy, 0, true, 0)
+    ah_frame()
+    pilot drawn: List<int> = []
+    for each step in 0..400 {
+        -- A fast scribble: several pixels a frame, back and forth across the canvas.
+        pilot x = 40 + (step * 7) % 430
+        pilot y = 40 + (step * 3) % 430
+        raw_pointer_moved(ah_screen_x(x), ah_screen_y(y))
+        drawn.push(timed_frame())
+    }
+    raw_pointer_button(sx, sy, 0, false, 0)
+    ah_frame()
+    say "history: " + ah_history()
+
+    -- Frames with nothing going on.
+    pilot idle: List<int> = []
+    for each i in 0..50 { idle.push(timed_frame()) }
+    -- The worst there is: every layer of the whole canvas flattened again.
+    cmd_run0(app_reg, app_flags, "layer.set_visible")
+    pilot full = timed_frame()
+    cmd_run0(app_reg, app_flags, "layer.set_visible")
+    -- Stepping through an animation: the first time round each frame is flattened, after
+    -- that its picture is known.
+    cmd_run0(app_reg, app_flags, "frame.duplicate")
+    cmd_run0(app_reg, app_flags, "frame.duplicate")
+    timed_frame()
+    pilot first_round: List<int> = []
+    pilot later_rounds: List<int> = []
+    for each step in 0..30 {
+        cmd_run0(app_reg, app_flags, "frame.next")
+        pilot t = timed_frame()
+        if step < 2 { first_round.push(t) }
+        if step >= 3 { later_rounds.push(t) }
+    }
+
+    pilot ts = sorted(drawn)
+    pilot lr = sorted(later_rounds)
+    pilot mut sum = 0
+    for each i in 0..ts.length() { sum = sum + ts[i] }
+    pilot mean = sum / ts.length()
+    pilot worst = ts[ts.length() - 1]
+    pilot p99 = ts[ts.length() * 99 / 100]
+    pilot mut isum = 0
+    for each i in 0..idle.length() { isum = isum + idle[i] }
+    pilot idle_mean = isum / idle.length()
+    pilot stepping = lr[lr.length() - 1]
+    say "drawing: mean {ms(mean)} ms, 99th percentile {ms(p99)} ms, worst {ms(worst)} ms"
+    say "idle: mean {ms(idle_mean)} ms"
+    say "flattening everything: {ms(full)} ms; a frame shown for the first time: {ms(first_round[0])}, {ms(first_round[1])} ms"
+    say "a frame shown again: worst {ms(stepping)} ms"
+    pilot mut verdict = "within"
+    if p99 >= BUDGET_NS or mean >= BUDGET_NS / 2 or stepping >= BUDGET_NS or full >= BUDGET_NS { verdict = "OVER" }
+    say "120 fps budget (8.333 ms; mean under half): {verdict}"
+}
