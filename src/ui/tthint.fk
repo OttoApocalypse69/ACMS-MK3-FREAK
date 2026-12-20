@@ -1,0 +1,2603 @@
+-- acms::tthint: the TrueType bytecode interpreter, a port of skrifa 0.44's glyf hinter
+-- (outline/glyf/hint), itself a port of FreeType's v40 interpreter. epaint hints Ubuntu-Light
+-- and Hack with it (target Smooth Normal, symmetric rendering, linear metrics kept), so
+-- glyphs drawn at sizes that were not baked need it for the same pixels.
+--
+-- With linear metrics kept the interpreter always runs in backward compatibility mode:
+-- glyph programs cannot move points along x, and once both IUP[x] and IUP[y] ran, nothing
+-- moves any more.
+--
+-- Not ported: font variations (the app's fonts have none), pedantic mode (epaint runs
+-- without it: out of range reads give 0 and errors only stop the program).
+--
+-- Use: th_configure(...) runs the font program (fpgm) and the control value program (prep)
+-- for a size; then fill the glyph zone (tz_*) and call th_hint(...) for each glyph program.
+use self::fontdata::{FD_HINT}
+
+pilot BIG = 1152921504606846976
+
+-- Graphics state axis kinds.
+pilot AX_BOTH = 0
+pilot AX_X = 1
+pilot AX_Y = 2
+
+-- Round modes.
+pilot RM_GRID = 0
+pilot RM_HALF = 1
+pilot RM_DOUBLE = 2
+pilot RM_DOWN = 3
+pilot RM_UP = 4
+pilot RM_OFF = 5
+pilot RM_SUPER = 6
+pilot RM_SUPER45 = 7
+
+-- Programs.
+pilot PG_FONT = 0
+pilot PG_CV = 1
+pilot PG_GLYPH = 2
+
+pilot MAX_CALL_DEPTH = 32
+pilot MAX_RUN_INSTRUCTIONS = 1000000
+
+-- Touched flags.
+pilot TCH_X = 1
+pilot TCH_Y = 2
+
+-- ---------------------------------------------------------------------------------------
+-- Per face data from FD_HINT.
+
+pilot mut th_loaded = false
+pilot mut hf_flags: List<int> = [0]
+pilot mut hf_upem: List<int> = [0]
+pilot mut hf_asc: List<int> = [0]
+pilot mut hf_desc: List<int> = [0]
+pilot mut hf_stack: List<int> = [0]
+pilot mut hf_storage: List<int> = [0]
+pilot mut hf_fdefs: List<int> = [0]
+pilot mut hf_idefs: List<int> = [0]
+pilot mut hf_twilight: List<int> = [0]
+pilot mut hf_cvt_at: List<int> = [0]
+pilot mut hf_cvt_n: List<int> = [0]
+pilot mut hf_fpgm_at: List<int> = [0]
+pilot mut hf_fpgm_n: List<int> = [0]
+pilot mut hf_prep_at: List<int> = [0]
+pilot mut hf_prep_n: List<int> = [0]
+-- All cvt values and program bytes of all faces.
+pilot mut hf_cvt: List<int> = [0]
+pilot mut hf_bytes: List<int> = [0]
+
+-- ---------------------------------------------------------------------------------------
+-- The configured instance (HintInstance): face, size, definitions, cvt, storage, retained
+-- graphics state and twilight zone after the font and control value programs.
+
+pilot mut in_face = -1
+pilot mut in_scale = 0
+pilot mut in_ppem = 0
+pilot mut in_ok = false
+pilot mut in_cvt: List<int> = [0]
+pilot mut in_storage: List<int> = [0]
+pilot mut in_tw_x: List<int> = [0]
+pilot mut in_tw_y: List<int> = [0]
+pilot mut in_tw_ox: List<int> = [0]
+pilot mut in_tw_oy: List<int> = [0]
+pilot mut in_tw_on: List<int> = [0]
+pilot mut in_tw_t: List<int> = [0]
+-- Retained graphics state.
+pilot mut in_auto_flip = true
+pilot mut in_cvci = 68
+pilot mut in_delta_base = 9
+pilot mut in_delta_shift = 3
+pilot mut in_instruct = 0
+pilot mut in_min_dist = 64
+pilot mut in_scan_control = false
+pilot mut in_scan_type = 0
+pilot mut in_swci = 0
+pilot mut in_sw = 0
+
+-- Function and instruction definitions: program, start, end, key, active.
+pilot mut fd_prog: List<int> = [0]
+pilot mut fd_start: List<int> = [0]
+pilot mut fd_end: List<int> = [0]
+pilot mut fd_key: List<int> = [0]
+pilot mut fd_on: List<bool> = [false]
+pilot mut id_prog: List<int> = [0]
+pilot mut id_start: List<int> = [0]
+pilot mut id_end: List<int> = [0]
+pilot mut id_key: List<int> = [0]
+pilot mut id_on: List<bool> = [false]
+
+-- ---------------------------------------------------------------------------------------
+-- The engine.
+
+pilot mut th_err = false
+-- The glyph program's bytes.
+pilot mut th_glyph: List<int> = [0]
+-- Bytecode of the face's font and control value programs are in hf_bytes.
+pilot mut th_font_at = 0
+pilot mut th_font_n = 0
+pilot mut th_cv_at = 0
+pilot mut th_cv_n = 0
+
+pilot mut th_initial = 0
+pilot mut th_prog = 0
+pilot mut th_pc = 0
+-- Call stack: caller program, return pc, count, definition (program, start).
+pilot mut cs_caller: List<int> = [0]
+pilot mut cs_ret: List<int> = [0]
+pilot mut cs_count: List<int> = [0]
+pilot mut cs_dprog: List<int> = [0]
+pilot mut cs_dstart: List<int> = [0]
+pilot mut cs_len = 0
+
+-- Value stack.
+pilot mut st: List<int> = [0]
+pilot mut st_len = 0
+pilot mut st_cap = 0
+
+-- Working cvt and storage.
+pilot mut cvt: List<int> = [0]
+pilot mut stor: List<int> = [0]
+
+-- Loop budget.
+pilot mut lb_limit = 0
+pilot mut lb_jumps = 0
+pilot mut lb_calls = 0
+
+-- Graphics state.
+pilot mut pv_x = 16384
+pilot mut pv_y = 0
+pilot mut dv_x = 16384
+pilot mut dv_y = 0
+pilot mut fv_x = 16384
+pilot mut fv_y = 0
+pilot mut fdotp = 16384
+pilot mut p_axis = 0
+pilot mut d_axis = 0
+pilot mut f_axis = 0
+pilot mut rs_mode = 0
+pilot mut rs_threshold = 0
+pilot mut rs_phase = 0
+pilot mut rs_period = 64
+pilot mut rp0 = 0
+pilot mut rp1 = 0
+pilot mut rp2 = 0
+pilot mut loop_counter = 1
+pilot mut zp0 = 1
+pilot mut zp1 = 1
+pilot mut zp2 = 1
+pilot mut is_composite = false
+pilot mut back_compat = true
+pilot mut did_iup_x = false
+pilot mut did_iup_y = false
+-- Retained graphics state.
+pilot mut auto_flip = true
+pilot mut cvci = 68
+pilot mut delta_base = 9
+pilot mut delta_shift = 3
+pilot mut instruct = 0
+pilot mut min_dist = 64
+pilot mut scan_control = false
+pilot mut scan_type = 0
+pilot mut swci = 0
+pilot mut sw = 0
+pilot mut gs_scale = 0
+pilot mut gs_ppem = 0
+
+-- Zones: 0 = twilight, 1 = glyph. Current points, original points, unscaled points (glyph
+-- only), on-curve flags (1 = on), touched flags (TCH_X | TCH_Y).
+pilot mut tw_x: List<int> = [0]
+pilot mut tw_y: List<int> = [0]
+pilot mut tw_ox: List<int> = [0]
+pilot mut tw_oy: List<int> = [0]
+pilot mut tw_on: List<int> = [0]
+pilot mut tw_t: List<int> = [0]
+pilot mut tw_ends: List<int> = [0]
+pilot mut tz_x: List<int> = [0]
+pilot mut tz_y: List<int> = [0]
+pilot mut tz_ox: List<int> = [0]
+pilot mut tz_oy: List<int> = [0]
+pilot mut tz_ux: List<int> = [0]
+pilot mut tz_uy: List<int> = [0]
+pilot mut tz_on: List<int> = [0]
+pilot mut tz_t: List<int> = [0]
+pilot mut tz_ends: List<int> = [0]
+pilot mut empty_list: List<int> = [0]
+
+-- ---------------------------------------------------------------------------------------
+-- Integer helpers with Rust's i32 / u32 wrapping.
+
+task w32(v: int) -> int {
+    pilot m = v & 4294967295
+    if m >= 2147483648 { give back m - 4294967296 }
+    give back m
+}
+
+task u32(v: int) -> int {
+    give back v & 4294967295
+}
+
+task iabs(v: int) -> int {
+    if v < 0 { give back 0 - v }
+    give back v
+}
+
+task imax(a: int, b: int) -> int {
+    if a > b { give back a }
+    give back b
+}
+
+task imin(a: int, b: int) -> int {
+    if a < b { give back a }
+    give back b
+}
+
+-- usize from a popped i32: negative values are huge.
+task as_index(v: int) -> int {
+    if v < 0 { give back BIG + v }
+    give back v
+}
+
+-- Fixed (16.16) multiply, divide, multiply-divide (font-types).
+task fx_mul(a: int, b: int) -> int {
+    pilot ab = a * b
+    pilot mut r = ab + 32768
+    if ab < 0 { r = r - 1 }
+    give back w32(r >> 16)
+}
+
+task fx_div(a: int, b: int) -> int {
+    pilot neg = (a < 0) != (b < 0)
+    pilot au = u32(iabs(a))
+    pilot bu = u32(iabs(b))
+    pilot mut q = 2147483647
+    if bu != 0 { q = u32(((au << 16) + (bu >> 1)) / bu) }
+    if neg { give back w32(0 - q) }
+    give back w32(q)
+}
+
+task fx_mul_div(a: int, b: int, c: int) -> int {
+    pilot mut sign = 1
+    pilot mut su = a
+    pilot mut au = b
+    pilot mut bu = c
+    if a < 0 {
+        su = 0 - a
+        sign = -1
+    }
+    if b < 0 {
+        au = 0 - b
+        sign = 0 - sign
+    }
+    if c < 0 {
+        bu = 0 - c
+        sign = 0 - sign
+    }
+    pilot mut res = 2147483647
+    if bu > 0 { res = (su * au + (bu >> 1)) / bu }
+    if sign < 0 { give back w32(0 - res) }
+    give back w32(res)
+}
+
+task mul_div_no_round(a0: int, b0: int, c0: int) -> int {
+    pilot mut a = a0
+    pilot mut b = b0
+    pilot mut c = c0
+    pilot mut s = 1
+    if a < 0 {
+        a = 0 - a
+        s = -1
+    }
+    if b < 0 {
+        b = 0 - b
+        s = 0 - s
+    }
+    if c < 0 {
+        c = 0 - c
+        s = 0 - s
+    }
+    pilot mut d = 2147483647
+    if c > 0 { d = (a * b) / c }
+    if s < 0 { give back w32(0 - w32(d)) }
+    give back w32(d)
+}
+
+task mul14(a: int, b: int) -> int {
+    pilot v = a * b
+    pilot mut r = v + 8192
+    if v < 0 { r = r - 1 }
+    give back w32(r >> 14)
+}
+
+task dot14(ax: int, ay: int, bx: int, by: int) -> int {
+    pilot v = ax * bx + ay * by
+    pilot mut r = v + 8192
+    if v < 0 { r = r - 1 }
+    give back w32(r >> 14)
+}
+
+task floor64(x: int) -> int {
+    give back x & (0 - 64)
+}
+
+task round64(x: int) -> int {
+    give back floor64(x + 32)
+}
+
+task ceil64(x: int) -> int {
+    give back floor64(x + 63)
+}
+
+task round_pad(x: int, n: int) -> int {
+    give back (x + n / 2) & (0 - n)
+}
+
+task leading_zeros32(v: int) -> int {
+    if v == 0 { give back 32 }
+    pilot mut n = 0
+    pilot mut x = v
+    while (x & 2147483648) == 0 {
+        x = x << 1
+        n = n + 1
+    }
+    give back n
+}
+
+-- normalize14 results.
+pilot mut nv_x = 0
+pilot mut nv_y = 0
+
+-- math::normalize14 (FreeType's FT_Vector_NormLen style unit vector in 2.14).
+task normalize14(x: int, y: int) -> void {
+    pilot mut sx = 1
+    pilot mut sy = 1
+    pilot mut ux = u32(x)
+    pilot mut uy = u32(y)
+    if x < 0 {
+        ux = u32(0 - ux)
+        sx = -1
+    }
+    if y < 0 {
+        uy = u32(0 - uy)
+        sy = -1
+    }
+    if ux == 0 {
+        nv_x = x / 4
+        nv_y = 0
+        if uy > 0 { nv_y = (sy * 65536) / 4 }
+        give back
+    }
+    if uy == 0 {
+        nv_y = y / 4
+        nv_x = 0
+        if ux > 0 { nv_x = (sx * 65536) / 4 }
+        give back
+    }
+    pilot mut len = 0
+    if ux > uy { len = u32(ux + (uy >> 1)) } else { len = u32(uy + (ux >> 1)) }
+    pilot lz = leading_zeros32(len)
+    pilot mut extra = 0
+    if len >= (2863311530 >> lz) { extra = 1 }
+    pilot shift = lz - (15 + extra)
+    if shift > 0 {
+        ux = u32(ux << shift)
+        uy = u32(uy << shift)
+        if ux > uy { len = u32(ux + (uy >> 1)) } else { len = u32(uy + (ux >> 1)) }
+    } else {
+        pilot s = 0 - shift
+        ux = ux >> s
+        uy = uy >> s
+        len = len >> s
+    }
+    pilot mut b = w32(65536 - w32(len))
+    pilot xi = w32(ux)
+    pilot yi = w32(uy)
+    pilot mut u = 0
+    pilot mut v = 0
+    pilot mut z = 0
+    pilot mut going = true
+    while going {
+        u = u32(w32(xi + (w32(xi * b) >> 16)))
+        v = u32(w32(yi + (w32(yi * b) >> 16)))
+        z = w32(0 - w32(u32(u32(u * u) + u32(v * v)))) / 512
+        z = w32(z * (w32(65536 + b) >> 8)) / 65536
+        b = w32(b + z)
+        if z <= 0 { going = false }
+    }
+    nv_x = w32(w32(u) * sx) / 4
+    nv_y = w32(w32(v) * sy) / 4
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Loading FD_HINT.
+
+task hex_val(c: int) -> int {
+    if c >= 97 { give back c - 87 }
+    give back c - 48
+}
+
+task push_hex(w: word) -> int {
+    if w == "-" { give back 0 }
+    pilot n = w.byte_length() / 2
+    for each i in 0..n {
+        hf_bytes.push(hex_val(w.byte_at(2 * i)) * 16 + hex_val(w.byte_at(2 * i + 1)))
+    }
+    give back n
+}
+
+task th_load() -> void {
+    if th_loaded { give back }
+    th_loaded = true
+    hf_flags.clear()
+    hf_upem.clear()
+    hf_asc.clear()
+    hf_desc.clear()
+    hf_stack.clear()
+    hf_storage.clear()
+    hf_fdefs.clear()
+    hf_idefs.clear()
+    hf_twilight.clear()
+    hf_cvt_at.clear()
+    hf_cvt_n.clear()
+    hf_fpgm_at.clear()
+    hf_fpgm_n.clear()
+    hf_prep_at.clear()
+    hf_prep_n.clear()
+    hf_cvt.clear()
+    hf_bytes.clear()
+    empty_list.clear()
+    pilot t = FD_HINT.split(" ")
+    pilot mut i = 0
+    while i + 12 < t.length() {
+        hf_flags.push(t[i + 1].to_int())
+        hf_upem.push(t[i + 2].to_int())
+        hf_asc.push(t[i + 3].to_int())
+        hf_desc.push(t[i + 4].to_int())
+        hf_stack.push(t[i + 5].to_int())
+        hf_storage.push(t[i + 6].to_int())
+        hf_fdefs.push(t[i + 7].to_int())
+        hf_idefs.push(t[i + 8].to_int())
+        hf_twilight.push(t[i + 9].to_int())
+        pilot n = t[i + 10].to_int()
+        hf_cvt_at.push(hf_cvt.length())
+        hf_cvt_n.push(n)
+        for each k in 0..n { hf_cvt.push(t[i + 11 + k].to_int()) }
+        hf_fpgm_at.push(hf_bytes.length())
+        hf_fpgm_n.push(push_hex(t[i + 11 + n]))
+        hf_prep_at.push(hf_bytes.length())
+        hf_prep_n.push(push_hex(t[i + 12 + n]))
+        i = i + 13 + n
+    }
+}
+
+-- Whether the face is hinted by the interpreter (it has any instructions).
+task th_has_instructions(face: int) -> bool {
+    th_load()
+    give back hf_fpgm_n[face] > 0 or hf_prep_n[face] > 0
+}
+
+-- head.flags bit 3: the font wants whole pixels per em when hinted.
+task th_force_integer_ppem(face: int) -> bool {
+    th_load()
+    give back (hf_flags[face] & 8) != 0
+}
+
+task th_ascent(face: int) -> int {
+    th_load()
+    give back hf_asc[face]
+}
+
+task th_descent(face: int) -> int {
+    th_load()
+    give back hf_desc[face]
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Zones.
+
+task zlen(z: int) -> int {
+    if z == 0 { give back tw_x.length() }
+    give back tz_x.length()
+}
+
+task zx(z: int) -> List<int> {
+    if z == 0 { give back tw_x }
+    give back tz_x
+}
+
+task zy(z: int) -> List<int> {
+    if z == 0 { give back tw_y }
+    give back tz_y
+}
+
+task zox(z: int) -> List<int> {
+    if z == 0 { give back tw_ox }
+    give back tz_ox
+}
+
+task zoy(z: int) -> List<int> {
+    if z == 0 { give back tw_oy }
+    give back tz_oy
+}
+
+task zon(z: int) -> List<int> {
+    if z == 0 { give back tw_on }
+    give back tz_on
+}
+
+task zt(z: int) -> List<int> {
+    if z == 0 { give back tw_t }
+    give back tz_t
+}
+
+task zends(z: int) -> List<int> {
+    if z == 0 { give back tw_ends }
+    give back tz_ends
+}
+
+-- A point index check that fails the program (Zone::point and friends).
+task okp(z: int, i: int) -> bool {
+    if i >= 0 and i < zlen(z) { give back true }
+    th_err = true
+    give back false
+}
+
+-- GraphicsState::in_bounds (note: index == len passes).
+task in_bounds(z: int, i: int) -> bool {
+    give back i <= zlen(z)
+}
+
+task ux_at(z: int, i: int) -> int {
+    if z == 0 or i < 0 or i >= tz_ux.length() { give back 0 }
+    give back tz_ux[i]
+}
+
+task uy_at(z: int, i: int) -> int {
+    if z == 0 or i < 0 or i >= tz_uy.length() { give back 0 }
+    give back tz_uy[i]
+}
+
+task touch(z: int, i: int, axis: int) -> void {
+    if not okp(z, i) { give back }
+    pilot t = zt(z)
+    if axis == AX_X { t[i] = t[i] | TCH_X }
+    if axis == AX_Y { t[i] = t[i] | TCH_Y }
+    if axis == AX_BOTH { t[i] = t[i] | TCH_X | TCH_Y }
+}
+
+task untouch(z: int, i: int, axis: int) -> void {
+    if not okp(z, i) { give back }
+    pilot t = zt(z)
+    if axis == AX_X { t[i] = t[i] & (3 - TCH_X) }
+    if axis == AX_Y { t[i] = t[i] & (3 - TCH_Y) }
+    if axis == AX_BOTH { t[i] = 0 }
+}
+
+task is_touched(z: int, i: int, axis: int) -> bool {
+    if not okp(z, i) { give back false }
+    pilot t = zt(z)[i]
+    if axis == AX_X { give back (t & TCH_X) != 0 }
+    if axis == AX_Y { give back (t & TCH_Y) != 0 }
+    give back (t & 3) == 3
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Projections.
+
+task update_projection_state() -> void {
+    pilot one = 16384
+    if fv_x == one {
+        fdotp = pv_x
+    } else if fv_y == one {
+        fdotp = pv_y
+    } else {
+        fdotp = (pv_x * fv_x + pv_y * fv_y) >> 14
+    }
+    p_axis = AX_BOTH
+    if pv_x == one { p_axis = AX_X } else if pv_y == one { p_axis = AX_Y }
+    d_axis = AX_BOTH
+    if dv_x == one { d_axis = AX_X } else if dv_y == one { d_axis = AX_Y }
+    f_axis = AX_BOTH
+    if fdotp == one {
+        if fv_x == one { f_axis = AX_X } else if fv_y == one { f_axis = AX_Y }
+    }
+    if iabs(fdotp) < 1024 { fdotp = one }
+}
+
+task project(x1: int, y1: int, x2: int, y2: int) -> int {
+    if p_axis == AX_X { give back x1 - x2 }
+    if p_axis == AX_Y { give back y1 - y2 }
+    give back dot14(x1 - x2, y1 - y2, pv_x, pv_y)
+}
+
+task dual_project(x1: int, y1: int, x2: int, y2: int) -> int {
+    if d_axis == AX_X { give back x1 - x2 }
+    if d_axis == AX_Y { give back y1 - y2 }
+    give back dot14(x1 - x2, y1 - y2, dv_x, dv_y)
+}
+
+-- Projections of a point of a zone (current or original) against another point.
+task proj_cur(za: int, a: int, zb: int, b: int) -> int {
+    if not okp(za, a) or not okp(zb, b) { give back 0 }
+    give back project(zx(za)[a], zy(za)[a], zx(zb)[b], zy(zb)[b])
+}
+
+task dual_org(za: int, a: int, zb: int, b: int) -> int {
+    if not okp(za, a) or not okp(zb, b) { give back 0 }
+    give back dual_project(zox(za)[a], zoy(za)[a], zox(zb)[b], zoy(zb)[b])
+}
+
+task unscaled_to_pixels() -> int {
+    if is_composite { give back 65536 }
+    give back gs_scale
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Rounding.
+
+task round_dist(distance: int) -> int {
+    pilot d = distance
+    if rs_mode == RM_HALF {
+        if d >= 0 { give back imax(floor64(d) + 32, 0) }
+        give back imin(0 - (floor64(0 - d) + 32), 0)
+    }
+    if rs_mode == RM_GRID {
+        if d >= 0 { give back imax(round64(d), 0) }
+        give back imin(0 - round64(0 - d), 0)
+    }
+    if rs_mode == RM_DOUBLE {
+        if d >= 0 { give back imax(round_pad(d, 32), 0) }
+        give back imin(0 - round_pad(0 - d, 32), 0)
+    }
+    if rs_mode == RM_DOWN {
+        if d >= 0 { give back imax(floor64(d), 0) }
+        give back imin(0 - floor64(0 - d), 0)
+    }
+    if rs_mode == RM_UP {
+        if d >= 0 { give back imax(ceil64(d), 0) }
+        give back imin(0 - ceil64(0 - d), 0)
+    }
+    if rs_mode == RM_SUPER {
+        if d >= 0 {
+            pilot val = ((d + (rs_threshold - rs_phase)) & (0 - rs_period)) + rs_phase
+            if val < 0 { give back rs_phase }
+            give back val
+        }
+        pilot val = 0 - (((rs_threshold - rs_phase) - d) & (0 - rs_period)) - rs_phase
+        if val > 0 { give back 0 - rs_phase }
+        give back val
+    }
+    if rs_mode == RM_SUPER45 {
+        if d >= 0 {
+            pilot val = (((d + (rs_threshold - rs_phase)) / rs_period) * rs_period) + rs_phase
+            if val < 0 { give back rs_phase }
+            give back val
+        }
+        pilot val = 0 - ((((rs_threshold - rs_phase) - d) / rs_period) * rs_period) - rs_phase
+        if val > 0 { give back 0 - rs_phase }
+        give back val
+    }
+    give back d
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Moving points.
+
+task move_original(z: int, i: int, distance: int) -> void {
+    if not okp(z, i) { give back }
+    pilot ox = zox(z)
+    pilot oy = zoy(z)
+    if f_axis == AX_X {
+        ox[i] = ox[i] + distance
+    } else if f_axis == AX_Y {
+        oy[i] = oy[i] + distance
+    } else {
+        if fv_x != 0 { ox[i] = ox[i] + fx_mul_div(distance, fv_x, fdotp) }
+        if fv_y != 0 { oy[i] = oy[i] + fx_mul_div(distance, fv_y, fdotp) }
+    }
+}
+
+task move_point(z: int, i: int, distance: int) -> void {
+    if not okp(z, i) { give back }
+    pilot bc_iup = back_compat and did_iup_x and did_iup_y
+    pilot xs = zx(z)
+    pilot ys = zy(z)
+    if f_axis == AX_X {
+        if not back_compat { xs[i] = xs[i] + distance }
+        touch(z, i, AX_X)
+    } else if f_axis == AX_Y {
+        if not bc_iup { ys[i] = ys[i] + distance }
+        touch(z, i, AX_Y)
+    } else {
+        if fv_x != 0 {
+            if not back_compat { xs[i] = xs[i] + fx_mul_div(distance, fv_x, fdotp) }
+            touch(z, i, AX_X)
+        }
+        if fv_y != 0 {
+            if not bc_iup { ys[i] = ys[i] + fx_mul_div(distance, fv_y, fdotp) }
+            touch(z, i, AX_Y)
+        }
+    }
+}
+
+task move_zp2_point(i: int, dx: int, dy: int, do_touch: bool) -> void {
+    if not okp(zp2, i) { give back }
+    pilot bc_iup = back_compat and did_iup_x and did_iup_y
+    pilot xs = zx(zp2)
+    pilot ys = zy(zp2)
+    if fv_x != 0 {
+        if not back_compat { xs[i] = xs[i] + dx }
+        if do_touch { touch(zp2, i, AX_X) }
+    }
+    if fv_y != 0 {
+        if not bc_iup { ys[i] = ys[i] + dy }
+        if do_touch { touch(zp2, i, AX_Y) }
+    }
+}
+
+-- point_displacement results.
+pilot mut pd_zone = 0
+pilot mut pd_point = 0
+pilot mut pd_dx = 0
+pilot mut pd_dy = 0
+
+task point_displacement(opcode: int) -> bool {
+    if (opcode & 1) != 0 {
+        pd_zone = zp0
+        pd_point = rp1
+    } else {
+        pd_zone = zp1
+        pd_point = rp2
+    }
+    if not okp(pd_zone, pd_point) { give back false }
+    pilot d = project(zx(pd_zone)[pd_point], zy(pd_zone)[pd_point], zox(pd_zone)[pd_point], zoy(pd_zone)[pd_point])
+    pd_dx = fx_mul_div(d, fv_x, fdotp)
+    pd_dy = fx_mul_div(d, fv_y, fdotp)
+    give back true
+}
+
+-- ---------------------------------------------------------------------------------------
+-- IUP (Zone::iup on the glyph zone).
+
+task iup(axis: int) -> void {
+    pilot mut point = 0
+    pilot n = tz_x.length()
+    for each c in 0..tz_ends.length() {
+        if th_err { give back }
+        pilot mut end_point = tz_ends[c]
+        pilot first_point = point
+        if end_point >= n { end_point = n - 1 }
+        while point <= end_point and not is_touched(1, point, axis) {
+            point = point + 1
+        }
+        if point <= end_point {
+            pilot first_touched = point
+            pilot mut cur_touched = point
+            point = point + 1
+            while point <= end_point {
+                if is_touched(1, point, axis) {
+                    iup_interpolate(axis, cur_touched + 1, point - 1, cur_touched, point)
+                    cur_touched = point
+                }
+                point = point + 1
+            }
+            if cur_touched == first_touched {
+                iup_shift(axis, first_point, end_point, cur_touched)
+            } else {
+                iup_interpolate(axis, cur_touched + 1, end_point, cur_touched, first_touched)
+                if first_touched > 0 {
+                    iup_interpolate(axis, first_point, first_touched - 1, cur_touched, first_touched)
+                }
+            }
+        }
+    }
+}
+
+task iup_shift(axis: int, p1: int, p2: int, p: int) -> void {
+    if p1 > p2 or p1 > p or p > p2 { give back }
+    pilot mut cur = tz_y
+    pilot mut org = tz_oy
+    if axis == AX_X {
+        cur = tz_x
+        org = tz_ox
+    }
+    pilot delta = cur[p] - org[p]
+    if delta == 0 { give back }
+    for each i in p1..(p2 + 1) {
+        if i != p { cur[i] = cur[i] + delta }
+    }
+}
+
+task iup_interpolate(axis: int, p1: int, p2: int, r1: int, r2: int) -> void {
+    if p1 > p2 { give back }
+    pilot max_points = tz_x.length()
+    if r1 >= max_points or r2 >= max_points { give back }
+    if p2 >= max_points {
+        th_err = true
+        give back
+    }
+    pilot mut cur = tz_y
+    pilot mut org = tz_oy
+    pilot mut uns = tz_uy
+    if axis == AX_X {
+        cur = tz_x
+        org = tz_ox
+        uns = tz_ux
+    }
+    pilot mut ref1 = r1
+    pilot mut ref2 = r2
+    pilot mut orus1 = ux_or(uns, ref1)
+    pilot mut orus2 = ux_or(uns, ref2)
+    if orus1 > orus2 {
+        pilot t = orus1
+        orus1 = orus2
+        orus2 = t
+        pilot tr = ref1
+        ref1 = ref2
+        ref2 = tr
+    }
+    pilot org1 = org[ref1]
+    pilot org2 = org[ref2]
+    pilot cur1 = cur[ref1]
+    pilot cur2 = cur[ref2]
+    pilot delta1 = cur1 - org1
+    pilot delta2 = cur2 - org2
+    if cur1 == cur2 or orus1 == orus2 {
+        for each i in p1..(p2 + 1) {
+            pilot a = org[i]
+            if a <= org1 {
+                cur[i] = a + delta1
+            } else if a >= org2 {
+                cur[i] = a + delta2
+            } else {
+                cur[i] = cur1
+            }
+        }
+    } else {
+        pilot scale = fx_div(cur2 - cur1, orus2 - orus1)
+        for each i in p1..(p2 + 1) {
+            pilot a = org[i]
+            if a <= org1 {
+                cur[i] = a + delta1
+            } else if a >= org2 {
+                cur[i] = a + delta2
+            } else {
+                cur[i] = cur1 + fx_mul(ux_or(uns, i) - orus1, scale)
+            }
+        }
+    }
+}
+
+task ux_or(uns: List<int>, i: int) -> int {
+    if i < uns.length() { give back uns[i] }
+    give back 0
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Value stack.
+
+task pop() -> int {
+    if st_len > 0 {
+        st_len = st_len - 1
+        give back st[st_len]
+    }
+    give back 0
+}
+
+task push(v: int) -> void {
+    if st_len >= st_cap {
+        th_err = true
+        give back
+    }
+    st[st_len] = w32(v)
+    st_len = st_len + 1
+}
+
+task popi() -> int {
+    give back as_index(pop())
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Programs, decoding, definitions.
+
+task code_len(prog: int) -> int {
+    if prog == PG_FONT { give back th_font_n }
+    if prog == PG_CV { give back th_cv_n }
+    give back th_glyph.length()
+}
+
+task code_at(prog: int, pc: int) -> int {
+    if prog == PG_FONT { give back hf_bytes[th_font_at + pc] }
+    if prog == PG_CV { give back hf_bytes[th_cv_at + pc] }
+    give back th_glyph[pc]
+}
+
+-- Length of the instruction at pc (opcode op), -1 if it runs past the end.
+task op_len(op: int, pc: int) -> int {
+    pilot n = code_len(th_prog)
+    pilot mut len = 1
+    if op == 64 or op == 65 {
+        if pc + 1 >= n { give back -1 }
+        pilot count = code_at(th_prog, pc + 1)
+        if op == 64 { len = count + 2 } else { len = 2 * count + 2 }
+    } else if op >= 176 and op <= 183 {
+        len = op - 174
+    } else if op >= 184 and op <= 191 {
+        len = 2 * (op - 183) + 1
+    }
+    if pc + len > n { give back -1 }
+    give back len
+}
+
+-- The opcode at th_pc and the decoder moved past it; -1 = end of code, -2 = truncated.
+pilot mut dec_pc = 0
+
+task decode() -> int {
+    if th_pc >= code_len(th_prog) { give back -1 }
+    pilot op = code_at(th_prog, th_pc)
+    pilot len = op_len(op, th_pc)
+    if len < 0 { give back -2 }
+    dec_pc = th_pc
+    th_pc = th_pc + len
+    give back op
+}
+
+-- Decodes the next opcode for IF/ELSE/FDEF skipping; fails the program at the end.
+task next_opcode() -> int {
+    pilot op = decode()
+    if op < 0 {
+        th_err = true
+        give back -1
+    }
+    give back op
+}
+
+task defs_reset() -> void {
+    for each i in 0..fd_key.length() {
+        fd_on[i] = false
+        fd_key[i] = 0
+        fd_prog[i] = 0
+        fd_start[i] = 0
+        fd_end[i] = 0
+    }
+    for each i in 0..id_key.length() {
+        id_on[i] = false
+        id_key[i] = 0
+        id_prog[i] = 0
+        id_start[i] = 0
+        id_end[i] = 0
+    }
+}
+
+-- DefinitionMap::allocate: the slot for key, -1 when full.
+task def_allocate(on: List<bool>, keys: List<int>, key: int) -> int {
+    if key >= 0 and key < keys.length() and (not on[key] or keys[key] == key) {
+        give back key
+    }
+    pilot mut last_inactive = -1
+    pilot mut i = keys.length() - 1
+    while i >= 0 {
+        if on[i] {
+            if keys[i] == key {
+                give back i
+            }
+        } else if last_inactive < 0 {
+            last_inactive = i
+        }
+        i = i - 1
+    }
+    give back last_inactive
+}
+
+task def_get(on: List<bool>, keys: List<int>, key: int) -> int {
+    if key >= 0 and key < keys.length() and on[key] and keys[key] == key { give back key }
+    pilot mut i = keys.length() - 1
+    while i >= 0 {
+        if on[i] and keys[i] == key { give back i }
+        i = i - 1
+    }
+    give back -1
+}
+
+task enter(dprog: int, dstart: int, count: int) -> void {
+    if cs_len >= MAX_CALL_DEPTH {
+        th_err = true
+        give back
+    }
+    cs_caller[cs_len] = th_prog
+    cs_ret[cs_len] = th_pc
+    cs_count[cs_len] = count
+    cs_dprog[cs_len] = dprog
+    cs_dstart[cs_len] = dstart
+    cs_len = cs_len + 1
+    th_prog = dprog
+    th_pc = dstart
+}
+
+task leave() -> void {
+    if cs_len == 0 {
+        th_err = true
+        give back
+    }
+    pilot top = cs_len - 1
+    if cs_count[top] > 1 {
+        cs_count[top] = cs_count[top] - 1
+        th_pc = cs_dstart[top]
+    } else {
+        cs_len = top
+        th_prog = cs_caller[top]
+        th_pc = cs_ret[top]
+    }
+}
+
+task do_def(is_function: bool, key: int) -> void {
+    if th_initial == PG_GLYPH {
+        th_err = true
+        give back
+    }
+    pilot mut slot = -1
+    if is_function { slot = def_allocate(fd_on, fd_key, key) } else { slot = def_allocate(id_on, id_key, key) }
+    if slot < 0 {
+        th_err = true
+        give back
+    }
+    -- The slot becomes an empty definition of the font program first.
+    pilot start = th_pc
+    set_def(is_function, slot, PG_FONT, 0, 0, key)
+    while true {
+        pilot op = decode()
+        if op == -1 or op == -2 {
+            th_err = true
+            give back
+        }
+        if op == 44 or op == 137 {
+            th_err = true
+            give back
+        }
+        if op == 45 {
+            set_def(is_function, slot, th_prog, start, dec_pc + 1, key)
+            give back
+        }
+    }
+}
+
+task set_def(is_function: bool, slot: int, prog: int, start: int, end: int, key: int) -> void {
+    if is_function {
+        fd_prog[slot] = prog
+        fd_start[slot] = start
+        fd_end[slot] = end
+        fd_key[slot] = key
+        fd_on[slot] = true
+    } else {
+        id_prog[slot] = prog
+        id_start[slot] = start
+        id_end[slot] = end
+        id_key[slot] = key
+        id_on[slot] = true
+    }
+}
+
+task do_call(is_function: bool, count: int, key: int) -> void {
+    if count == 0 { give back }
+    if is_function {
+        pilot d = def_get(fd_on, fd_key, key)
+        if d < 0 {
+            th_err = true
+            give back
+        }
+        enter(fd_prog[d], fd_start[d], count)
+    } else {
+        pilot d = def_get(id_on, id_key, key)
+        if d < 0 {
+            th_err = true
+            give back
+        }
+        enter(id_prog[d], id_start[d], count)
+    }
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Running programs.
+
+task gs_reset() -> void {
+    pv_x = 16384
+    pv_y = 0
+    dv_x = 16384
+    dv_y = 0
+    fv_x = 16384
+    fv_y = 0
+    fdotp = 16384
+    rs_mode = RM_GRID
+    rs_threshold = 0
+    rs_phase = 0
+    rs_period = 64
+    rp0 = 0
+    rp1 = 0
+    rp2 = 0
+    loop_counter = 1
+    zp0 = 1
+    zp1 = 1
+    zp2 = 1
+    back_compat = true
+    did_iup_x = false
+    did_iup_y = false
+    update_projection_state()
+}
+
+task reset_retained() -> void {
+    auto_flip = true
+    cvci = 68
+    delta_base = 9
+    delta_shift = 3
+    instruct = 0
+    min_dist = 64
+    scan_control = false
+    scan_type = 0
+    swci = 0
+    sw = 0
+}
+
+task run_program(prog: int) -> void {
+    th_initial = prog
+    th_prog = prog
+    th_pc = 0
+    cs_len = 0
+    gs_reset()
+    lb_jumps = 0
+    lb_calls = 0
+    if prog == PG_FONT {
+        defs_reset()
+    } else if prog == PG_CV {
+        back_compat = false
+    } else {
+        if (instruct & 2) != 0 { reset_retained() }
+        -- preserve_linear_metrics: always backward compatible.
+        back_compat = true
+    }
+    pilot mut count = 0
+    while not th_err {
+        pilot op = decode()
+        if op == -1 { give back }
+        if op == -2 {
+            th_err = true
+            give back
+        }
+        dispatch(op)
+        count = count + 1
+        if count > MAX_RUN_INSTRUCTIONS {
+            th_err = true
+            give back
+        }
+    }
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Configuring an instance (HintInstance::reconfigure).
+
+-- Runs fpgm and prep for face at 16.16 scale (26.6 per font unit) and whole ppem.
+task th_configure(face: int, scale: int, ppem: int) -> void {
+    th_load()
+    if in_face == face and in_scale == scale and in_ppem == ppem { give back }
+    in_face = face
+    in_scale = scale
+    in_ppem = ppem
+    th_font_at = hf_fpgm_at[face]
+    th_font_n = hf_fpgm_n[face]
+    th_cv_at = hf_prep_at[face]
+    th_cv_n = hf_prep_n[face]
+    -- Definitions.
+    fd_prog.clear()
+    fd_start.clear()
+    fd_end.clear()
+    fd_key.clear()
+    fd_on.clear()
+    for each i in 0..hf_fdefs[face] {
+        fd_prog.push(0)
+        fd_start.push(0)
+        fd_end.push(0)
+        fd_key.push(0)
+        fd_on.push(false)
+    }
+    id_prog.clear()
+    id_start.clear()
+    id_end.clear()
+    id_key.clear()
+    id_on.clear()
+    for each i in 0..hf_idefs[face] {
+        id_prog.push(0)
+        id_start.push(0)
+        id_end.push(0)
+        id_key.push(0)
+        id_on.push(false)
+    }
+    -- CVT in 26.6, scaled.
+    cvt.clear()
+    pilot s = scale >> 6
+    for each i in 0..hf_cvt_n[face] {
+        cvt.push(fx_mul(hf_cvt[hf_cvt_at[face] + i] * 64, s))
+    }
+    stor.clear()
+    for each i in 0..hf_storage[face] { stor.push(0) }
+    -- Twilight zone (+ 4 like FreeType).
+    tw_x.clear()
+    tw_y.clear()
+    tw_ox.clear()
+    tw_oy.clear()
+    tw_on.clear()
+    tw_t.clear()
+    tw_ends.clear()
+    pilot ntw = hf_twilight[face] + 4
+    for each i in 0..ntw {
+        tw_x.push(0)
+        tw_y.push(0)
+        tw_ox.push(0)
+        tw_oy.push(0)
+        tw_on.push(0)
+        tw_t.push(0)
+    }
+    tw_ends.push(ntw)
+    -- The glyph zone is empty while fpgm and prep run.
+    tz_clear()
+    -- Value stack (+ 32 like FreeType).
+    st_cap = hf_stack[face] + 32
+    st.clear()
+    for each i in 0..st_cap { st.push(0) }
+    st_len = 0
+    cs_caller.clear()
+    cs_ret.clear()
+    cs_count.clear()
+    cs_dprog.clear()
+    cs_dstart.clear()
+    for each i in 0..MAX_CALL_DEPTH {
+        cs_caller.push(0)
+        cs_ret.push(0)
+        cs_count.push(0)
+        cs_dprog.push(0)
+        cs_dstart.push(0)
+    }
+    reset_retained()
+    gs_scale = scale
+    gs_ppem = ppem
+    is_composite = false
+    th_glyph.clear()
+    lb_limit = 300 + 22 * hf_cvt_n[face]
+    th_err = false
+    run_program(PG_FONT)
+    if not th_err {
+        run_program(PG_CV)
+    }
+    in_ok = not th_err
+    th_err = false
+    -- Keep what prep left: cvt, storage, twilight, retained state.
+    in_cvt.clear()
+    for each v in cvt { in_cvt.push(v) }
+    in_storage.clear()
+    for each v in stor { in_storage.push(v) }
+    in_tw_x.clear()
+    in_tw_y.clear()
+    in_tw_ox.clear()
+    in_tw_oy.clear()
+    in_tw_on.clear()
+    in_tw_t.clear()
+    for each i in 0..tw_x.length() {
+        in_tw_x.push(tw_x[i])
+        in_tw_y.push(tw_y[i])
+        in_tw_ox.push(tw_ox[i])
+        in_tw_oy.push(tw_oy[i])
+        in_tw_on.push(tw_on[i])
+        in_tw_t.push(tw_t[i])
+    }
+    in_auto_flip = auto_flip
+    in_cvci = cvci
+    in_delta_base = delta_base
+    in_delta_shift = delta_shift
+    in_instruct = instruct
+    in_min_dist = min_dist
+    in_scan_control = scan_control
+    in_scan_type = scan_type
+    in_swci = swci
+    in_sw = sw
+}
+
+-- Whether the configured instance hints (prep did not fail or turn hinting off).
+task th_enabled() -> bool {
+    give back in_ok and (in_instruct & 1) == 0
+}
+
+task tz_clear() -> void {
+    tz_x.clear()
+    tz_y.clear()
+    tz_ox.clear()
+    tz_oy.clear()
+    tz_ux.clear()
+    tz_uy.clear()
+    tz_on.clear()
+    tz_t.clear()
+    tz_ends.clear()
+}
+
+-- Runs a glyph program (bytes in th_glyph) on the glyph zone in tz_* (points with the four
+-- phantom points last, tz_ends = contour ends); the hinted points are left in tz_x/tz_y
+-- and tz_on. composite: the zone is a composite's (its unscaled points are scaled points).
+task th_hint(composite: bool) -> void {
+    -- Fresh copies of what prep left.
+    for each i in 0..tw_x.length() {
+        tw_x[i] = in_tw_x[i]
+        tw_y[i] = in_tw_y[i]
+        tw_ox[i] = in_tw_ox[i]
+        tw_oy[i] = in_tw_oy[i]
+        tw_on[i] = in_tw_on[i]
+        tw_t[i] = in_tw_t[i]
+    }
+    for each i in 0..cvt.length() { cvt[i] = in_cvt[i] }
+    for each i in 0..stor.length() { stor[i] = in_storage[i] }
+    auto_flip = in_auto_flip
+    cvci = in_cvci
+    delta_base = in_delta_base
+    delta_shift = in_delta_shift
+    instruct = in_instruct
+    min_dist = in_min_dist
+    scan_control = in_scan_control
+    scan_type = in_scan_type
+    swci = in_swci
+    sw = in_sw
+    gs_scale = in_scale
+    gs_ppem = in_ppem
+    is_composite = composite
+    st_len = 0
+    th_err = false
+    pilot n = tz_x.length()
+    if n > 0 {
+        lb_limit = imax(n * 10, 50) + imax(cvt.length() / 10, 50)
+    } else {
+        lb_limit = 300 + 22 * cvt.length()
+    }
+    run_program(PG_GLYPH)
+    th_err = false
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Dispatch.
+
+task dispatch(op: int) -> void {
+    if op <= 5 {
+        op_svtca(op)
+        give back
+    }
+    if op <= 9 {
+        op_svtl(op)
+        give back
+    }
+    if op == 10 or op == 11 {
+        op_sfs(op)
+        give back
+    }
+    if op == 12 {
+        push(pv_x)
+        push(pv_y)
+        give back
+    }
+    if op == 13 {
+        push(fv_x)
+        push(fv_y)
+        give back
+    }
+    if op == 14 {
+        fv_x = pv_x
+        fv_y = pv_y
+        update_projection_state()
+        give back
+    }
+    if op == 15 {
+        op_isect()
+        give back
+    }
+    if op == 16 {
+        rp0 = popi()
+        give back
+    }
+    if op == 17 {
+        rp1 = popi()
+        give back
+    }
+    if op == 18 {
+        rp2 = popi()
+        give back
+    }
+    if op >= 19 and op <= 22 {
+        op_szp(op)
+        give back
+    }
+    if op == 23 {
+        pilot n = pop()
+        if n < 0 {
+            th_err = true
+            give back
+        }
+        loop_counter = imin(n, 65535)
+        give back
+    }
+    if op == 24 {
+        rs_mode = RM_GRID
+        give back
+    }
+    if op == 25 {
+        rs_mode = RM_HALF
+        give back
+    }
+    if op == 26 {
+        min_dist = pop()
+        give back
+    }
+    if op == 27 {
+        op_else()
+        give back
+    }
+    if op == 28 {
+        do_jump(true)
+        give back
+    }
+    if op == 29 {
+        cvci = pop()
+        give back
+    }
+    if op == 30 {
+        swci = pop()
+        give back
+    }
+    if op == 31 {
+        sw = fx_mul(pop(), gs_scale)
+        give back
+    }
+    if op == 32 {
+        if st_len > 0 { push(st[st_len - 1]) } else { push(0) }
+        give back
+    }
+    if op == 33 {
+        pop()
+        give back
+    }
+    if op == 34 {
+        st_len = 0
+        give back
+    }
+    if op == 35 {
+        pilot a = pop()
+        pilot b = pop()
+        push(a)
+        push(b)
+        give back
+    }
+    if op == 36 {
+        push(st_len)
+        give back
+    }
+    if op == 37 {
+        op_cindex()
+        give back
+    }
+    if op == 38 {
+        op_mindex()
+        give back
+    }
+    if op == 39 {
+        op_alignpts()
+        give back
+    }
+    if op == 41 {
+        op_utp()
+        give back
+    }
+    if op == 42 {
+        op_loopcall()
+        give back
+    }
+    if op == 43 {
+        do_call(true, 1, pop())
+        give back
+    }
+    if op == 44 {
+        do_def(true, pop())
+        give back
+    }
+    if op == 45 {
+        leave()
+        give back
+    }
+    if op == 46 or op == 47 {
+        op_mdap(op)
+        give back
+    }
+    if op == 48 or op == 49 {
+        op_iup(op)
+        give back
+    }
+    if op == 50 or op == 51 {
+        op_shp(op)
+        give back
+    }
+    if op == 52 or op == 53 {
+        op_shc(op)
+        give back
+    }
+    if op == 54 or op == 55 {
+        op_shz(op)
+        give back
+    }
+    if op == 56 {
+        op_shpix()
+        give back
+    }
+    if op == 57 {
+        op_ip()
+        give back
+    }
+    if op == 58 or op == 59 {
+        op_msirp(op)
+        give back
+    }
+    if op == 60 {
+        op_alignrp()
+        give back
+    }
+    if op == 61 {
+        rs_mode = RM_DOUBLE
+        give back
+    }
+    if op == 62 or op == 63 {
+        op_miap(op)
+        give back
+    }
+    if op == 64 or op == 65 or (op >= 176 and op <= 191) {
+        op_push(op)
+        give back
+    }
+    if op == 66 {
+        pilot value = pop()
+        pilot at = popi()
+        if at < stor.length() { stor[at] = value }
+        give back
+    }
+    if op == 67 {
+        pilot at = popi()
+        if at < stor.length() { push(stor[at]) } else { push(0) }
+        give back
+    }
+    if op == 68 {
+        pilot value = pop()
+        pilot at = popi()
+        if at < cvt.length() { cvt[at] = value }
+        give back
+    }
+    if op == 69 {
+        pilot at = popi()
+        if at < cvt.length() { push(cvt[at]) } else { push(0) }
+        give back
+    }
+    if op == 70 or op == 71 {
+        op_gc(op)
+        give back
+    }
+    if op == 72 {
+        op_scfs()
+        give back
+    }
+    if op == 73 or op == 74 {
+        op_md(op)
+        give back
+    }
+    if op == 75 {
+        push(gs_ppem)
+        give back
+    }
+    if op == 76 {
+        push(gs_ppem * 64)
+        give back
+    }
+    if op == 77 {
+        auto_flip = true
+        give back
+    }
+    if op == 78 {
+        auto_flip = false
+        give back
+    }
+    if op == 79 {
+        pop()
+        give back
+    }
+    if op >= 80 and op <= 85 {
+        op_compare(op)
+        give back
+    }
+    if op == 86 or op == 87 {
+        pilot v = round_dist(pop()) & 127
+        if op == 86 {
+            if v == 64 { push(1) } else { push(0) }
+        } else {
+            if v == 0 { push(1) } else { push(0) }
+        }
+        give back
+    }
+    if op == 88 {
+        op_if()
+        give back
+    }
+    if op == 89 { give back }
+    if op == 90 or op == 91 {
+        pilot b = pop()
+        pilot a = pop()
+        if op == 90 {
+            if a != 0 and b != 0 { push(1) } else { push(0) }
+        } else {
+            if a != 0 or b != 0 { push(1) } else { push(0) }
+        }
+        give back
+    }
+    if op == 92 {
+        if pop() == 0 { push(1) } else { push(0) }
+        give back
+    }
+    if op == 93 or op == 113 or op == 114 {
+        op_deltap(op)
+        give back
+    }
+    if op == 94 {
+        delta_base = pop() & 65535
+        give back
+    }
+    if op == 95 {
+        pilot n = pop()
+        if n < 0 or n > 6 {
+            th_err = true
+            give back
+        }
+        delta_shift = n
+        give back
+    }
+    if op >= 96 and op <= 103 {
+        op_arith(op)
+        give back
+    }
+    if op >= 104 and op <= 107 {
+        push(round_dist(pop()))
+        give back
+    }
+    if op >= 108 and op <= 111 { give back }
+    if op == 112 {
+        pilot value = pop()
+        pilot at = popi()
+        if at < cvt.length() { cvt[at] = fx_mul(value, gs_scale) }
+        give back
+    }
+    if op >= 115 and op <= 117 {
+        op_deltac(op)
+        give back
+    }
+    if op == 118 or op == 119 {
+        op_sround(op)
+        give back
+    }
+    if op == 120 {
+        pilot e = pop()
+        do_jump(e != 0)
+        give back
+    }
+    if op == 121 {
+        pilot e = pop()
+        do_jump(e == 0)
+        give back
+    }
+    if op == 122 {
+        rs_mode = RM_OFF
+        give back
+    }
+    if op == 124 {
+        rs_mode = RM_UP
+        give back
+    }
+    if op == 125 {
+        rs_mode = RM_DOWN
+        give back
+    }
+    if op == 126 {
+        pop()
+        give back
+    }
+    if op == 127 { give back }
+    if op == 128 {
+        op_flippt()
+        give back
+    }
+    if op == 129 or op == 130 {
+        op_fliprg(op == 129)
+        give back
+    }
+    if op == 133 {
+        op_scanctrl()
+        give back
+    }
+    if op == 134 or op == 135 {
+        op_sdpvtl(op)
+        give back
+    }
+    if op == 136 {
+        op_getinfo()
+        give back
+    }
+    if op == 137 {
+        do_def(false, pop())
+        give back
+    }
+    if op == 138 {
+        pilot a = pop()
+        pilot b = pop()
+        pilot c = pop()
+        push(b)
+        push(a)
+        push(c)
+        give back
+    }
+    if op == 139 or op == 140 {
+        pilot b = pop()
+        pilot a = pop()
+        if op == 139 { push(imax(a, b)) } else { push(imin(a, b)) }
+        give back
+    }
+    if op == 141 {
+        scan_type = pop() & 65535
+        give back
+    }
+    if op == 142 {
+        op_instctrl()
+        give back
+    }
+    if op >= 192 and op <= 223 {
+        op_mdrp(op)
+        give back
+    }
+    if op >= 224 {
+        op_mirp(op)
+        give back
+    }
+    -- Unknown opcodes (and GETVARIATION / GETDATA without variations) call an IDEF.
+    do_call(false, 1, op)
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Graphics state instructions.
+
+task op_svtca(op: int) -> void {
+    pilot x = (op & 1) << 14
+    pilot y = x ^ 16384
+    if op < 4 {
+        pv_x = x
+        pv_y = y
+        dv_x = x
+        dv_y = y
+    }
+    if (op & 2) == 0 {
+        fv_x = x
+        fv_y = y
+    }
+    update_projection_state()
+}
+
+-- line_vector into nv_x / nv_y.
+task line_vector(x1: int, y1: int, x2: int, y2: int, parallel: bool) -> void {
+    pilot mut a = x1 - x2
+    pilot mut b = y1 - y2
+    if a == 0 and b == 0 {
+        a = 16384
+    } else if not parallel {
+        pilot c = b
+        b = a
+        a = 0 - c
+    }
+    normalize14(a, b)
+}
+
+task op_svtl(op: int) -> void {
+    pilot index1 = popi()
+    pilot index2 = popi()
+    pilot parallel = (op & 1) == 0
+    if not okp(zp1, index2) or not okp(zp2, index1) { give back }
+    line_vector(zx(zp1)[index2], zy(zp1)[index2], zx(zp2)[index1], zy(zp2)[index1], parallel)
+    if op < 8 {
+        pv_x = nv_x
+        pv_y = nv_y
+        dv_x = nv_x
+        dv_y = nv_y
+    } else {
+        fv_x = nv_x
+        fv_y = nv_y
+    }
+    update_projection_state()
+}
+
+task op_sdpvtl(op: int) -> void {
+    pilot index1 = popi()
+    pilot index2 = popi()
+    pilot parallel = (op & 1) == 0
+    if not okp(zp1, index2) or not okp(zp2, index1) { give back }
+    line_vector(zox(zp1)[index2], zoy(zp1)[index2], zox(zp2)[index1], zoy(zp2)[index1], parallel)
+    dv_x = nv_x
+    dv_y = nv_y
+    line_vector(zx(zp1)[index2], zy(zp1)[index2], zx(zp2)[index1], zy(zp2)[index1], parallel)
+    pv_x = nv_x
+    pv_y = nv_y
+    update_projection_state()
+}
+
+-- SPVFS (10) and SFVFS (11).
+task op_sfs(op: int) -> void {
+    pilot y = i16(pop())
+    pilot x = i16(pop())
+    if x == 0 and y == 0 {
+        if op == 10 {
+            nv_x = pv_x
+            nv_y = pv_y
+        } else {
+            nv_x = fv_x
+            nv_y = fv_y
+        }
+    } else {
+        normalize14(x, y)
+    }
+    if op == 10 {
+        pv_x = nv_x
+        pv_y = nv_y
+        dv_x = nv_x
+        dv_y = nv_y
+    } else {
+        fv_x = nv_x
+        fv_y = nv_y
+    }
+    update_projection_state()
+}
+
+task i16(v: int) -> int {
+    pilot m = v & 65535
+    if m >= 32768 { give back m - 65536 }
+    give back m
+}
+
+task op_szp(op: int) -> void {
+    pilot n = pop()
+    if n != 0 and n != 1 {
+        th_err = true
+        give back
+    }
+    if op == 19 { zp0 = n }
+    if op == 20 { zp1 = n }
+    if op == 21 { zp2 = n }
+    if op == 22 {
+        zp0 = n
+        zp1 = n
+        zp2 = n
+    }
+}
+
+task op_sround(op: int) -> void {
+    pilot n = pop()
+    pilot mut grid_period = 16384
+    if op == 119 { grid_period = 11585 }
+    pilot sel = n & 192
+    pilot mut period = grid_period
+    if sel == 0 { period = grid_period / 2 }
+    if sel == 128 { period = grid_period * 2 }
+    pilot ph = n & 48
+    pilot mut phase = 0
+    if ph == 16 { phase = period / 4 }
+    if ph == 32 { phase = period / 2 }
+    if ph == 48 { phase = period * 3 / 4 }
+    pilot mut threshold = 0
+    if (n & 15) == 0 {
+        threshold = period - 1
+    } else {
+        threshold = ((n & 15) - 4) * period / 8
+    }
+    rs_period = period >> 8
+    rs_phase = phase >> 8
+    rs_threshold = threshold >> 8
+    if op == 118 { rs_mode = RM_SUPER } else { rs_mode = RM_SUPER45 }
+}
+
+task op_instctrl() -> void {
+    pilot selector = u32(pop())
+    pilot value = u32(pop())
+    if selector < 1 or selector > 3 { give back }
+    pilot flag = 1 << (selector - 1)
+    if value != 0 and value != flag { give back }
+    -- preserve_linear_metrics: selector 3 is ignored.
+    if selector == 3 { give back }
+    if th_initial == PG_CV {
+        instruct = (instruct & (255 - flag)) | value
+    }
+}
+
+task op_scanctrl() -> void {
+    pilot n = pop()
+    pilot threshold = n & 255
+    if threshold == 255 {
+        scan_control = true
+    } else if threshold == 0 {
+        scan_control = false
+    } else {
+        if (n & 256) != 0 and gs_ppem <= threshold { scan_control = true }
+        if (n & 2048) != 0 and gs_ppem > threshold { scan_control = false }
+    }
+}
+
+task op_getinfo() -> void {
+    pilot selector = pop()
+    pilot mut res = 0
+    if (selector & 1) != 0 { res = 40 }
+    -- Smooth target: subpixel hinting, subpixel positioned, symmetric smoothing and
+    -- grayscale ClearType (Normal mode).
+    if (selector & 64) != 0 { res = res | 8192 }
+    if (selector & 1024) != 0 { res = res | 131072 }
+    if (selector & 2048) != 0 { res = res | 262144 }
+    if (selector & 4096) != 0 { res = res | 524288 }
+    push(res)
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Stack, arithmetic, logic, control flow.
+
+task op_cindex() -> void {
+    if st_len == 0 {
+        th_err = true
+        give back
+    }
+    pilot top = st_len - 1
+    pilot index = as_index(st[top])
+    if index > top {
+        th_err = true
+        give back
+    }
+    st[top] = st[top - index]
+}
+
+task op_mindex() -> void {
+    if st_len == 0 {
+        th_err = true
+        give back
+    }
+    pilot top = st_len - 1
+    pilot index = as_index(st[top])
+    if index > top or top == 0 {
+        th_err = true
+        give back
+    }
+    pilot e = top - index
+    pilot value = st[e]
+    for each i in e..(st_len - 1) { st[i] = st[i + 1] }
+    st[top - 1] = value
+    st_len = st_len - 1
+}
+
+task op_push(op: int) -> void {
+    pilot pc = dec_pc
+    pilot mut count = 0
+    pilot mut words = false
+    pilot mut at = pc + 1
+    if op == 64 or op == 65 {
+        count = code_at(th_prog, pc + 1)
+        words = op == 65
+        at = pc + 2
+    } else if op <= 183 {
+        count = op - 175
+    } else {
+        count = op - 183
+        words = true
+    }
+    if st_len + count > st_cap {
+        th_err = true
+        give back
+    }
+    for each k in 0..count {
+        if words {
+            pilot hi = code_at(th_prog, at + 2 * k)
+            pilot lo = code_at(th_prog, at + 2 * k + 1)
+            st[st_len] = i16(hi * 256 + lo)
+        } else {
+            st[st_len] = code_at(th_prog, at + k)
+        }
+        st_len = st_len + 1
+    }
+}
+
+task op_compare(op: int) -> void {
+    pilot b = pop()
+    pilot a = pop()
+    pilot mut r = false
+    if op == 80 { r = a < b }
+    if op == 81 { r = a <= b }
+    if op == 82 { r = a > b }
+    if op == 83 { r = a >= b }
+    if op == 84 { r = a == b }
+    if op == 85 { r = a != b }
+    if r { push(1) } else { push(0) }
+}
+
+task op_arith(op: int) -> void {
+    if op >= 100 {
+        pilot n = pop()
+        if op == 100 { push(w32(iabs(n))) }
+        if op == 101 { push(w32(0 - n)) }
+        if op == 102 { push(floor64(n)) }
+        if op == 103 { push(ceil64(n)) }
+        give back
+    }
+    pilot b = pop()
+    pilot a = pop()
+    if op == 96 { push(w32(a + b)) }
+    if op == 97 { push(w32(a - b)) }
+    if op == 98 {
+        if b == 0 {
+            th_err = true
+            give back
+        }
+        push(mul_div_no_round(a, 64, b))
+    }
+    if op == 99 { push(fx_mul_div(a, b, 64)) }
+}
+
+task op_if() -> void {
+    if pop() != 0 { give back }
+    pilot mut depth = 1
+    pilot mut out = false
+    while not out {
+        pilot op = next_opcode()
+        if th_err { give back }
+        if op == 88 { depth = depth + 1 }
+        if op == 27 { out = depth == 1 }
+        if op == 89 {
+            depth = depth - 1
+            out = depth == 0
+        }
+    }
+}
+
+task op_else() -> void {
+    pilot mut depth = 1
+    while depth != 0 {
+        pilot op = next_opcode()
+        if th_err { give back }
+        if op == 88 { depth = depth + 1 }
+        if op == 89 { depth = depth - 1 }
+    }
+}
+
+task do_jump(test: bool) -> void {
+    pilot offset = w32(pop() - 1)
+    if not test { give back }
+    if offset < 0 {
+        if offset == -1 {
+            th_err = true
+            give back
+        }
+        lb_jumps = lb_jumps + 1
+        if lb_jumps > lb_limit {
+            th_err = true
+            give back
+        }
+    }
+    th_pc = th_pc + offset
+    if th_pc < 0 { th_pc = BIG }
+}
+
+task op_loopcall() -> void {
+    pilot f = pop()
+    pilot count = pop()
+    if count <= 0 { give back }
+    lb_calls = lb_calls + count
+    if lb_calls > lb_limit {
+        th_err = true
+        give back
+    }
+    do_call(true, count, f)
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Measuring and moving.
+
+task op_gc(op: int) -> void {
+    pilot p = popi()
+    if not in_bounds(zp2, p) {
+        push(0)
+        give back
+    }
+    if not okp(zp2, p) { give back }
+    if (op & 1) != 0 {
+        push(dual_project(zox(zp2)[p], zoy(zp2)[p], 0, 0))
+    } else {
+        push(project(zx(zp2)[p], zy(zp2)[p], 0, 0))
+    }
+}
+
+task op_scfs() -> void {
+    pilot value = pop()
+    pilot p = popi()
+    if not okp(zp2, p) { give back }
+    pilot projection = project(zx(zp2)[p], zy(zp2)[p], 0, 0)
+    move_point(zp2, p, w32(value - projection))
+    if th_err { give back }
+    if zp2 == 0 {
+        tw_ox[p] = tw_x[p]
+        tw_oy[p] = tw_y[p]
+    }
+}
+
+task op_md(op: int) -> void {
+    pilot p1 = popi()
+    pilot p2 = popi()
+    if not in_bounds(zp0, p2) or not in_bounds(zp1, p1) {
+        push(0)
+        give back
+    }
+    pilot mut distance = 0
+    if (op & 1) != 0 {
+        distance = proj_cur(zp0, p2, zp1, p1)
+    } else if zp0 == 0 or zp1 == 0 {
+        distance = dual_org(zp0, p2, zp1, p1)
+    } else {
+        pilot d = dual_project(ux_at(zp0, p2), uy_at(zp0, p2), ux_at(zp1, p1), uy_at(zp1, p1))
+        distance = fx_mul(d, unscaled_to_pixels())
+    }
+    if th_err { give back }
+    push(distance)
+}
+
+task op_flippt() -> void {
+    pilot count = loop_counter
+    loop_counter = 1
+    if back_compat and did_iup_x and did_iup_y {
+        for each i in 0..count { pop() }
+        give back
+    }
+    for each i in 0..count {
+        pilot p = popi()
+        if not okp(1, p) { give back }
+        tz_on[p] = 1 - tz_on[p]
+    }
+}
+
+task op_fliprg(on: bool) -> void {
+    pilot high = popi()
+    pilot low = popi()
+    if back_compat and did_iup_x and did_iup_y { give back }
+    pilot end = high + 1
+    if low > end or end > tz_on.length() {
+        th_err = true
+        give back
+    }
+    for each i in low..end {
+        if on { tz_on[i] = 1 } else { tz_on[i] = 0 }
+    }
+}
+
+task op_shp(op: int) -> void {
+    if not point_displacement(op) { give back }
+    pilot count = loop_counter
+    loop_counter = 1
+    for each i in 0..count {
+        if th_err { give back }
+        pilot p = popi()
+        move_zp2_point(p, pd_dx, pd_dy, true)
+    }
+}
+
+task op_shc(op: int) -> void {
+    pilot contour = popi()
+    if contour >= zends(zp2).length() { give back }
+    if not point_displacement(op) { give back }
+    pilot mut start = 0
+    if contour != 0 { start = zends(zp2)[contour - 1] + 1 }
+    pilot mut end = 0
+    if zp2 == 0 { end = zlen(0) } else { end = zends(zp2)[contour] + 1 }
+    for each i in start..end {
+        if th_err { give back }
+        if pd_zone != zp2 or pd_point != i {
+            move_zp2_point(i, pd_dx, pd_dy, true)
+        }
+    }
+}
+
+task op_shz(op: int) -> void {
+    pilot e = pop()
+    if e != 0 and e != 1 {
+        th_err = true
+        give back
+    }
+    if not point_displacement(op) { give back }
+    pilot mut end = 0
+    if zp2 == 0 {
+        end = zlen(0)
+    } else if tz_ends.length() > 0 {
+        end = tz_ends[tz_ends.length() - 1] + 1
+    }
+    for each i in 0..end {
+        if th_err { give back }
+        if pd_zone != zp2 or i != pd_point {
+            move_zp2_point(i, pd_dx, pd_dy, false)
+        }
+    }
+}
+
+task op_shpix() -> void {
+    pilot in_twilight = zp0 == 0 or zp1 == 0 or zp2 == 0
+    pilot amount = pop()
+    pilot dx = mul14(amount, fv_x)
+    pilot dy = mul14(amount, fv_y)
+    pilot count = loop_counter
+    loop_counter = 1
+    pilot did_iup = did_iup_x and did_iup_y
+    for each i in 0..count {
+        if th_err { give back }
+        pilot p = popi()
+        if back_compat {
+            if in_twilight {
+                move_zp2_point(p, dx, dy, true)
+            } else if not did_iup {
+                if is_composite and fv_y != 0 {
+                    move_zp2_point(p, dx, dy, true)
+                } else if is_touched(zp2, p, AX_Y) {
+                    move_zp2_point(p, dx, dy, true)
+                }
+            }
+        } else {
+            move_zp2_point(p, dx, dy, true)
+        }
+    }
+}
+
+task op_msirp(op: int) -> void {
+    pilot distance = pop()
+    pilot p = popi()
+    if not in_bounds(zp1, p) or not in_bounds(zp0, rp0) { give back }
+    if zp1 == 0 {
+        if not okp(zp0, rp0) or not okp(zp1, p) { give back }
+        tw_x[p] = zox(zp0)[rp0]
+        tw_y[p] = zoy(zp0)[rp0]
+        move_original(zp1, p, distance)
+        tw_x[p] = tw_ox[p]
+        tw_y[p] = tw_oy[p]
+    }
+    pilot d = proj_cur(zp1, p, zp0, rp0)
+    if th_err { give back }
+    move_point(zp1, p, w32(distance - d))
+    if th_err { give back }
+    rp1 = rp0
+    rp2 = p
+    if (op & 1) != 0 { rp0 = p }
+}
+
+task op_mdap(op: int) -> void {
+    pilot p = popi()
+    if not in_bounds(zp0, p) {
+        rp0 = p
+        rp1 = p
+        give back
+    }
+    pilot mut distance = 0
+    if (op & 1) != 0 {
+        if not okp(zp0, p) { give back }
+        pilot cur = project(zx(zp0)[p], zy(zp0)[p], 0, 0)
+        distance = round_dist(cur) - cur
+    }
+    move_point(zp0, p, distance)
+    if th_err { give back }
+    rp0 = p
+    rp1 = p
+}
+
+task op_miap(op: int) -> void {
+    pilot entry = popi()
+    pilot p = popi()
+    if entry >= cvt.length() {
+        th_err = true
+        give back
+    }
+    pilot mut distance = cvt[entry]
+    if zp0 == 0 {
+        if not okp(0, p) { give back }
+        tw_ox[p] = mul14(distance, fv_x)
+        tw_oy[p] = mul14(distance, fv_y)
+        tw_x[p] = tw_ox[p]
+        tw_y[p] = tw_oy[p]
+    }
+    if not okp(zp0, p) { give back }
+    pilot original = project(zx(zp0)[p], zy(zp0)[p], 0, 0)
+    if (op & 1) != 0 {
+        pilot delta = iabs(w32(distance - original))
+        if delta > cvci { distance = original }
+        distance = round_dist(distance)
+    }
+    move_point(zp0, p, w32(distance - original))
+    if th_err { give back }
+    rp0 = p
+    rp1 = p
+}
+
+task op_mdrp(op: int) -> void {
+    pilot p = popi()
+    if not in_bounds(zp1, p) or not in_bounds(zp0, rp0) {
+        rp1 = rp0
+        rp2 = p
+        if (op & 16) != 0 { rp0 = p }
+        give back
+    }
+    pilot mut original = 0
+    if zp0 == 0 or zp1 == 0 {
+        original = dual_org(zp1, p, zp0, rp0)
+        if th_err { give back }
+    } else {
+        pilot d = dual_project(ux_at(zp1, p), uy_at(zp1, p), ux_at(zp0, rp0), uy_at(zp0, rp0))
+        original = fx_mul(d, unscaled_to_pixels())
+    }
+    if swci > 0 and original < sw + swci and original > sw - swci {
+        if original >= 0 { original = sw } else { original = 0 - sw }
+    }
+    pilot mut distance = original
+    if (op & 4) != 0 { distance = round_dist(original) }
+    if (op & 8) != 0 {
+        if original >= 0 {
+            if distance < min_dist { distance = min_dist }
+        } else if distance > 0 - min_dist {
+            distance = 0 - min_dist
+        }
+    }
+    pilot cur = proj_cur(zp1, p, zp0, rp0)
+    if th_err { give back }
+    move_point(zp1, p, w32(distance - cur))
+    if th_err { give back }
+    rp1 = rp0
+    rp2 = p
+    if (op & 16) != 0 { rp0 = p }
+}
+
+task op_mirp(op: int) -> void {
+    pilot n = as_index(pop() + 1)
+    pilot p = popi()
+    if not in_bounds(zp1, p) or not in_bounds(zp0, rp0) or n > cvt.length() {
+        rp1 = rp0
+        if (op & 16) != 0 { rp0 = p }
+        rp2 = p
+        give back
+    }
+    pilot mut cvt_distance = 0
+    if n != 0 { cvt_distance = cvt[n - 1] }
+    pilot mut delta = iabs(w32(cvt_distance - sw))
+    if delta < swci {
+        if cvt_distance >= 0 { cvt_distance = sw } else { cvt_distance = 0 - sw }
+    }
+    if zp1 == 0 {
+        if not okp(zp0, rp0) or not okp(0, p) { give back }
+        tw_ox[p] = zox(zp0)[rp0] + fx_mul(cvt_distance, fv_x)
+        tw_oy[p] = zoy(zp0)[rp0] + fx_mul(cvt_distance, fv_y)
+        tw_x[p] = tw_ox[p]
+        tw_y[p] = tw_oy[p]
+    }
+    pilot original = dual_org(zp1, p, zp0, rp0)
+    pilot current = proj_cur(zp1, p, zp0, rp0)
+    if th_err { give back }
+    if auto_flip and (original ^ cvt_distance) < 0 { cvt_distance = 0 - cvt_distance }
+    pilot mut distance = cvt_distance
+    if (op & 4) != 0 {
+        if zp0 == zp1 {
+            delta = iabs(w32(cvt_distance - original))
+            if delta > cvci { cvt_distance = original }
+        }
+        distance = round_dist(cvt_distance)
+    }
+    if (op & 8) != 0 {
+        if original >= 0 {
+            if distance < min_dist { distance = min_dist }
+        } else if distance > 0 - min_dist {
+            distance = 0 - min_dist
+        }
+    }
+    move_point(zp1, p, w32(distance - current))
+    if th_err { give back }
+    rp1 = rp0
+    if (op & 16) != 0 { rp0 = p }
+    rp2 = p
+}
+
+task op_alignrp() -> void {
+    pilot count = loop_counter
+    loop_counter = 1
+    for each i in 0..count {
+        if th_err { give back }
+        pilot p = popi()
+        pilot d = proj_cur(zp1, p, zp0, rp0)
+        if th_err { give back }
+        move_point(zp1, p, 0 - d)
+    }
+}
+
+task op_isect() -> void {
+    pilot b1 = popi()
+    pilot b0 = popi()
+    pilot a1 = popi()
+    pilot a0 = popi()
+    pilot p = popi()
+    if not okp(zp1, a0) or not okp(zp1, a1) or not okp(zp0, b0) or not okp(zp0, b1) { give back }
+    pilot pa0x = zx(zp1)[a0]
+    pilot pa0y = zy(zp1)[a0]
+    pilot pa1x = zx(zp1)[a1]
+    pilot pa1y = zy(zp1)[a1]
+    pilot pb0x = zx(zp0)[b0]
+    pilot pb0y = zy(zp0)[b0]
+    pilot pb1x = zx(zp0)[b1]
+    pilot pb1y = zy(zp0)[b1]
+    pilot dbx = pb1x - pb0x
+    pilot dby = pb1y - pb0y
+    pilot dax = pa1x - pa0x
+    pilot day = pa1y - pa0y
+    pilot dx = pb0x - pa0x
+    pilot dy = pb0y - pa0y
+    pilot discriminant = w32(fx_mul_div(dax, 0 - dby, 64) + fx_mul_div(day, dbx, 64))
+    pilot dotproduct = w32(fx_mul_div(dax, dbx, 64) + fx_mul_div(day, dby, 64))
+    if not okp(zp2, p) { give back }
+    if w32(iabs(discriminant) * 19) > iabs(dotproduct) {
+        pilot v = w32(fx_mul_div(dx, 0 - dby, 64) + fx_mul_div(dy, dbx, 64))
+        pilot x = fx_mul_div(v, dax, discriminant)
+        pilot y = fx_mul_div(v, day, discriminant)
+        pilot mut ax = zx(zp2)
+        pilot mut ay = zy(zp2)
+        ax[p] = pa0x + x
+        ay[p] = pa0y + y
+    } else {
+        pilot mut ax = zx(zp2)
+        pilot mut ay = zy(zp2)
+        ax[p] = (pa0x + pa1x + pb0x + pb1x) / 4
+        ay[p] = (pa0y + pa1y + pb0y + pb1y) / 4
+    }
+    touch(zp2, p, AX_BOTH)
+}
+
+task op_alignpts() -> void {
+    pilot p2 = popi()
+    pilot p1 = popi()
+    pilot d = proj_cur(zp0, p2, zp1, p1)
+    if th_err { give back }
+    pilot distance = d / 2
+    move_point(zp1, p1, distance)
+    if th_err { give back }
+    move_point(zp0, p2, 0 - distance)
+}
+
+task op_ip() -> void {
+    pilot count = loop_counter
+    loop_counter = 1
+    if not in_bounds(zp0, rp1) or not in_bounds(zp1, rp2) { give back }
+    pilot in_twilight = zp0 == 0 or zp1 == 0 or zp2 == 0
+    pilot mut base_x = 0
+    pilot mut base_y = 0
+    if in_twilight {
+        if not okp(zp0, rp1) { give back }
+        base_x = zox(zp0)[rp1]
+        base_y = zoy(zp0)[rp1]
+    } else {
+        base_x = ux_at(zp0, rp1)
+        base_y = uy_at(zp0, rp1)
+    }
+    if not okp(zp0, rp1) { give back }
+    pilot cur_base_x = zx(zp0)[rp1]
+    pilot cur_base_y = zy(zp0)[rp1]
+    pilot mut old_range = 0
+    if in_twilight {
+        if not okp(zp1, rp2) { give back }
+        old_range = dual_project(zox(zp1)[rp2], zoy(zp1)[rp2], base_x, base_y)
+    } else {
+        old_range = dual_project(ux_at(zp1, rp2), uy_at(zp1, rp2), base_x, base_y)
+    }
+    if not okp(zp1, rp2) { give back }
+    pilot cur_range = project(zx(zp1)[rp2], zy(zp1)[rp2], cur_base_x, cur_base_y)
+    for each i in 0..count {
+        if th_err { give back }
+        pilot point = popi()
+        if in_bounds(zp2, point) {
+            pilot mut original = 0
+            if in_twilight {
+                if not okp(zp2, point) { give back }
+                original = dual_project(zox(zp2)[point], zoy(zp2)[point], base_x, base_y)
+            } else {
+                original = dual_project(ux_at(zp2, point), uy_at(zp2, point), base_x, base_y)
+            }
+            if not okp(zp2, point) { give back }
+            pilot cur = project(zx(zp2)[point], zy(zp2)[point], cur_base_x, cur_base_y)
+            pilot mut new_distance = 0
+            if original != 0 {
+                if old_range != 0 {
+                    new_distance = fx_mul_div(original, cur_range, old_range)
+                } else {
+                    new_distance = original
+                }
+            }
+            move_point(zp2, point, w32(new_distance - cur))
+        }
+    }
+}
+
+task op_iup(op: int) -> void {
+    pilot mut axis = AX_Y
+    if (op & 1) != 0 { axis = AX_X }
+    pilot mut run = true
+    if back_compat {
+        if did_iup_x and did_iup_y { run = false }
+        if axis == AX_X { did_iup_x = true } else { did_iup_y = true }
+    }
+    if run { iup(axis) }
+}
+
+task op_utp() -> void {
+    pilot p = popi()
+    if fv_x != 0 and fv_y != 0 {
+        untouch(zp0, p, AX_BOTH)
+    } else if fv_x != 0 {
+        untouch(zp0, p, AX_X)
+    } else if fv_y != 0 {
+        untouch(zp0, p, AX_Y)
+    }
+}
+
+task op_deltap(op: int) -> void {
+    pilot point_count = zlen(zp0)
+    pilot mut n = pop()
+    if n < 0 { n = 0 }
+    n = imin(n, st_len / 2)
+    pilot mut bias = delta_base
+    if op == 113 { bias = bias + 16 }
+    if op == 114 { bias = bias + 32 }
+    pilot did_iup = did_iup_x and did_iup_y
+    for each k in 0..n {
+        if th_err { give back }
+        pilot p = popi()
+        pilot mut b = pop()
+        if p < point_count {
+            pilot c = ((u32(b) & 240) >> 4) + bias
+            if gs_ppem == c {
+                b = (b & 15) - 8
+                if b >= 0 { b = b + 1 }
+                b = b * (1 << (6 - delta_shift))
+                if back_compat {
+                    if not did_iup {
+                        if (is_composite and fv_y != 0) or is_touched(zp0, p, AX_Y) {
+                            move_point(zp0, p, b)
+                        }
+                    }
+                } else {
+                    move_point(zp0, p, b)
+                }
+            }
+        }
+    }
+}
+
+task op_deltac(op: int) -> void {
+    pilot mut n = pop()
+    if n < 0 { n = 0 }
+    n = imin(n, st_len / 2)
+    pilot mut bias = delta_base
+    if op == 116 { bias = bias + 16 }
+    if op == 117 { bias = bias + 32 }
+    for each k in 0..n {
+        if th_err { give back }
+        pilot at = popi()
+        pilot mut b = pop()
+        pilot c = ((u32(b) & 240) >> 4) + bias
+        if gs_ppem == c {
+            b = (b & 15) - 8
+            if b >= 0 { b = b + 1 }
+            b = b * (1 << (6 - delta_shift))
+            if at >= cvt.length() {
+                th_err = true
+                give back
+            }
+            cvt[at] = cvt[at] + b
+        }
+    }
+}
