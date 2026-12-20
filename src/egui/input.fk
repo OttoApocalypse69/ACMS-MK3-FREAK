@@ -38,6 +38,8 @@ pilot EV_CUT = 10
 pilot EV_PASTE = 11
 -- ViewportEvent::Close: the window was asked to close (its close button).
 pilot EV_CLOSE = 12
+-- RawInput.dropped_files: a file dropped onto the window (its path in the word).
+pilot EV_DROP = 13
 
 -- MouseWheelUnit.
 pilot WHEEL_POINT = 0
@@ -49,7 +51,7 @@ pilot WHEEL_PAGE = 2
 -- word (text events).
 --   EV_MOVED x y | EV_BUTTON x y button pressed(0/1) mods | EV_WHEEL unit dx dy mods
 --   EV_KEY key pressed mods | EV_TEXT (word) | EV_MODS mods | EV_FOCUS focused(0/1)
---   EV_COPY | EV_CUT | EV_PASTE (word: the clipboard's text) | EV_CLOSE
+--   EV_COPY | EV_CUT | EV_PASTE (word: the clipboard's text) | EV_CLOSE | EV_DROP (word: path)
 
 pilot mut rq_kind: List<int> = []
 pilot mut rq_a: List<num> = []
@@ -112,6 +114,11 @@ task raw_paste(text: word) -> void {
 -- The window's close button (ViewportEvent::Close).
 task raw_close() -> void {
     rq_push(EV_CLOSE, 0.0, 0.0, 0.0, 0.0, "")
+}
+
+-- A file dropped onto the window (RawInput.dropped_files).
+task raw_dropped_file(path: word) -> void {
+    rq_push(EV_DROP, 0.0, 0.0, 0.0, 0.0, path)
 }
 
 task raw_modifiers(mods: int) -> void {
@@ -776,8 +783,12 @@ task key_released(key: int) -> bool {
 
 -- InputState::begin_pass: everything queued with raw_* since the last pass. `dt` is the
 -- pass's stable_dt.
+-- InputState.raw.dropped_files of this pass: the paths of the files dropped onto the window.
+pilot mut in_dropped: List<word> = []
+
 task input_begin_pass(time: num, dt: num, viewport_h: num) -> void {
     ps_begin_pass(time)
+    in_dropped.clear()
     ke_key.clear()
     ke_pressed.clear()
     ke_repeat.clear()
@@ -811,6 +822,7 @@ task input_begin_pass(time: num, dt: num, viewport_h: num) -> void {
         }
         if kind == EV_MODS { is_mods = rq_a[i].to_int() }
         if kind == EV_TEXT { te_text.push(rq_text[i]) }
+        if kind == EV_DROP { in_dropped.push(rq_text[i]) }
         if kind == EV_FOCUS {
             is_focused = rq_a[i] > 0.5
             if not is_focused {
