@@ -1,0 +1,447 @@
+-- acms::flappy: Flappy Pencil, a hidden minigame (acms-app flappy.rs). The Konami code
+-- (↑ ↑ ↓ ↓ ← → ← → B A) opens it.
+--
+-- The game itself is plain arithmetic on a small world of game pixels (f32, as in Rust),
+-- stepped at a fixed rate so it plays the same at any frame rate; flappy_show draws it,
+-- enlarged by a whole number so it stays crisp. If a small sprite is open, the bird is that
+-- sprite. There is one game at a time, so it lives in module globals (fp_*): AppState's
+-- Option<Game> is fp_open, and flappy_best is AppState.flappy_best.
+use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fmin, ffloor, fclamp, c32}
+use self::emath::{ERect, rect, anchor_size, ALIGN_CENTER, width}
+use self::image::{Image, img_none, img_get, img_free}
+use self::compositor::{compose}
+use self::editor::{ed_document}
+use self::document::{doc_sprite, doc_active_frame}
+use self::sprite::{sprite_width, sprite_height}
+use self::ecolor::{color32_from_rgba_unmultiplied}
+use self::style::{FAM_PROPORTIONAL}
+use self::input::{KEY_ARROW_UP, KEY_ARROW_DOWN, KEY_ARROW_LEFT, KEY_ARROW_RIGHT, KEY_A, KEY_B, KEY_SPACE, key_pressed, ctx_request_repaint_after}
+use self::context::{in_stable_dt, screen_rect, id_word, SENSE_CLICK}
+use self::ui::{Ui, Painter, ui_allocate_exact_size, ae_rect, painter_with_clip, painter_rect_filled, painter_galley, galley_w, galley_h, ui_set_max_width, ui_horizontal_begin, ui_scope_end}
+use self::widgets::{ui_heading, ui_label, ui_separator, label, rich, wt_weak, layout_no_wrap}
+use self::popup::{modal_begin, modal_end, mo_should_close}
+use self::appstate::{AppState}
+
+-- The world, in game pixels.
+pilot FP_WIDTH = 144.0
+pilot FP_HEIGHT = 256.0
+-- The height of the ground strip at the bottom.
+pilot FP_GROUND = 24.0
+-- Downward pull, in game pixels per second per second.
+pilot FP_GRAVITY = 640.0
+-- The speed a flap gives, upwards.
+pilot FP_FLAP = 210.0
+-- Fastest fall.
+pilot FP_MAX_FALL = 300.0
+-- How fast the pipes come, in game pixels per second.
+pilot FP_SPEED = 52.0
+pilot FP_PIPE_WIDTH = 24.0
+-- The opening to fly through.
+pilot FP_GAP = 62.0
+-- From one pipe to the next.
+pilot FP_SPACING = 86.0
+-- Where the bird flies, from the left.
+pilot FP_BIRD_X = 40.0
+-- The bird's hit box: a little smaller than it looks, to be fair.
+pilot FP_BIRD_SIZE = 12.0
+pilot FP_HIT_INSET = 2.0
+
+-- Phase.
+pilot PH_READY = 0
+pilot PH_PLAYING = 1
+pilot PH_OVER = 2
+
+-- Seconds per simulation step (1/120 as an f32).
+task fp_step_seconds() -> num {
+    give back f32r(1.0 / 120.0)
+}
+
+-- The keys of the Konami code, in order.
+task konami_keys() -> List<int> {
+    give back [KEY_ARROW_UP, KEY_ARROW_UP, KEY_ARROW_DOWN, KEY_ARROW_DOWN, KEY_ARROW_LEFT, KEY_ARROW_RIGHT, KEY_ARROW_LEFT, KEY_ARROW_RIGHT, KEY_B, KEY_A]
+}
+
+-- Konami: the last keys pressed, at most as many as the code is long.
+pilot mut kn_recent: List<int> = []
+
+-- Konami::press: notes a key press; true when the last keys pressed are the code.
+task konami_press(key: int) -> bool {
+    pilot code = konami_keys()
+    kn_recent.push(key)
+    if kn_recent.length() > code.length() {
+        pilot mut kept: List<int> = []
+        for each i in 1..kn_recent.length() { kept.push(kn_recent[i]) }
+        kn_recent = kept
+    }
+    if kn_recent.length() != code.length() { give back false }
+    for each i in 0..code.length() {
+        if kn_recent[i] != code[i] { give back false }
+    }
+    kn_recent.clear()
+    give back true
+}
+
+task konami_reset() -> void {
+    kn_recent.clear()
+}
+
+-- Game.
+pilot mut fp_open = false
+pilot mut fp_phase = 0
+-- The top of the bird; upwards velocity is negative.
+pilot mut fp_y = 0.0
+pilot mut fp_velocity = 0.0
+-- The pipes: left edge, top of the opening, passed and counted.
+pilot mut fp_pipe_x: List<num> = []
+pilot mut fp_pipe_gap: List<num> = []
+pilot mut fp_pipe_passed: List<bool> = []
+pilot mut fp_score = 0
+pilot mut fp_best = 0
+-- How far the ground has scrolled, for its stripes.
+pilot mut fp_scroll = 0.0
+-- Time not yet stepped.
+pilot mut fp_pending = 0.0
+-- Seconds since the game was shown, for the bird bobbing while it waits.
+pilot mut fp_clock = 0.0
+pilot mut fp_seed = 1
+-- The picture of the bird, if it is the open sprite (fp_has_bird).
+pilot mut fp_has_bird = false
+pilot mut fp_bird = img_none()
+-- AppState.flappy_best: the best score, kept while the game is closed.
+pilot mut flappy_best = 0
+
+-- Game::new.
+task fp_new(seed: int, has_bird: bool, bird: Image) -> void {
+    if fp_has_bird { img_free(fp_bird) }
+    fp_open = true
+    fp_phase = PH_READY
+    fp_score = 0
+    fp_best = 0
+    fp_scroll = 0.0
+    fp_pending = 0.0
+    fp_clock = 0.0
+    fp_seed = seed
+    if fp_seed < 1 { fp_seed = 1 }
+    fp_has_bird = has_bird
+    fp_bird = bird
+    fp_reset()
+}
+
+-- The game goes (Option::take).
+task fp_close() -> void {
+    if fp_has_bird { img_free(fp_bird) }
+    fp_has_bird = false
+    fp_bird = img_none()
+    fp_open = false
+}
+
+-- Game::reset: back to the start, keeping the best score.
+task fp_reset() -> void {
+    fp_phase = PH_READY
+    fp_y = fsub(fdiv(fsub(FP_HEIGHT, FP_GROUND), 2.0), FP_BIRD_SIZE)
+    fp_velocity = 0.0
+    fp_pipe_x.clear()
+    fp_pipe_gap.clear()
+    fp_pipe_passed.clear()
+    fp_score = 0
+    fp_pending = 0.0
+}
+
+-- A number from 0 to 1, from a small generator of its own (xorshift on a u32).
+task fp_random() -> num {
+    pilot mask = 4294967295
+    pilot mut x = fp_seed
+    x = (x ^ (x << 13)) & mask
+    x = x ^ (x >> 17)
+    x = (x ^ (x << 5)) & mask
+    fp_seed = x
+    give back fdiv((x % 10000).to_num(), 10000.0)
+}
+
+task fp_push_pipe(x: num) -> void {
+    pilot lowest = fsub(fsub(fsub(FP_HEIGHT, FP_GROUND), FP_GAP), 16.0)
+    fp_pipe_x.push(x)
+    fp_pipe_gap.push(fadd(20.0, fmul(fp_random(), fsub(lowest, 20.0))))
+    fp_pipe_passed.push(false)
+}
+
+-- Game::flap: a press of Space, Up or the mouse: flap, start, or start again.
+task fp_flap() -> void {
+    if fp_phase == PH_READY {
+        fp_phase = PH_PLAYING
+        fp_push_pipe(fadd(FP_WIDTH, 30.0))
+        fp_velocity = -FP_FLAP
+    } else if fp_phase == PH_PLAYING {
+        fp_velocity = -FP_FLAP
+    } else {
+        fp_reset()
+    }
+}
+
+-- Game::advance: moves the game on by `seconds`, in fixed steps.
+task fp_advance(seconds: num) -> void {
+    -- A long pause (the window was hidden) is not a long fall.
+    pilot s = fmin(f32r(seconds), 0.25)
+    fp_pending = fadd(fp_pending, s)
+    fp_clock = fadd(fp_clock, s)
+    pilot step = fp_step_seconds()
+    while fp_pending >= step {
+        fp_pending = fsub(fp_pending, step)
+        fp_step()
+    }
+}
+
+task fp_step() -> void {
+    pilot step = fp_step_seconds()
+    if fp_phase != PH_OVER {
+        fp_scroll = fadd(fp_scroll, fmul(FP_SPEED, step))
+        if fp_scroll >= 8.0 { fp_scroll = fsub(fp_scroll, 8.0) }
+    }
+    if fp_phase != PH_PLAYING { give back }
+    fp_velocity = fmin(fadd(fp_velocity, fmul(FP_GRAVITY, step)), FP_MAX_FALL)
+    fp_y = fadd(fp_y, fmul(fp_velocity, step))
+    -- The ceiling stops the bird; it does not end the game.
+    if fp_y < 0.0 {
+        fp_y = 0.0
+        fp_velocity = 0.0
+    }
+    pilot mut xs: List<num> = []
+    pilot mut gaps: List<num> = []
+    pilot mut passed: List<bool> = []
+    for each i in 0..fp_pipe_x.length() {
+        pilot x = fsub(fp_pipe_x[i], fmul(FP_SPEED, step))
+        if fadd(x, FP_PIPE_WIDTH) > 0.0 {
+            xs.push(x)
+            gaps.push(fp_pipe_gap[i])
+            passed.push(fp_pipe_passed[i])
+        }
+    }
+    fp_pipe_x = xs
+    fp_pipe_gap = gaps
+    fp_pipe_passed = passed
+    pilot n = fp_pipe_x.length()
+    if n == 0 {
+        fp_push_pipe(FP_WIDTH)
+    } else if fp_pipe_x[n - 1] <= fsub(FP_WIDTH, FP_SPACING) {
+        fp_push_pipe(fadd(fp_pipe_x[n - 1], FP_SPACING))
+    }
+    for each i in 0..fp_pipe_x.length() {
+        if not fp_pipe_passed[i] and fadd(fp_pipe_x[i], fdiv(FP_PIPE_WIDTH, 2.0)) < FP_BIRD_X {
+            fp_pipe_passed[i] = true
+            fp_score = fp_score + 1
+        }
+    }
+    if fp_hits_something() {
+        fp_phase = PH_OVER
+        if fp_score > fp_best { fp_best = fp_score }
+    }
+}
+
+-- Game::bird_box: the bird's hit box (left, top, right, bottom).
+task fp_bird_box() -> ERect {
+    pilot left = fadd(FP_BIRD_X, FP_HIT_INSET)
+    pilot top = fadd(fp_y, FP_HIT_INSET)
+    pilot size = fsub(FP_BIRD_SIZE, fmul(2.0, FP_HIT_INSET))
+    give back rect(left, top, fadd(left, size), fadd(top, size))
+}
+
+task fp_hits_something() -> bool {
+    pilot b = fp_bird_box()
+    if b.y1 >= fsub(FP_HEIGHT, FP_GROUND) { give back true }
+    for each i in 0..fp_pipe_x.length() {
+        pilot x = fp_pipe_x[i]
+        pilot across = b.x1 > x and b.x0 < fadd(x, FP_PIPE_WIDTH)
+        pilot outside_gap = b.y0 < fp_pipe_gap[i] or b.y1 > fadd(fp_pipe_gap[i], FP_GAP)
+        if across and outside_gap { give back true }
+    }
+    give back false
+}
+
+-- The bird drawn when no small sprite is open: 12 x 12, one letter per pixel.
+task fp_bird_rows() -> List<word> {
+    give back ["....OOOO....", "..OOYYYYOO..", ".OYYYYYOWWO.", ".OYYYYYOWKO.", "OYYYYYYOWWO.", "OWWWWYYYOOO.", "OWWWWWYOrrrO", ".OWWWYYOrrO.", "..OYYYYYOO..", "...OOOOOO...", "............", "............"]
+}
+
+-- bird_color: the colour of a letter, or 0 for none.
+task fp_bird_color(letter: word) -> int {
+    if letter == "O" or letter == "K" { give back c32(20, 21, 26, 255) }
+    if letter == "Y" { give back c32(246, 201, 78, 255) }
+    if letter == "W" { give back c32(255, 255, 255, 255) }
+    if letter == "r" { give back c32(229, 83, 75, 255) }
+    give back 0
+}
+
+-- sprite_bird: whether the open sprite is small enough to fly (64 x 64 at most); its frame
+-- on screen, flattened, goes to sb_image.
+pilot mut sb_image = img_none()
+
+task sprite_bird(st: AppState) -> bool {
+    pilot d = ed_document(st.ed)
+    if d == 0 { give back false }
+    pilot s = doc_sprite(d)
+    if sprite_width(s) > 64 or sprite_height(s) > 64 { give back false }
+    sb_image = compose(s, doc_active_frame(d))
+    give back true
+}
+
+-- The fun.flappy command: opens the game, or closes it keeping the best score.
+task flappy_toggle(st: AppState) -> void {
+    if fp_open {
+        if fp_best > flappy_best { flappy_best = fp_best }
+        fp_close()
+        give back
+    }
+    -- A seed from the clock (Rust: the current time's sub-second nanoseconds).
+    pilot seed = time::monotonic_ns() % 1000000000
+    pilot has_bird = sprite_bird(st)
+    pilot mut bird = img_none()
+    if has_bird { bird = sb_image }
+    fp_new(seed, has_bird, bird)
+    fp_best = flappy_best
+}
+
+-- show: draws the game and handles its input, every frame while it is open. Gives back
+-- true when the player closed it.
+task flappy_show(root: Ui, best_label: word) -> bool {
+    pilot dt = fmin(in_stable_dt, 0.25)
+    fp_advance(dt)
+    ctx_request_repaint_after(0.0)
+    pilot u = modal_begin(root, id_word("flappy"))
+    ui_heading(u, "Flappy Pencil")
+    -- As large as fits, by a whole number of screen pixels per game pixel.
+    pilot sr = screen_rect()
+    pilot room_x = fsub(width(sr), 80.0)
+    pilot room_y = fsub(fsub(sr.y1, sr.y0), 160.0)
+    pilot scale = fclamp(ffloor(fmin(fdiv(room_x, FP_WIDTH), fdiv(room_y, FP_HEIGHT))), 1.0, 4.0)
+    pilot w = fmul(FP_WIDTH, scale)
+    pilot h = fmul(FP_HEIGHT, scale)
+    pilot resp = ui_allocate_exact_size(u, w, h, SENSE_CLICK)
+    pilot area = ae_rect
+    draw(painter_with_clip(u.painter, area), area.x0, area.y0, scale)
+    -- The window is as wide as the game: the help gets a line of its own.
+    ui_set_max_width(u, w)
+    pilot row = ui_horizontal_begin(u)
+    ui_label(row, "Score {fp_score}")
+    ui_separator(row)
+    ui_label(row, "{best_label} {fp_best}")
+    ui_scope_end(u, row)
+    label(u, wt_weak(rich("Space or click to flap · Escape to close")))
+    if resp.clicked or key_pressed(KEY_SPACE) or key_pressed(KEY_ARROW_UP) { fp_flap() }
+    modal_end(root)
+    give back mo_should_close
+}
+
+-- Painting, in game pixels from origin (ox, oy), each `scale` screen pixels.
+task block(p: Painter, ox: num, oy: num, scale: num, x: num, y: num, w: num, h: num, color: int) -> void {
+    pilot x0 = fadd(ox, fmul(x, scale))
+    pilot y0 = fadd(oy, fmul(y, scale))
+    painter_rect_filled(p, rect(x0, y0, fadd(x0, fmul(w, scale)), fadd(y0, fmul(h, scale))), 0, color)
+}
+
+-- painter.text with an Align2::CENTER_CENTER anchor.
+task centred_text(p: Painter, x: num, y: num, text: word, size: num, color: int) -> void {
+    pilot g = layout_no_wrap(text, size, FAM_PROPORTIONAL, color)
+    pilot r = anchor_size(ALIGN_CENTER, ALIGN_CENTER, x, y, galley_w(g), galley_h(g))
+    painter_galley(p, r.x0, r.y0, g, color)
+}
+
+task draw(p: Painter, ox: num, oy: num, scale: num) -> void {
+    -- Sky, with a horizon of pale hills.
+    block(p, ox, oy, scale, 0.0, 0.0, FP_WIDTH, FP_HEIGHT, c32(143, 211, 232, 255))
+    block(p, ox, oy, scale, 0.0, fsub(fsub(FP_HEIGHT, FP_GROUND), 18.0), FP_WIDTH, 18.0, c32(182, 227, 194, 255))
+
+    -- Pipes: green with a dark edge and a lip at the opening.
+    pilot pipe_color = c32(95, 194, 107, 255)
+    pilot edge = c32(46, 107, 54, 255)
+    for each i in 0..fp_pipe_x.length() {
+        pilot x = fp_pipe_x[i]
+        pilot gap_top = fp_pipe_gap[i]
+        pilot bottom_top = fadd(gap_top, FP_GAP)
+        pilot ys: List<num> = [0.0, bottom_top]
+        pilot hs: List<num> = [gap_top, fsub(fsub(FP_HEIGHT, FP_GROUND), bottom_top)]
+        for each k in 0..2 {
+            block(p, ox, oy, scale, x, ys[k], FP_PIPE_WIDTH, hs[k], edge)
+            block(p, ox, oy, scale, fadd(x, 1.0), ys[k], fsub(FP_PIPE_WIDTH, 2.0), hs[k], pipe_color)
+        }
+        pilot lips: List<num> = [fsub(gap_top, 6.0), bottom_top]
+        for each k in 0..2 {
+            block(p, ox, oy, scale, fsub(x, 2.0), lips[k], fadd(FP_PIPE_WIDTH, 4.0), 6.0, edge)
+            block(p, ox, oy, scale, fsub(x, 1.0), fadd(lips[k], 1.0), fadd(FP_PIPE_WIDTH, 2.0), 4.0, pipe_color)
+        }
+    }
+
+    -- Ground, with stripes that scroll.
+    pilot ground = fsub(FP_HEIGHT, FP_GROUND)
+    block(p, ox, oy, scale, 0.0, ground, FP_WIDTH, FP_GROUND, c32(222, 216, 149, 255))
+    block(p, ox, oy, scale, 0.0, ground, FP_WIDTH, 4.0, c32(124, 179, 66, 255))
+    pilot mut x = -fp_scroll
+    while x < FP_WIDTH {
+        pilot mut left = x
+        if left < 0.0 { left = 0.0 }
+        block(p, ox, oy, scale, left, fadd(ground, 1.0), 4.0, 2.0, c32(95, 149, 46, 255))
+        x = fadd(x, 8.0)
+    }
+
+    -- The bird: bobbing while it waits, tilting with its speed while it flies.
+    pilot mut bob = 0.0
+    if fp_phase == PH_READY { bob = fmul(f32r(math::sin(fmul(fp_clock, 4.0))), 3.0) }
+    draw_bird(p, fadd(ox, fmul(FP_BIRD_X, scale)), fadd(oy, fmul(fadd(fp_y, bob), scale)), scale)
+
+    -- Big messages, drawn in the middle.
+    pilot size = fmul(10.0, scale)
+    pilot mut message = ""
+    if fp_phase == PH_READY { message = "Press Space" }
+    if fp_phase == PH_OVER { message = "Game over" }
+    if message != "" {
+        pilot cx = fadd(ox, fmul(fdiv(FP_WIDTH, 2.0), scale))
+        pilot cy = fadd(oy, fmul(fdiv(FP_HEIGHT, 3.0), scale))
+        centred_text(p, fadd(cx, scale), fadd(cy, scale), message, size, c32(0, 0, 0, 160))
+        centred_text(p, cx, cy, message, size, c32(255, 255, 255, 255))
+    }
+    if fp_phase != PH_READY {
+        pilot tx = fadd(ox, fmul(fdiv(FP_WIDTH, 2.0), scale))
+        pilot ty = fadd(oy, fmul(14.0, scale))
+        pilot score = "{fp_score}"
+        centred_text(p, fadd(tx, scale), fadd(ty, scale), score, size, c32(0, 0, 0, 160))
+        centred_text(p, tx, ty, score, size, c32(255, 255, 255, 255))
+    }
+}
+
+task bird_pixel(p: Painter, left: num, top: num, scale: num, x: num, y: num, size: num, color: int) -> void {
+    pilot x0 = fadd(left, fmul(x, scale))
+    pilot y0 = fadd(top, fmul(y, scale))
+    pilot side = fmul(size, scale)
+    painter_rect_filled(p, rect(x0, y0, fadd(x0, side), fadd(y0, side)), 0, color)
+}
+
+task draw_bird(p: Painter, left: num, top: num, scale: num) -> void {
+    if fp_has_bird {
+        -- The open sprite, fitted into the bird's square.
+        pilot mut side = fp_bird.w
+        if fp_bird.h > side { side = fp_bird.h }
+        pilot size = fdiv(FP_BIRD_SIZE, side.to_num())
+        for each y in 0..fp_bird.h {
+            for each x in 0..fp_bird.w {
+                pilot c = img_get(fp_bird, x, y)
+                pilot a = c & 255
+                if a > 0 {
+                    pilot color = color32_from_rgba_unmultiplied((c >> 24) & 255, (c >> 16) & 255, (c >> 8) & 255, a)
+                    bird_pixel(p, left, top, scale, fmul(x.to_num(), size), fmul(y.to_num(), size), size, color)
+                }
+            }
+        }
+        give back
+    }
+    -- The wing flaps up for a moment after each flap.
+    pilot wing_up = fp_velocity < -60.0
+    pilot rows = fp_bird_rows()
+    for each y in 0..rows.length() {
+        pilot row = rows[y]
+        for each x in 0..row.length() {
+            pilot mut letter = row.substring(x, 1)
+            if wing_up and y == 5 and x >= 1 and x <= 4 { letter = "Y" }
+            pilot color = fp_bird_color(letter)
+            if color != 0 { bird_pixel(p, left, top, scale, x.to_num(), y.to_num(), 1.0, color) }
+        }
+    }
+}
