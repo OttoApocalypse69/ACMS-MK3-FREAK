@@ -3,26 +3,28 @@
 --
 --     timeline(u, ed, st, me)
 --
--- The controls above the grid and the grid itself, painted like the Rust panel. Clicking,
--- dragging and the duration field's edits run commands, which come with the command
--- registry: until then the panel only shows.
+-- Click a cel to select it (Shift+click for a run of them on one layer), drag it to move it
+-- (with Ctrl held, to copy it), drag a frame number to move the frame. Everything is a
+-- command.
 use self::heap::{hp_get, hp_len, hp_free}
 use self::layer::{walk_len, walk_layer, walk_depth, walk_shown, layer_id, layer_name, layer_has_pixels}
+use self::compositor::{MAX_ONION_FRAMES}
 use self::sprite::{MAX_FRAME_MS, sprite_frame_count, sprite_frame_duration, sprite_walk_top_down, sprite_cel, sprite_linked_frames, sprite_tags, tag_name, tag_from, tag_to, tag_color}
 use self::document::{doc_sprite, doc_active_layer, doc_active_frame}
 use self::editor::{ed_document}
-use self::emath::{ERect, ALIGN_MIN, ALIGN_CENTER, rect_from_min_size, union, shrink, shrink2, intersect, center_x, center_y}
-use self::fmath::{fadd, fsub, fmul, fdiv}
+use self::emath::{ERect, ALIGN_MIN, ALIGN_CENTER, rect_from_min_size, union, shrink, shrink2, intersect, center_x, center_y, contains}
+use self::fmath::{fadd, fsub, fmul, fdiv, fmax}
+use self::input::{is_mods, MOD_SHIFT, MOD_COMMAND, ps_has_latest, ps_latest_x, ps_latest_y, ps_has_press_origin, ps_press_x, ps_press_y}
 use self::style::{TS_SMALL, TS_BODY, WHITE, text_color, weak_text_color}
 use self::context::{SENSE_CLICK, SENSE_DRAG, id_word, SENSE_FOCUSABLE}
 use self::shapes::{SK_INSIDE}
 use self::ui::{Ui, ui_horizontal_wrapped_begin, ui_scope_end, ui_style_mut, ui_add_space, ui_allocate_exact_size, ae_rect, painter_with_clip, painter_rect_filled, painter_rect_stroke, painter_circle, painter_hline, painter_galley, galley_h}
-use self::widgets::{rich, wt, wt_weak, label, button_new, button_small, button_enabled, checkbox, ui_separator, layout_no_wrap, painter_text}
+use self::widgets::{rich, wt, wt_weak, label, button_new, button_small, button_enabled, checkbox, ui_separator, layout_no_wrap, painter_text, selectable_label}
 use self::drag_value::{dv_int, dv_suffix, dv_show}
-use self::combo_box::{combo_box}
+use self::combo_box::{combo_begin, combo_ui, combo_end, combo_resp}
 use self::appstate::{AppState, range_contains}
-use self::command::{reg_get, cmd_name}
-use self::commands::{cmd_run0, cmd_is_enabled}
+use self::command::{reg_get, cmd_name, params_new, params_with_int, params_with_bool}
+use self::commands::{cmd_run, cmd_run0, cmd_is_enabled}
 use self::popup::{on_hover_text}
 use self::keymap::{with_shortcut}
 
@@ -33,16 +35,32 @@ pilot CELL = 22.0
 -- Rows above the layers: the tags, then the frame numbers.
 pilot HEADER_ROWS = 2
 
--- What the panel keeps between frames: the duration being typed or dragged and the frame it
--- is for (frame -1 for none). The drag in progress comes with input.
+-- What is under a point of the grid (timeline.rs Spot): a kind and its layer and frame (or
+-- tag position for SP_TAG).
+pilot SP_NONE = 0
+pilot SP_TAG = 1
+pilot SP_FRAME = 2
+pilot SP_LAYER = 3
+pilot SP_CEL = 4
+
+-- What the panel keeps between frames. None of it is part of the document: where a drag
+-- began (drag_kind SP_NONE for none), and the duration being typed or dragged and the
+-- frame it is for (frame -1 for none).
 shape TimelineUi {
+    drag_kind: int
+    drag_layer: int
+    drag_frame: int
     duration_frame: int
     duration_ms: int
 }
 
 task timeline_ui_new() -> TimelineUi {
-    give back TimelineUi { duration_frame: -1, duration_ms: 0 }
+    give back TimelineUi { drag_kind: SP_NONE, drag_layer: 0, drag_frame: 0, duration_frame: -1, duration_ms: 0 }
 }
+
+-- The top-left corner of the grid, as of the last frame it was shown (for tests).
+pilot mut tl_origin_x = 0.0
+pilot mut tl_origin_y = 0.0
 
 -- A small button for a registered command: enabled when the command is, runs it on a click.
 task command_button(u: Ui, reg: int, st: AppState, id: word, text: word) -> void {
@@ -82,8 +100,17 @@ task controls(u: Ui, reg: int, ed: int, st: AppState, me: TimelineUi) -> void {
     pilot mut shown = "All frames"
     pilot tags = sprite_tags(s)
     if st.play_tag >= 0 and st.play_tag < hp_len(tags) { shown = tag_name(hp_get(tags, st.play_tag)) }
-    pilot tag_combo = combo_box(h, id_word("play_tag"), wt(shown), 96.0)
-    on_hover_text(h, tag_combo, "What Play and the Preview panel loop")
+    if combo_begin(h, id_word("play_tag"), wt(shown), 96.0) {
+        pilot cu = combo_ui()
+        if selectable_label(cu, st.play_tag < 0, "All frames").clicked { cmd_run(reg, st, "playback.set_tag", params_new()) }
+        for each at in 0..hp_len(tags) {
+            if selectable_label(cu, st.play_tag == at, tag_name(hp_get(tags, at))).clicked {
+                cmd_run(reg, st, "playback.set_tag", params_with_int(params_new(), "tag", at))
+            }
+        }
+        combo_end(h)
+    }
+    on_hover_text(h, combo_resp(), "What Play and the Preview panel loop")
     ui_separator(h)
     command_button(h, reg, st, "frame.new", "+ Frame")
     command_button(h, reg, st, "frame.duplicate", "Duplicate")
@@ -92,21 +119,58 @@ task controls(u: Ui, reg: int, ed: int, st: AppState, me: TimelineUi) -> void {
     command_button(h, reg, st, "cel.unlink", "Unlink")
     command_button(h, reg, st, "tag.new", "Tag…")
     ui_separator(h)
+    -- The duration is committed when the drag or the typing ends, as one undo step.
     pilot mut ms = stored_ms
     if me.duration_frame == frame { ms = me.duration_ms }
-    pilot field = dv_show(h, dv_suffix(dv_int(ms, 1, MAX_FRAME_MS), " ms"))
+    pilot dv = dv_suffix(dv_int(ms, 1, MAX_FRAME_MS), " ms")
+    pilot field = dv_show(h, dv)
     on_hover_text(h, field, "How long this frame is shown")
+    if field.changed {
+        me.duration_frame = frame
+        me.duration_ms = dv.value.to_int()
+    }
+    pilot editing = field.dragged or field.has_focus
+    if not editing and me.duration_frame >= 0 {
+        pilot for_frame = me.duration_frame
+        pilot typed = me.duration_ms
+        me.duration_frame = -1
+        if for_frame == frame and typed != stored_ms {
+            cmd_run(reg, st, "frame.set_duration", params_with_int(params_with_int(params_new(), "ms", typed), "frame", frame))
+        }
+    }
     ui_separator(h)
+    -- The onion settings as they were before this frame's edits (state.onion in Rust).
+    pilot before = st.onion_before
+    pilot after = st.onion_after
+    pilot opacity_was = st.onion_opacity
+    pilot tint_was = st.onion_tint
     pilot onion = checkbox(h, st.onion_enabled, "Onion skin")
     on_hover_text(h, onion, with_shortcut("Show the frames before and after faintly", "onion.toggle"))
+    if onion.changed { cmd_run(reg, st, "onion.toggle", params_with_bool(params_new(), "on", not st.onion_enabled)) }
     if st.onion_enabled {
-        on_hover_text(h, dv_show(h, dv_int(st.onion_before, 0, 8)), "Frames shown before this one")
-        on_hover_text(h, dv_show(h, dv_int(st.onion_after, 0, 8)), "Frames shown after this one")
-        pilot percent = math::floor(st.onion_opacity.to_num() / 255.0 * 100.0 + 0.5).to_int()
-        on_hover_text(h, dv_show(h, dv_suffix(dv_int(percent, 5, 100), "%")), "Onion skin opacity")
-        on_hover_text(h, checkbox(h, st.onion_tint, "Tint"), "Earlier frames red, later frames blue")
+        onion_count(h, reg, st, before, "before", "Frames shown before this one")
+        onion_count(h, reg, st, after, "after", "Frames shown after this one")
+        pilot percent = math::floor(fmul(fdiv(opacity_was.to_num(), 255.0), 100.0) + 0.5).to_int()
+        pilot pd = dv_suffix(dv_int(percent, 5, 100), "%")
+        pilot pf = dv_show(h, pd)
+        on_hover_text(h, pf, "Onion skin opacity")
+        if pf.changed {
+            pilot opacity = math::floor(fmul(fdiv(pd.value, 100.0), 255.0) + 0.5).to_int()
+            cmd_run(reg, st, "onion.set", params_with_int(params_new(), "opacity", opacity))
+        }
+        pilot tint = checkbox(h, tint_was, "Tint")
+        on_hover_text(h, tint, "Earlier frames red, later frames blue")
+        if tint.changed { cmd_run(reg, st, "onion.set", params_with_bool(params_new(), "tint", not tint_was)) }
     }
     ui_scope_end(u, h)
+}
+
+-- One of the onion skin's frame counts: a DragValue that runs onion.set with `arg`.
+task onion_count(h: Ui, reg: int, st: AppState, value: int, arg: word, tip: word) -> void {
+    pilot d = dv_int(value, 0, MAX_ONION_FRAMES)
+    pilot f = dv_show(h, d)
+    on_hover_text(h, f, tip)
+    if f.changed { cmd_run(reg, st, "onion.set", params_with_int(params_new(), arg, d.value.to_int())) }
 }
 
 -- The rect of the cel at a row and frame, both counted from 0.
@@ -122,7 +186,48 @@ task is_linked(s: int, layer: int, frame: int) -> bool {
     give back linked
 }
 
-task grid(u: Ui, ed: int, st: AppState) -> void {
+-- What spot_at found: an SP_* kind with its layer and frame (the tag's position for SP_TAG).
+pilot mut sp_kind = SP_NONE
+pilot mut sp_layer = 0
+pilot mut sp_frame = 0
+
+-- timeline.rs spot_at: what is under (x, y) of the grid at area, whose rows are walk.
+task spot_at(s: int, walk: int, area: ERect, x: num, y: num) -> void {
+    sp_kind = SP_NONE
+    if not contains(area, x, y) { give back }
+    pilot frames = sprite_frame_count(s)
+    pilot row = fdiv(fsub(y, area.y0), CELL).to_int()
+    pilot in_names = x < fadd(area.x0, NAMES)
+    pilot mut frame = fmax(fdiv(fsub(fsub(x, area.x0), NAMES), CELL), 0.0).to_int()
+    if frame > frames - 1 { frame = frames - 1 }
+    if row == 0 {
+        if in_names { give back }
+        -- The tag made last is drawn on top, so it is the one a click hits.
+        pilot tags = sprite_tags(s)
+        for each t in 0..hp_len(tags) {
+            pilot tag = hp_get(tags, t)
+            if frame >= tag_from(tag) and frame <= tag_to(tag) {
+                sp_kind = SP_TAG
+                sp_frame = t
+            }
+        }
+        give back
+    }
+    if row == 1 {
+        if in_names { give back }
+        sp_kind = SP_FRAME
+        sp_frame = frame
+        give back
+    }
+    pilot r = row - HEADER_ROWS
+    if r >= walk_len(walk) { give back }
+    pilot l = walk_layer(walk, r)
+    sp_layer = layer_id(l)
+    sp_frame = frame
+    if in_names or not layer_has_pixels(l) { sp_kind = SP_LAYER } else { sp_kind = SP_CEL }
+}
+
+task grid(u: Ui, reg: int, ed: int, st: AppState, me: TimelineUi) -> void {
     pilot d = ed_document(ed)
     pilot s = doc_sprite(d)
     pilot active_layer = doc_active_layer(d)
@@ -132,10 +237,12 @@ task grid(u: Ui, ed: int, st: AppState) -> void {
     pilot rows = walk_len(walk)
     pilot w = fadd(NAMES, fmul(frames.to_num(), CELL))
     pilot hgt = fmul((rows + HEADER_ROWS).to_num(), CELL)
-    ui_allocate_exact_size(u, w, hgt, SENSE_CLICK | SENSE_DRAG | SENSE_FOCUSABLE)
+    pilot resp = ui_allocate_exact_size(u, w, hgt, SENSE_CLICK | SENSE_DRAG | SENSE_FOCUSABLE)
     pilot area = ae_rect
     pilot ox = area.x0
     pilot oy = area.y0
+    tl_origin_x = ox
+    tl_origin_y = oy
     pilot style = u.style
     pilot p = painter_with_clip(u.painter, intersect(u.painter.clip, area))
     pilot line_w = style.w_noninteractive.bg_stroke_w
@@ -202,17 +309,99 @@ task grid(u: Ui, ed: int, st: AppState) -> void {
             }
         }
     }
+
+    -- Input.
+    pilot mut has_pointer = resp.has_ipos
+    pilot mut px = resp.ipx
+    pilot mut py = resp.ipy
+    if not has_pointer and resp.hovered and ps_has_latest {
+        has_pointer = true
+        px = ps_latest_x
+        py = ps_latest_y
+    }
+    pilot shift = (is_mods & MOD_SHIFT) != 0
+    pilot ctrl = (is_mods & MOD_COMMAND) != 0
+    if resp.drag_started {
+        me.drag_kind = SP_NONE
+        if ps_has_press_origin {
+            spot_at(s, walk, area, ps_press_x, ps_press_y)
+            me.drag_kind = sp_kind
+            me.drag_layer = sp_layer
+            me.drag_frame = sp_frame
+        }
+    }
+    sp_kind = SP_NONE
+    if has_pointer { spot_at(s, walk, area, px, py) }
+    pilot kind = sp_kind
+    pilot to_layer = sp_layer
+    pilot to_frame = sp_frame
+
+    if resp.clicked {
+        if kind == SP_CEL {
+            pilot params = params_with_bool(params_with_int(params_with_int(params_new(), "layer", to_layer), "frame", to_frame), "extend", shift)
+            cmd_run(reg, st, "timeline.select", params)
+        }
+        if kind == SP_FRAME {
+            -- Shift extends the selection along the layer it is on.
+            cmd_run(reg, st, "timeline.select", params_with_bool(params_with_int(params_new(), "frame", to_frame), "extend", shift))
+        }
+        if kind == SP_LAYER { cmd_run(reg, st, "layer.select", params_with_int(params_new(), "layer", to_layer)) }
+        if kind == SP_TAG { cmd_run(reg, st, "tag.edit", params_with_int(params_new(), "tag", to_frame)) }
+    }
+
+    -- A drag in progress shows where it would land. (No grab cursor: this port has no
+    -- cursor icons yet.)
+    if resp.dragged {
+        pilot mut landing_row = -1
+        if me.drag_kind == SP_CEL and kind == SP_CEL {
+            for each i in 0..rows {
+                if layer_id(walk_layer(walk, i)) == to_layer { landing_row = i + HEADER_ROWS }
+            }
+        }
+        if me.drag_kind == SP_FRAME and (kind == SP_FRAME or kind == SP_CEL) { landing_row = 1 }
+        if landing_row >= 0 { painter_rect_stroke(p, cell_rect(ox, oy, landing_row, to_frame), 2, 2.0, accent, SK_INSIDE) }
+    }
+    if resp.drag_stopped {
+        pilot from_kind = me.drag_kind
+        me.drag_kind = SP_NONE
+        if from_kind == SP_CEL and kind == SP_CEL and (me.drag_layer != to_layer or me.drag_frame != to_frame) {
+            pilot mut params = params_with_int(params_with_int(params_new(), "layer", me.drag_layer), "frame", me.drag_frame)
+            params = params_with_int(params_with_int(params, "to_layer", to_layer), "to_frame", to_frame)
+            cmd_run(reg, st, "cel.move", params_with_bool(params, "copy", ctrl))
+        }
+        if from_kind == SP_FRAME and (kind == SP_FRAME or kind == SP_CEL) and me.drag_frame != to_frame {
+            cmd_run(reg, st, "frame.move", params_with_int(params_with_int(params_new(), "from", me.drag_frame), "to", to_frame))
+        }
+    }
+    if not resp.dragged and not resp.drag_stopped { me.drag_kind = SP_NONE }
     hp_free(walk)
+}
+
+-- TimelineUi::cel_pos: the middle of the cel at a layer row (0 is the top layer) and frame,
+-- as of the last frame the panel was shown; tl_pos_y has its y.
+pilot mut tl_pos_y = 0.0
+task tl_cel_pos_x(row: int, frame: int) -> num {
+    pilot c = cell_rect(tl_origin_x, tl_origin_y, row + HEADER_ROWS, frame)
+    tl_pos_y = center_y(c)
+    give back center_x(c)
+}
+
+-- TimelineUi::frame_pos: the middle of a frame's number.
+task tl_frame_pos_x(frame: int) -> num {
+    pilot c = cell_rect(tl_origin_x, tl_origin_y, 1, frame)
+    tl_pos_y = center_y(c)
+    give back center_x(c)
 }
 
 -- timeline.rs show.
 task timeline(u: Ui, reg: int, ed: int, st: AppState, me: TimelineUi) -> void {
     if ed_document(ed) == 0 {
         me.duration_frame = -1
+        me.drag_kind = SP_NONE
         label(u, wt_weak(rich("No sprite open")))
         give back
     }
     controls(u, reg, ed, st, me)
     ui_add_space(u, 2.0)
-    grid(u, ed, st)
+    grid(u, reg, ed, st, me)
 }
