@@ -11,8 +11,8 @@ use self::style::{Style, WV, TS_SMALL, TS_BODY, TS_MONOSPACE, TS_BUTTON, TS_HEAD
 use self::context::{SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, in_ppp, SENSE_FOCUSABLE}
 use self::shapes::{SK_INSIDE, SK_MIDDLE}
 use self::font::{fn_family_metrics, fm_row_height}
-use self::text::{ELLIPSIS, NO_ROW_LIMIT, job_new, job_wrap, job_layout_options, job_section, section_format, section_lines, layout_job, job_set_align, job_set_first_row_min_height, job_first_section, section_set_leading, gl_get, L_ISX, L_ISY}
-use self::ui::{Ui, Response, Layout, Painter, DIR_LEFT_TO_RIGHT, ui_text_valign, ui_wrap_mode, ui_available_width, ui_available_size, au_w, au_h, ui_allocate_exact_size, ae_rect, ui_allocate_space, ui_allocate_response, ui_available_rect_before_wrap, ui_interact, ui_next_auto_id, ui_is_rect_visible, ui_add_space, ui_layer, horizontal_placement, horizontal_justify, horizontal_align, vertical_align, is_horizontal, painter_rect_at, painter_galley_at, painter_galley, ui_disable, painter_hline, painter_vline, painter_path, galley_w, galley_h, read_response_state, response_state}
+use self::text::{ELLIPSIS, NO_ROW_LIMIT, job_new, job_wrap, job_layout_options, job_section, section_format, section_lines, layout_job, job_set_align, job_set_first_row_min_height, job_first_section, section_set_leading, gl_get, L_ISX, L_ISY, gl_rows, gl_row, rw_get, gy_get, R_NG, R_G0, R_X, R_Y, R_SX, R_SY, G_X}
+use self::ui::{Ui, Response, Layout, Painter, DIR_LEFT_TO_RIGHT, ui_text_valign, ui_wrap_mode, ui_available_width, ui_available_size, au_w, au_h, ui_allocate_exact_size, ae_rect, ui_allocate_space, ui_allocate_response, ui_available_rect_before_wrap, ui_interact, ui_next_auto_id, ui_is_rect_visible, ui_add_space, ui_layer, horizontal_placement, horizontal_justify, horizontal_align, vertical_align, is_horizontal, painter_rect_at, painter_galley_at, painter_galley, ui_disable, painter_hline, painter_vline, painter_path, galley_w, galley_h, read_response_state, response_state, ui_allocate_rect, response_union}
 
 -- ---------------------------------------------------------------------------
 -- WidgetText.
@@ -260,8 +260,9 @@ task label_layout(u: Ui, w: WText, wrap_mode: int, halign: int, sense0: int, sel
     pilot available_width = ui_available_width(u)
     pilot mut mode = wrap_mode
     if mode < 0 { mode = ui_wrap_mode(u) }
-    -- TODO: the wrapping horizontal layout case (text that continues after the previous
-    -- widget) comes with horizontal_wrapped.
+    if mode == WRAP_WRAP and u.layout.main_dir == DIR_LEFT_TO_RIGHT and u.layout.main_wrap and available_width - available_width == 0.0 {
+        give back label_layout_wrapped(u, j, available_width, sense)
+    }
     job_wrap_mode(j, mode, available_width)
     pilot mut ha = ALIGN_MIN
     if u.grid >= 0 {
@@ -285,6 +286,40 @@ task label_layout(u: Ui, w: WText, wrap_mode: int, halign: int, sense0: int, sel
     } else {
         lb_x = r.x0
     }
+    give back resp
+}
+
+-- Label::layout_in_ui on a wrapping horizontal layout: the text starts after the previous
+-- widget, then continues on the rows below, each row allocated on its own.
+task label_layout_wrapped(u: Ui, j: int, available_width: num, sense: int) -> Response {
+    pilot cursor = u.cursor
+    pilot first_row_indentation = fsub(available_width, width(ui_available_rect_before_wrap(u)))
+    job_wrap_mode(j, WRAP_WRAP, available_width)
+    job_set_first_row_min_height(j, height(cursor))
+    job_set_align(j, ALIGN_MIN, false)
+    pilot first = job_first_section(j)
+    if first >= 0 { section_set_leading(first, first_row_indentation) }
+    pilot g = layout_job(j, in_ppp)
+    pilot px = u.max_rect.x0
+    pilot py = u.cursor.y0
+    pilot r0 = gl_row(g, 0)
+    pilot mut gx = 0.0
+    if rw_get(r0, R_NG) > 0.0 { gx = gy_get(rw_get(r0, R_G0).to_int(), G_X) }
+    pilot first_rect = ERect { x0: fadd(px, fadd(rw_get(r0, R_X), gx)), y0: fadd(py, rw_get(r0, R_Y)), x1: fadd(px, fadd(rw_get(r0, R_X), rw_get(r0, R_SX))), y1: fadd(py, fadd(rw_get(r0, R_Y), rw_get(r0, R_SY))) }
+    pilot resp = ui_allocate_rect(u, first_rect, sense)
+    resp.intrinsic_w = gl_get(g, L_ISX)
+    resp.intrinsic_h = gl_get(g, L_ISY)
+    for each k in 1..gl_rows(g) {
+        pilot rk = gl_row(g, k)
+        pilot rr = ERect { x0: fadd(px, rw_get(rk, R_X)), y0: fadd(py, rw_get(rk, R_Y)), x1: fadd(px, fadd(rw_get(rk, R_X), rw_get(rk, R_SX))), y1: fadd(py, fadd(rw_get(rk, R_Y), rw_get(rk, R_SY))) }
+        response_union(resp, ui_allocate_rect(u, rr, sense))
+        -- Response::union forgets the intrinsic size.
+        resp.intrinsic_w = 0.0 / 0.0
+        resp.intrinsic_h = 0.0 / 0.0
+    }
+    lb_galley = g
+    lb_x = px
+    lb_y = py
     give back resp
 }
 
