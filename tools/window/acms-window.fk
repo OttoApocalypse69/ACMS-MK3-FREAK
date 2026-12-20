@@ -11,9 +11,9 @@
 -- "none" for no files).
 use self::atlas::{TF_TWO_COVERAGE, at_new}
 use self::font::{fn_forget_allocations}
-use self::app::{app_init, app_frame_at, app_file_new, app_use_files, app_exit, app_flags}
-use self::glx::{gw_open, gw_close, gw_swap, gw_poll, gw_error, gw_closed, gw_close_asked, gw_w, gw_h}
-use self::input::{out_close, out_cancel_close}
+use self::app::{app_init, app_frame_at, app_file_new, app_use_files, app_use_system_clipboard, app_exit, app_flags}
+use self::glx::{gw_open, gw_close, gw_swap, gw_poll, gw_error, gw_closed, gw_close_asked, gw_w, gw_h, gw_clip_set_text}
+use self::input::{out_close, out_cancel_close, out_has_copy, out_copy, out_copy_taken}
 use self::gpaint::{gp_tessellate, gp_sync_textures, gp_fill, gp_draw}
 use self::inputscript::{script_load, script_queue}
 
@@ -41,6 +41,7 @@ task main() {
     if config != "none" { app_use_files(config) }
     read_size(process::env("ACMS_NEW"))
     app_file_new(nw_w, nw_h)
+    app_use_system_clipboard()
     if not gw_open(1280, 800, "ACMS") {
         say "acms-window: " + gw_error
         process::exit(1)
@@ -64,6 +65,11 @@ task main() {
         app_frame_at(gw_w.to_num(), gw_h.to_num(), now)
         -- ViewportCommand::Close, or the close button unless the app said CancelClose.
         if out_close or (gw_close_asked and not out_cancel_close) { closing = true }
+        -- OutputCommand::CopyText: copied text goes to the system clipboard.
+        if out_has_copy {
+            gw_clip_set_text(out_copy)
+            out_copy_taken()
+        }
         gp_tessellate(1.0)
         gp_sync_textures()
         gp_fill(1.0)
