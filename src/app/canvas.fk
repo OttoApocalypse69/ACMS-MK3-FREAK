@@ -34,7 +34,7 @@ use self::shapes::{SK_OUTSIDE, SK_INSIDE}
 use self::ui::{Ui, Response, Painter, ui_horizontal_wrapped_begin, ui_scope_end, ui_style_mut, ui_add_space, ui_available_rect_before_wrap, ui_allocate_rect, painter_with_clip, painter_rect_filled, painter_rect_stroke, painter_image, painter_hline, painter_vline, painter_line_segment}
 use self::widgets::{wt, button_new, button_small, button_ui, selectable_label}
 use self::containers::{frame_new, frame_inner_margin, frame_begin, frame_end}
-use self::textures::{tx_load, tx_set, tx_free}
+use self::textures::{tx_load, tx_set, tx_set_region, tx_free}
 use self::ecolor::{color32_from_rgba_unmultiplied}
 use self::appstate::{AppState, view_zoom}
 use self::commands::{cmd_run, cmd_run0}
@@ -158,11 +158,16 @@ task sprite_texture(cv: CanvasView, ed: int) -> int {
     frame_cache_note_revision(cv.cache, doc_revision(d))
     if not current { frame_cache_invalidate(cv.cache) }
     pilot redrawn = frame_cache_refresh(cv.cache, s, frame, ov_layer, ov_frame, ov_buf, damage)
-    -- The whole picture goes up again whenever any of it changed (TextureHandle::set_partial
-    -- is not ported; the picture is the same).
+    -- What was redrawn goes up (TextureHandle::set_partial); a new picture goes up whole.
     if not current or redrawn.w > 0 {
         pilot img = frame_cache_image(cv.cache)
-        if cv.sprite_tex < 0 { cv.sprite_tex = tx_load(img, false, false) } else { tx_set(cv.sprite_tex, img) }
+        if cv.sprite_tex < 0 {
+            cv.sprite_tex = tx_load(img, false, false)
+        } else if not current {
+            tx_set(cv.sprite_tex, img)
+        } else {
+            tx_set_region(cv.sprite_tex, img, redrawn.x, redrawn.y, redrawn.w, redrawn.h)
+        }
         cv.sprite_gen = generation
         cv.sprite_w = sprite_width(s)
         cv.sprite_h = sprite_height(s)
