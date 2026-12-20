@@ -11,7 +11,7 @@
 --
 -- Not ported yet: the scripting, settings and recovery commands and fun.flappy.
 use self::heap::{hp_get, hp_len}
-use self::command::{PARAM_BOOL, PARAM_INT, PARAM_FLOAT, PARAM_TEXT, PARAM_COLOR, CE_FAILED, ce_failed, ce_message, ce_disabled, cmd_new, cmd_param, cmd_optional_param, cmd_enabled_when, cmd_name, cmd_action, cmd_enabled_code, reg_new, reg_register, reg_get, reg_check, params_new, params_free, params_has, params_int, params_bool, params_text, params_color, params_float, params_is_empty, params_clone, params_with_bool}
+use self::command::{PARAM_BOOL, PARAM_INT, PARAM_FLOAT, PARAM_TEXT, PARAM_COLOR, CE_FAILED, ce_failed, ce_message, ce_disabled, cmd_new, cmd_hidden, cmd_param, cmd_optional_param, cmd_enabled_when, cmd_name, cmd_action, cmd_enabled_code, reg_new, reg_register, reg_get, reg_check, params_new, params_free, params_has, params_int, params_bool, params_text, params_color, params_float, params_is_empty, params_clone, params_with_bool}
 use self::fmath::{f32r}
 use self::sprite::{sprite_new, sprite_width, sprite_height, sprite_error_text}
 use self::stroke::{BRUSH_ROUND, BRUSH_SQUARE, brush_set_shape, brush_set_size}
@@ -32,6 +32,7 @@ use self::cmd_edit::{edit_owns, edit_run, edit_register, edit_enabled}
 use self::cmd_pixel::{pixel_owns, pixel_run, pixel_register, pixel_enabled}
 use self::cmd_tile::{tile_owns, tile_run, tile_register, tile_enabled}
 use self::scripting::{script_owns, script_run, script_register, script_enabled}
+use self::flappy::{flappy_toggle}
 use self::recovery::{recovery_owns, recovery_run, recovery_register, recovery_enabled}
 use self::settings::{LAYOUT_DEFAULT, settings_owns, settings_run, settings_register, settings_enabled, settings_set_layout, settings_save_preferences, settings_note_recent}
 
@@ -67,6 +68,7 @@ pilot A_VIEW_TOGGLE_THEME = 626
 pilot A_VIEW_RESET_LAYOUT = 627
 pilot A_VIEW_CLEAR_LOG = 628
 pilot A_APP_QUIT = 629
+pilot A_FUN_FLAPPY = 630
 -- tool.<id>: 700 + the tool's place among the editor's tools.
 pilot A_TOOL_FIRST = 700
 
@@ -538,6 +540,10 @@ task base_run(st: AppState, action: int, p: int) -> int {
         log_clear()
         give back 0
     }
+    if action == A_FUN_FLAPPY {
+        flappy_toggle(st)
+        give back 0
+    }
     if action == A_APP_QUIT {
         if not must_confirm_discard(st, "app.quit", p) { st.quit_requested = true }
         give back 0
@@ -588,6 +594,7 @@ task commands_new() -> int {
         reg_register(r, cmd_new("tool.{id}", "Tool: {name}", A_TOOL_FIRST + i))
     }
     script_register(r)
+    reg_register(r, cmd_hidden(cmd_new("fun.flappy", "Flappy Pencil", A_FUN_FLAPPY)))
     settings_register(r)
     recovery_register(r)
     reg_register(r, cmd_optional_param(cmd_new("file.import_aseprite", "Import Aseprite File…", A_IMPORT_ASEPRITE), "path", PARAM_TEXT))
