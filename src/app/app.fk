@@ -38,6 +38,7 @@ use self::layouts::{P_CANVAS, P_TOOLS, P_TOOL_OPTIONS, P_COLOUR, P_PALETTE, P_LA
 use self::dock::{dock_tab_info, dock_tab_body_override, acms_dock_style, dock_begin, dock_next, dock_tab, dock_tab_ui, dock_leaf_end, dock_end}
 use self::appstate::{AppState, DLG_NONE, KC_BIND, KC_UNBIND, KC_CLEAR, KC_RESET, kc_kind, kc_command, kc_keys, kc_clear, log_push, app_state_new, st_any_unsaved_changes, st_tick_playback, st_open_document, st_document_title, st_title_of}
 use self::commands::{commands_new, cmd_run, cmd_run0}
+use self::recovery::{recovery_reset, recovery_check_at_start, recovery_clean_exit, recovery_tick}
 use self::command::{reg_get, params_new, params_with_int, params_free}
 use self::editor::{ed_document_id_at}
 use self::timeline::{TimelineUi, timeline_ui_new, timeline}
@@ -61,6 +62,7 @@ pilot mut app_closing = false
 
 task app_init() -> void {
     app_closing = false
+    recovery_reset()
     app_theme = THEME_DARK
     app_colour = colour_ui_new()
     app_flags = app_state_new()
@@ -77,6 +79,7 @@ task app_init() -> void {
 task app_use_files(dir: word) -> void {
     if dir == "" { settings_paths_user(app_flags) } else { settings_paths_in_dir(app_flags, dir) }
     settings_load(app_flags)
+    recovery_check_at_start(app_flags)
     app_theme = app_flags.theme
     app_load_keymap(app_flags.p_keymap)
     -- The binding is kept: the chord is the user's choice, and pressing it says the same.
@@ -185,6 +188,7 @@ task app_use_system_clipboard() -> void {
 -- What has to happen when the app closes normally.
 task app_exit() -> void {
     settings_save_session(app_flags)
+    recovery_clean_exit(app_flags)
 }
 
 -- AppState::open_document.
@@ -340,6 +344,9 @@ task app_pass_at(w: num, h: num, time: num) -> void {
     }
     -- A playing animation moves on with the clock, and asks to be drawn again when its
     -- next frame is due.
+    -- So does autosave: an idle app draws nothing, and would never get round to it.
+    pilot autosave_wait = recovery_tick(app_flags, time)
+    if autosave_wait >= 0.0 { ctx_request_repaint_after(autosave_wait) }
     pilot wait = st_tick_playback(app_flags, time)
     if wait >= 0 { ctx_request_repaint_after(wait.to_num() / 1000.0) }
     -- A dialog is modal: shortcuts wait until it is closed.
