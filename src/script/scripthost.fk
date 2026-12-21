@@ -107,6 +107,8 @@ task sh_reset() -> void {
     sh_group_stroke = false
     sh_may_ask = false
     sh_free_images()
+    sh_forget_after(0, 0)
+    sh_reserved.clear()
 }
 
 task sh_clear_output() -> void {
@@ -138,6 +140,92 @@ task sh_say(text: word) -> void {
     }
     sh_output_bytes = sh_output_bytes + line.byte_length()
     sh_output.push(line)
+}
+
+-- Notes that the engine left out some of what a script printed.
+task sh_say_cut() -> void {
+    if sh_output_cut { give back }
+    sh_output_cut = true
+    sh_output.push("(the script printed too much; the rest was left out)")
+}
+
+------------------------------------------------------------------------------------------
+-- What scripts registered: commands (filters are commands too) and tools, in the order they
+-- did, and the ids of the application's own commands, which no script may take.
+
+pilot mut sh_cmd_id: List<word> = []
+pilot mut sh_cmd_name: List<word> = []
+pilot mut sh_tool_id: List<word> = []
+pilot mut sh_tool_name: List<word> = []
+pilot mut sh_reserved: List<word> = []
+
+-- Whether a command may be registered; `what` is the task that is asked to.
+task sh_check_command(what: word, id: word) -> int {
+    if id == "" { give back sh_refuse(what + " needs an id") }
+    if sh_cmd_id.contains(id) { give back sh_refuse("{what}: `{id}` is registered already") }
+    if sh_reserved.contains(id) { give back sh_refuse("{what}: `{id}` is a command of the application") }
+    give back 0
+}
+
+task sh_check_tool(id: word) -> int {
+    if id == "" { give back sh_refuse("register_tool needs an id") }
+    if sh_tool_id.contains(id) { give back sh_refuse("register_tool: `{id}` is registered already") }
+    give back 0
+}
+
+-- A name left out is the id.
+task sh_add_command(id: word, name: word) -> void {
+    sh_cmd_id.push(id)
+    if name == "" { sh_cmd_name.push(id) } else { sh_cmd_name.push(name) }
+}
+
+task sh_add_tool(id: word, name: word) -> void {
+    sh_tool_id.push(id)
+    if name == "" { sh_tool_name.push(id) } else { sh_tool_name.push(name) }
+}
+
+task list_index(xs: List<word>, w: word) -> int {
+    for each i in 0..xs.length() {
+        if xs[i] == w { give back i }
+    }
+    give back -1
+}
+
+-- What a tool is called; its id if there is none of that id.
+task sh_tool_title(id: word) -> word {
+    pilot i = list_index(sh_tool_id, id)
+    if i < 0 { give back id }
+    give back sh_tool_name[i]
+}
+
+-- Takes back a command the application could not add, so that the script does not answer to
+-- the id in place of whatever has it.
+task sh_forget_command(id: word) -> void {
+    pilot at = list_index(sh_cmd_id, id)
+    if at < 0 { give back }
+    pilot mut ids: List<word> = []
+    pilot mut names: List<word> = []
+    for each i in 0..sh_cmd_id.length() {
+        if i != at {
+            ids.push(sh_cmd_id[i])
+            names.push(sh_cmd_name[i])
+        }
+    }
+    sh_cmd_id = ids
+    sh_cmd_name = names
+}
+
+-- Forgets what was registered after the first so many commands and tools: a script that
+-- fails while loading leaves nothing behind.
+task sh_forget_after(commands: int, tools: int) -> void {
+    while sh_cmd_id.length() > commands {
+        sh_cmd_id.pop()
+        sh_cmd_name.pop()
+    }
+    while sh_tool_id.length() > tools {
+        sh_tool_id.pop()
+        sh_tool_name.pop()
+    }
 }
 
 ------------------------------------------------------------------------------------------
