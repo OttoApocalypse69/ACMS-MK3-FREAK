@@ -402,6 +402,11 @@ task global_slot(name: int) -> int {
     give back id
 }
 
+-- whether the binding in a global slot refuses assignment
+task set_fixed(g: int, fixed_: bool) -> void {
+    if fixed_ { gl_fixed[g] = 1 } else { gl_fixed[g] = 0 }
+}
+
 task global_set(g: int, t: int, i: int, f: num) -> void {
     gl_t[g] = t
     gl_i[g] = i
@@ -1065,11 +1070,21 @@ fixed pilot TD_TASK = 12
 pilot mut td_kind: List<int> = []
 pilot mut td_name: List<int> = []
 pilot mut td_text: List<word> = []
+-- the shape, variant or doctrine a TD_NAMED meant where it was written, -1 = not known yet
+pilot mut td_type: List<int> = []
+pilot mut td_doc: List<int> = []
 
 task tdesc_new(kind: int, name: int, text: word) -> int {
     td_kind.push(kind)
     td_name.push(name)
     td_text.push(text)
+    if kind == TD_NAMED {
+        td_type.push(nm_type[name])
+        td_doc.push(nm_doc[name])
+    } else {
+        td_type.push(0 - 1)
+        td_doc.push(0 - 1)
+    }
     give back td_kind.length() - 1
 }
 
@@ -1141,7 +1156,6 @@ pilot mut ev_fn: List<int> = []
 pilot mut ev_busy: List<int> = []
 
 -- compile-time facts about globals
-pilot mut gc_fixed_names: List<int> = []
 pilot mut gc_type_of: List<int> = []
 pilot mut c_main_proto = 0 - 1
 
@@ -2113,7 +2127,7 @@ task name_ref(allow_assign: bool) -> void {
                 ann = lc_type[la]
             }
         } else {
-            is_fixed = gc_fixed_names.contains(name)
+            is_fixed = gl_fixed[idx] == 1
             ann = gc_type_of[idx]
         }
         if is_fixed {
@@ -2646,7 +2660,7 @@ task pilot_decl() -> void {
             repeat while k >= 0 {
                 pilot g = top_slot(names[k])
                 emit1(OP_SET_GLOBAL, g)
-                if fixed_ { gc_fixed_names.push(names[k]) }
+                set_fixed(g, fixed_)
                 k -= 1
             }
         } else {
@@ -2679,7 +2693,7 @@ task pilot_decl() -> void {
     if global_ctx {
         pilot g = top_slot(name)
         emit1(OP_SET_GLOBAL, g)
-        if fixed_ { gc_fixed_names.push(name) }
+        set_fixed(g, fixed_)
         gc_type_of[g] = td
         if fore { c_warnings.push("foreshadow at top level is never checked: {w}") }
     } else {
@@ -2702,7 +2716,7 @@ task task_decl() -> void {
         pilot f = compile_function(FN_TASK, name, false)
         pilot g = top_slot(name)
         global_set(g, T_FUNC, f, 0.0)
-        gc_fixed_names.push(name)
+        set_fixed(g, true)
         if name == N_MAIN { c_main_proto = ob_a[f] }
     } else {
         -- a local task: declare first so it can call itself
@@ -4716,8 +4730,12 @@ task check_type_op(td: int) -> void {
     else if k == TD_TASK { good = t == T_FUNC or t == T_NATIVE or t == T_BOUND }
     else if k == TD_NAMED {
         pilot name = td_name[td]
-        pilot ty = nm_type[name]
-        pilot dc = nm_doc[name]
+        pilot mut ty = td_type[td]
+        pilot mut dc = td_doc[td]
+        if ty < 0 and dc < 0 {
+            ty = nm_type[name]
+            dc = nm_doc[name]
+        }
         if ty >= 0 {
             good = is_type(t, i, ty)
         } else if dc >= 0 {
@@ -5939,7 +5957,7 @@ task def_global(name: word, code: int, arity: int) -> void {
     pilot n = native_new(name, code, arity, 0)
     pilot g = global_slot(name_id(name))
     global_set(g, T_NATIVE, n, 0.0)
-    gc_fixed_names.push(name_id(name))
+    set_fixed(g, true)
 }
 
 task def_method(tag: int, name: word, code: int, arity: int) -> void {
@@ -7892,8 +7910,10 @@ task fks_reset_state() -> void {
     td_kind.clear()
     td_name.clear()
     td_text.clear()
+    td_type.clear()
+    td_doc.clear()
+    sp_drop_all()
     c_warnings.clear()
-    gc_fixed_names.clear()
     gc_type_of.clear()
     mod_path.clear()
     mod_ns.clear()
@@ -7943,6 +7963,7 @@ task fks_reset() -> void {
     N_ARGS = name_id("__args")
     N_TMP = name_id(" tmp")
     std_install()
+    global_slot(N_ARGS)
     builtin_doctrine("Add", "add")
     builtin_doctrine("Sub", "sub")
     builtin_doctrine("Mul", "mul")
@@ -8074,6 +8095,151 @@ task fks_load(name: word, source: word) -> bool {
     }
     api_entry = entry
     give back true
+}
+
+-- ── spaces: units with globals and types of their own ───────────────────
+-- What a unit loaded into a space declares at its top level (tasks, bindings, imports,
+-- shapes, variants, doctrines) is bound only for units of that space. It sees everything
+-- loaded with fks_load, and may reuse those names without touching them.
+
+-- the bindings of every space: (space, name) -> slot, type, doctrine (-1 = none)
+pilot mut sp_space: List<word> = []
+pilot mut sp_name: List<int> = []
+pilot mut sp_glob: List<int> = []
+pilot mut sp_type: List<int> = []
+pilot mut sp_doc: List<int> = []
+-- the bindings a load into a space has covered up
+pilot mut cu_name: List<int> = []
+pilot mut cu_glob: List<int> = []
+pilot mut cu_type: List<int> = []
+pilot mut cu_doc: List<int> = []
+
+task sp_drop_all() -> void {
+    sp_space.clear()
+    sp_name.clear()
+    sp_glob.clear()
+    sp_type.clear()
+    sp_doc.clear()
+}
+
+task sp_find(space: word, name: int) -> int {
+    for each k in 0..sp_name.length() {
+        if sp_name[k] == name and sp_space[k] == space { give back k }
+    }
+    give back 0 - 1
+}
+
+-- remembers what a name means outside the space, once per load
+task sp_cover(name: int) -> void {
+    if cu_name.contains(name) { give back }
+    cu_name.push(name)
+    cu_glob.push(nm_glob[name])
+    cu_type.push(nm_type[name])
+    cu_doc.push(nm_doc[name])
+}
+
+-- the names a unit declares at its top level; types are always declared afresh
+task sp_cover_declared(space: word, source: word) -> void {
+    copy_tokens_for_names(source)
+    for each k in 0..c_modnames.length() {
+        pilot nm = c_modnames[k]
+        sp_cover(nm)
+        if sp_find(space, nm) < 0 or sp_glob[sp_find(space, nm)] < 0 { nm_glob[nm] = 0 - 1 }
+    }
+    c_modnames.clear()
+    if lex_error() != "" { give back }
+    pilot n = ck_kind.length()
+    pilot mut depth = 0
+    for each j in 0..n - 1 {
+        pilot t = ck_text[j]
+        if ck_kind[j] == TK_PUNCT_ {
+            if t == "{" { depth += 1 }
+            if t == "}" { depth -= 1 }
+        }
+        if ck_kind[j] == TK_NAME_ and depth == 0 {
+            if ck_kind[j + 1] == TK_NAME_ and (t == "shape" or t == "variant" or t == "doctrine") {
+                pilot nm = name_id(ck_text[j + 1])
+                sp_cover(nm)
+                nm_type[nm] = 0 - 1
+                nm_doc[nm] = 0 - 1
+            }
+            if t == "use" {
+                -- every name of the import; a namespace among them is no global, so no harm
+                pilot mut q = j + 1
+                pilot mut braces = 0
+                repeat while q < n - 1 and (braces > 0 or ck_nl[q] == 0) {
+                    if ck_kind[q] == TK_PUNCT_ and ck_text[q] == "{" { braces += 1 }
+                    if ck_kind[q] == TK_PUNCT_ and ck_text[q] == "}" { braces -= 1 }
+                    if ck_kind[q] == TK_NAME_ {
+                        pilot nm = name_id(ck_text[q])
+                        sp_cover(nm)
+                        if sp_find(space, nm) < 0 { nm_glob[nm] = 0 - 1 }
+                    }
+                    q += 1
+                }
+            }
+        }
+    }
+}
+
+-- Compiles a script into a space (any word but ""); a later unit of the same space goes on
+-- with its bindings. false + fks_error() on a load error.
+task fks_load_into(space: word, name: word, source: word) -> bool {
+    ensure_ready()
+    cu_name.clear()
+    cu_glob.clear()
+    cu_type.clear()
+    cu_doc.clear()
+    for each k in 0..sp_name.length() {
+        if sp_space[k] == space {
+            pilot nm = sp_name[k]
+            sp_cover(nm)
+            if sp_glob[k] >= 0 { nm_glob[nm] = sp_glob[k] }
+            if sp_type[k] >= 0 or sp_doc[k] >= 0 {
+                nm_type[nm] = sp_type[k]
+                nm_doc[nm] = sp_doc[k]
+            }
+        }
+    }
+    sp_cover_declared(space, source)
+    pilot first_slot = gl_t.length()
+    pilot loaded = fks_load(name, source)
+    -- a name met for the first time belongs to the space too: it may be declared later
+    for each g in first_slot..gl_t.length() {
+        if not cu_name.contains(gl_name[g]) {
+            cu_name.push(gl_name[g])
+            cu_glob.push(0 - 1)
+            cu_type.push(nm_type[gl_name[g]])
+            cu_doc.push(nm_doc[gl_name[g]])
+        }
+    }
+    for each k in 0..cu_name.length() {
+        pilot nm = cu_name[k]
+        pilot mut own_glob = nm_glob[nm]
+        pilot mut own_type = nm_type[nm]
+        pilot mut own_doc = nm_doc[nm]
+        if own_glob == cu_glob[k] { own_glob = 0 - 1 }
+        if own_type == cu_type[k] and own_doc == cu_doc[k] {
+            own_type = 0 - 1
+            own_doc = 0 - 1
+        }
+        pilot at = sp_find(space, nm)
+        if at >= 0 {
+            sp_glob[at] = own_glob
+            sp_type[at] = own_type
+            sp_doc[at] = own_doc
+        } else if own_glob >= 0 or own_type >= 0 or own_doc >= 0 {
+            sp_space.push(space)
+            sp_name.push(nm)
+            sp_glob.push(own_glob)
+            sp_type.push(own_type)
+            sp_doc.push(own_doc)
+        }
+        nm_glob[nm] = cu_glob[k]
+        nm_type[nm] = cu_type[k]
+        nm_doc[nm] = cu_doc[k]
+    }
+    give back loaded
 }
 
 task finish_run(st: int) -> int {

@@ -1,7 +1,7 @@
 -- The vendored FreakScript as ACMS uses it: host tasks, the line a curse is named after when
 -- it is raised in a library unit, and the time limit (src/fks/README.md).
 use std::test::{test_assert}
-use self::core::{fks_reset, fks_host_task, fks_load, fks_run, fks_resume, fks_host_name, fks_arg_int, fks_return_int, fks_error, fks_error_line, fks_error_file, fks_capture_output, fks_output, fks_set_time_limit, fks_out_of_time_text}
+use self::core::{fks_reset, fks_host_task, fks_load, fks_load_into, fks_run, fks_resume, fks_host_name, fks_arg_int, fks_return_int, fks_error, fks_error_line, fks_error_file, fks_capture_output, fks_clear_output, fks_output, fks_set_time_limit, fks_out_of_time_text}
 
 task run_answering() -> int {
     pilot mut st = fks_run()
@@ -39,7 +39,42 @@ task a_run_past_the_time_limit_is_stopped() -> void {
     test_assert("for its time", fks_error() == fks_out_of_time_text())
 }
 
+task say_in(space: word, source: word) -> word {
+    fks_clear_output()
+    if not fks_load_into(space, space + ".fks", source) { give back "load: {fks_error()}" }
+    if fks_run() != 0 { give back "curse: {fks_error()}" }
+    give back fks_output()
+}
+
+task spaces_keep_their_names_apart() -> void {
+    fks_reset()
+    fks_capture_output(true)
+    test_assert("shared loads", fks_load("shared.fks", "fixed pilot unit = 10\nshape Item \{ n: int \}\ntask shared_size(i: Item) \{ give back i.n * unit \}\n"))
+    test_assert("shared runs", fks_run() == 0)
+    -- the same names in two spaces and outside
+    test_assert("a", say_in("a", "fixed pilot size = 2\npilot mut unit = 1\nunit += 1\nshape Item \{ tag: word \}\ntask name(i: Item) \{ give back i.tag \}\nsay \"\{name(Item \{ tag: \"a\" \})\} \{unit\} \{size\}\"\n") == "a 2 2\n")
+    test_assert("b", say_in("b", "pilot mut size = 5\nsize = 6\ntask name() \{ give back shared_size(Item \{ n: 3 \}) \}\nsay \"\{name()\} \{size\}\"\n") == "30 6\n")
+    -- a later unit of a space goes on with its names, and may declare them again
+    test_assert("a goes on", say_in("a", "say \"\{unit\} \{name(Item \{ tag: \"z\" \})\}\"\n") == "2 z\n")
+    test_assert("still fixed", say_in("a", "size = 3\n") == "load: 'size' is fixed. This binding was sworn to silence.")
+    test_assert("declared again", say_in("a", "pilot mut size = 3\nsize = 4\nsay size\n") == "4\n")
+    test_assert("a task may come later", say_in("c", "task early() \{ give back late() \}\n") == "")
+    test_assert("and is found", say_in("c", "task late() \{ give back 7 \}\nsay early()\n") == "7\n")
+    -- nothing leaks out
+    test_assert("outside", say_in("d", "say \"\{unit\} \{shared_size(Item \{ n: 1 \})\}\"\n") == "10 10\n")
+    pilot leak = say_in("d", "say late()\n")
+    test_assert("late is c's", leak.starts_with("curse:"))
+    pilot wrong = say_in("a", "shared_size(Item \{ tag: \"mine\" \})\n")
+    say wrong
+    test_assert("a's Item is not the shared one", wrong.starts_with("curse: Expected Item, got Item"))
+    -- main and imports are per space as well
+    test_assert("main 1", say_in("m1", "use std::math::\{floor\}\ntask main() \{ say floor(1.5) \}\n") == "1\n")
+    test_assert("main 2", say_in("m2", "task floor(x) \{ give back \"mine\" \}\ntask main() \{ say floor(1.5) \}\n") == "mine\n")
+    test_assert("no main", say_in("m3", "say 1\n") == "1\n")
+}
+
 task main() {
+    spaces_keep_their_names_apart()
     host_tasks_answer()
     a_curse_in_a_library_unit_names_the_caller()
     a_run_past_the_time_limit_is_stopped()
