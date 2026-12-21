@@ -1,0 +1,28 @@
+-- Mirror Sprite: flips every image layer left to right, in every frame.
+--
+-- Shows how to work on all cels of a sprite as one undo step.
+
+register_command("example.mirror_sprite", "Mirror Sprite", || {
+    pilot sprite = app::active_sprite() or else fail("No sprite is open.")
+
+    app::transaction("Mirror Sprite", || {
+        -- Every picture is read before any is written: linked cels share one picture, and
+        -- flipping as we go would flip it once for every frame it is linked to.
+        pilot work = []
+        for each layer in sprite.layers() {
+            if layer.kind != "image" or layer.locked { continue }
+            for each frame in 0..sprite.frames().length() {
+                pilot cel = layer.cel(frame).unwrap()
+                pilot image = cel.image()
+                pilot flipped = image.clone()
+                for each y in 0..image.height {
+                    for each x in 0..image.width {
+                        flipped.set_pixel(image.width - 1 - x, y, image.get_pixel(x, y))
+                    }
+                }
+                work.push((cel, flipped))
+            }
+        }
+        for each (cel, image) in work { cel.set_image(image) }
+    })
+})

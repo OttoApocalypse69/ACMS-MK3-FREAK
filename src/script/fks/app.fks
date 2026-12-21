@@ -1,0 +1,60 @@
+-- The tasks of `app`: loaded once as the unit "<app>" into the space "app", which scripts
+-- reach as a namespace (`app::fg_color()`). See shared.fks.
+
+-- The sprite being edited, or nobody.
+task active_sprite() {
+    if acms::has_sprite() { give back some(Sprite { }) }
+    give back nobody
+}
+
+-- The selected layer, or nobody.
+task active_layer() {
+    pilot l = acms::active_layer()
+    if l == nobody { give back nobody }
+    give back some(__layer(l))
+}
+
+-- The number of the frame being shown, counted from 0, or nobody.
+task active_frame() {
+    if acms::has_sprite() { give back some(acms::active_frame()) }
+    give back nobody
+}
+
+-- The cel of the selected layer in the frame being shown; nobody for groups and references.
+task active_cel() {
+    pilot l = acms::active_layer()
+    if l == nobody { give back nobody }
+    give back __layer(l).active_cel()
+}
+
+task fg_color() => acms::fg()
+task bg_color() => acms::bg()
+task set_fg_color(color) { acms::set_fg(color) }
+task set_bg_color(color) { acms::set_bg(color) }
+
+-- Runs a command of the application, or one a script registered.
+task command(id) { command_with(id, {}) }
+
+task command_with(id, params) {
+    if type_of(id) != "word" { curse "app::command needs the id of a command" }
+    if type_of(params) != "Map" { curse "app::command_with takes a map of parameters" }
+    if acms::is_registered(id) {
+        __run_command(id)
+        give back
+    }
+    acms::params_begin()
+    for each (name, value) in params { acms::param(name, value) }
+    acms::command(id)
+}
+
+-- Runs `work`; everything it changes is one undo step called `name`.
+task transaction(name, work) {
+    if type_of(name) != "word" or type_of(work) != "task" { curse "app::transaction needs a name and a task" }
+    give back __transaction(name, work)
+}
+
+-- Asks the user for a folder: its path, or nobody if they cancel.
+task choose_folder(title) => acms::choose_folder(title)
+
+-- A folder and a file name put together.
+task join_path(folder, name) => acms::join_path(folder, name)

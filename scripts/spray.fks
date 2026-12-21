@@ -1,0 +1,24 @@
+-- Spray: a tool that scatters dots of the drawing colour around the pointer.
+--
+-- A tool is told when the button goes down, when the pointer moves with the button held,
+-- and when the button is released. Everything it draws from press to release is one undo
+-- step.
+
+fixed pilot RADIUS = 4 -- how far from the pointer a dot can land, in pixels
+fixed pilot DOTS = 6 -- how many dots every event scatters
+
+task spray(event) {
+    pilot cel = app::active_cel()?
+    repeat DOTS times {
+        -- A point picked evenly from a disc around the pointer.
+        pilot angle = math::random() * 2 * math::pi
+        pilot distance = math::sqrt(math::random()) * RADIUS
+        pilot x = event.x + 0.5 + math::cos(angle) * distance
+        pilot y = event.y + 0.5 + math::sin(angle) * distance
+        -- event.color is the foreground colour for the primary button, the background
+        -- colour for the secondary one.
+        cel.set_pixel(x, y, event.color)
+    }
+}
+
+register_tool("spray", "Spray", { "down": spray, "move": spray })

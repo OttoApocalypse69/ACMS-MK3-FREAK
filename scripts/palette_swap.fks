@@ -1,0 +1,53 @@
+-- Palette Swap: replaces one colour with another on every image layer.
+--
+-- Shows how to ask for values with a dialog, and how to change many cels as one undo step.
+
+register_command("example.palette_swap", "Palette Swap…", || {
+    pilot sprite = app::active_sprite() or else fail("No sprite is open.")
+
+    -- show() gives nobody if the user cancels, and `?` then leaves the command.
+    pilot answer = Dialog::new("Palette Swap")
+        .color("from", "Replace", app::fg_color())
+        .color("to", "With", app::bg_color())
+        .check_box("both", "Swap both ways", false)
+        .dropdown("frames", "Frames", ["Every frame", "This frame"])
+        .show()?
+
+    pilot mut frames = 0..sprite.frames().length()
+    if answer["frames"] == "This frame" {
+        pilot now = app::active_frame().unwrap()
+        frames = now..now + 1
+    }
+
+    pilot mut changed = 0
+    app::transaction("Palette Swap", || {
+        -- Every picture is read before any is written: linked cels share one picture, and
+        -- writing as we go would change it once for every frame it is linked to.
+        pilot work = []
+        for each layer in sprite.layers() {
+            if layer.kind != "image" or layer.locked { continue }
+            for each frame in frames {
+                pilot cel = layer.cel(frame).unwrap()
+                pilot image = cel.image()
+                pilot mut touched = false
+                for each y in 0..image.height {
+                    for each x in 0..image.width {
+                        pilot pixel = image.get_pixel(x, y)
+                        if pixel == answer["from"] {
+                            image.set_pixel(x, y, answer["to"])
+                        } else if answer["both"] and pixel == answer["to"] {
+                            image.set_pixel(x, y, answer["from"])
+                        } else {
+                            continue
+                        }
+                        touched = true
+                        changed += 1
+                    }
+                }
+                if touched { work.push((cel, image)) }
+            }
+        }
+        for each (cel, image) in work { cel.set_image(image) }
+    })
+    say "Palette Swap: {changed} pixels changed"
+})

@@ -1,0 +1,210 @@
+-- The part of the ACMS scripting API that is written in FreakScript: what every script finds
+-- among its names, next to the tasks of `app` (app.fks). Everything that touches the
+-- application goes through the host tasks in `acms::` (fksengine.fk). The API is described
+-- in scripts/API-freakscript.md.
+--
+-- Loaded once as the unit "<acms>". A refused request, or a curse here, is named after the
+-- line of the script that called in; names starting with "__" are not visible to scripts.
+
+-- Stops the script and shows the message as it is, without a file and line.
+task fail(message) { acms::fail(message) }
+
+-- Colours ---------------------------------------------------------------------------------
+
+shape Color { r: int, g: int, b: int, a: int }
+impl Color {
+    task rgb(r, g, b) => acms::color(r, g, b, 255)
+    task rgba(r, g, b, a) => acms::color(r, g, b, a)
+    task hex(text) => acms::color_from(text)
+    task to_hex(self) => acms::hex(self)
+}
+
+-- Pictures --------------------------------------------------------------------------------
+
+-- A picture of the script's own. The handle stands for it in the application, which lets go
+-- of the picture when the script has. Must stay the first field.
+shape Image { handle: int, width: int, height: int }
+impl Image {
+    task get_pixel(self, x, y) => acms::image_get(self, x, y)
+    task set_pixel(self, x, y, color) { acms::image_set(self, x, y, color) }
+    task clone(self) => acms::image_clone(self)
+}
+
+-- The sprite ------------------------------------------------------------------------------
+
+shape Cel { layer: int, frame: int }
+impl Cel {
+    task get_pixel(self, x, y) => acms::get_pixel(self.layer, self.frame, x, y)
+    task set_pixel(self, x, y, color) { acms::set_pixel(self.layer, self.frame, x, y, color) }
+    task image(self) => acms::image(self.layer, self.frame)
+    task set_image(self, image) { acms::set_image(self.layer, self.frame, image) }
+}
+
+shape Layer { id: int, name: word, kind: word, visible: bool, opacity: int, locked: bool }
+impl Layer {
+    task cel(self, frame) {
+        if self.kind != "image" and self.kind != "tilemap" { give back nobody }
+        give back some(Cel { layer: self.id, frame: frame })
+    }
+    task active_cel(self) => self.cel(acms::active_frame())
+}
+
+shape Frame { duration: int }
+shape Tag { name: word, from: int, to: int, direction: word, color: Color }
+
+shape Selection { x: int, y: int, width: int, height: int }
+impl Selection {
+    task contains(self, x, y) => acms::selected(x, y)
+}
+
+-- There is one sprite: it always means the sprite that is active right now.
+shape Sprite { }
+impl Sprite {
+    task width(self) => acms::width()
+    task height(self) => acms::height()
+    task layers(self) => acms::layers().map(__layer)
+    task frames(self) => acms::frames().map(|ms| => Frame { duration: ms })
+    task palette(self) => acms::palette().map(acms::color_of_int)
+    task tags(self) => acms::tags().map(|t| => Tag {
+        name: t["name"], from: t["from"], to: t["to"], direction: t["direction"], color: acms::color_of_int(t["color"])
+    })
+    task selection(self) {
+        pilot s = acms::selection()
+        if s == nobody { give back nobody }
+        give back some(Selection { x: s["x"], y: s["y"], width: s["width"], height: s["height"] })
+    }
+}
+
+task __layer(l) {
+    give back Layer {
+        id: l["id"], name: l["name"], kind: l["kind"], visible: l["visible"],
+        opacity: l.get("opacity") or else 255, locked: l.get("locked") or else false
+    }
+}
+
+-- Registered commands, filters and tools --------------------------------------------------
+
+-- What to run, by id. Which ids are registered is the application's to say.
+fixed pilot __commands = {}
+fixed pilot __tools = {}
+
+task __need_task(what, run) {
+    if type_of(run) != "task" { curse "{what} needs a task to run" }
+}
+
+task __transaction(name, work) {
+    acms::begin()
+    pilot answer = work()
+    acms::commit(name)
+    give back answer
+}
+
+task register_command(id, name, run) {
+    acms::check_command("register_command", id, name)
+    __need_task("register_command", run)
+    __commands[id] = run
+    acms::add_command(id, name)
+}
+
+-- A filter changes the picture of the active cel: `run` is given a copy of it, changes that
+-- copy (or gives back another image), and the outcome is written back as one undo step.
+task register_filter(id, name, run) {
+    acms::check_command("register_filter", id, name)
+    __need_task("register_filter", run)
+    __commands[id] = || {
+        pilot layer = acms::active_layer()
+        pilot mut cel = nobody
+        if layer != nobody { cel = __layer(layer).active_cel() }
+        if cel == nobody { fail("There is no cel to work on: open a sprite and select an image layer.") }
+        pilot target = cel.unwrap()
+        __transaction(if name == "" { id } else { name }, || {
+            pilot image = target.image()
+            pilot other = run(image)
+            if other == nobody { target.set_image(image) } else { target.set_image(other) }
+        })
+    }
+    acms::add_command(id, name)
+}
+
+-- What a tool is told about the pointer.
+shape ToolEvent { x: int, y: int, button: word, color: Color, shift: bool, ctrl: bool, alt: bool }
+
+-- `on` holds the tasks to call by phase: "down", "move", "up", each of which may be missing.
+task register_tool(id, name, on) {
+    acms::check_tool(id, name)
+    if type_of(on) != "Map" { curse "register_tool takes a map of tasks: down, move, up" }
+    for each (phase, run) in on {
+        if phase != "down" and phase != "move" and phase != "up" {
+            curse "register_tool: `{phase}` is not one of down, move, up"
+        }
+        if type_of(run) != "task" { curse "register_tool: `{phase}` must be a task" }
+    }
+    __tools[id] = on.copy()
+    acms::add_tool(id, name)
+}
+
+-- Dialogs ---------------------------------------------------------------------------------
+
+shape DialogField { kind: word, id: word, label: word, value: any, lowest: any, highest: any, decimals: any }
+
+shape Dialog { title: word, fields: List<DialogField> }
+impl Dialog {
+    task new(title) {
+        if type_of(title) != "word" { curse "Dialog::new takes a title" }
+        give back Dialog { title: title, fields: [] }
+    }
+    -- A whole number.
+    task number(self, id, label, value, lowest, highest) => __field(self, "number", id, label, value, lowest, highest, 0)
+    -- A number with so many digits after the point.
+    task decimal(self, id, label, value, lowest, highest, decimals) => __field(self, "number", id, label, value, lowest, highest, decimals)
+    task color(self, id, label, value) => __field(self, "color", id, label, value, nobody, nobody, nobody)
+    task text(self, id, label, value) => __field(self, "text", id, label, value, nobody, nobody, nobody)
+    task check_box(self, id, label, value) => __field(self, "check", id, label, value, nobody, nobody, nobody)
+    -- One of a list of words; the first is chosen to begin with.
+    task dropdown(self, id, label, options) => __field(self, "dropdown", id, label, options, nobody, nobody, nobody)
+    -- The same, with another one chosen.
+    task dropdown_at(self, id, label, options, chosen) => __field(self, "dropdown", id, label, options, chosen, nobody, nobody)
+
+    -- Shows the dialog and waits for the user: some map with a value for every id, or nobody
+    -- if they cancelled.
+    task show(self) {
+        acms::dialog_begin(self.title)
+        for each f in self.fields {
+            when f.kind {
+                "number" -> acms::dialog_number(f.id, f.label, f.value, f.lowest, f.highest, f.decimals)
+                "color" -> acms::dialog_color(f.id, f.label, f.value)
+                "text" -> acms::dialog_text(f.id, f.label, f.value)
+                "check" -> acms::dialog_check(f.id, f.label, f.value)
+                _ -> acms::dialog_dropdown(f.id, f.label, f.value, f.lowest)
+            }
+        }
+        if not acms::dialog_show() { give back nobody }
+        pilot answer = {}
+        for each (k, f) in self.fields.enumerate() { answer[f.id] = acms::dialog_value(k) }
+        give back some(answer)
+    }
+}
+
+task __field(dialog, kind, id, label, value, lowest, highest, decimals) {
+    if type_of(id) != "word" { curse "a dialog field needs an id" }
+    if type_of(label) != "word" { curse "dialog field `{id}`: the label must be text" }
+    dialog.fields.push(DialogField { kind, id, label, value, lowest, highest, decimals })
+    give back dialog
+}
+
+-- For the application ---------------------------------------------------------------------
+
+task __run_command(id) {
+    pilot run = __commands[id]
+    run()
+}
+
+task __tool_event(id, phase, x, y, primary, shift, ctrl, alt) {
+    pilot run = __tools[id].get(phase) or else nobody
+    if run == nobody { give back }
+    run(ToolEvent {
+        x, y, shift, ctrl, alt,
+        button: if primary { "primary" } else { "secondary" },
+        color: if primary { acms::fg() } else { acms::bg() }
+    })
+}

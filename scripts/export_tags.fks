@@ -1,0 +1,32 @@
+-- Export Every Tag as a GIF: writes one GIF per tag into a folder you choose.
+--
+-- Shows how a script gets at files: it asks for a folder with app::choose_folder, and may
+-- then name files inside that folder (and nowhere else) when it runs a command.
+
+-- A tag can be called anything; a file cannot.
+fixed pilot PLAIN = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_ "
+
+task file_name(tag) {
+    pilot name = tag.chars().map(|c| => if PLAIN.contains(c) { c } else { "_" }).join("")
+    give back if name == "" { "tag" } else { name }
+}
+
+register_command("example.export_tags", "Export Every Tag as a GIF…", || {
+    pilot sprite = app::active_sprite() or else fail("No sprite is open.")
+    pilot tags = sprite.tags()
+    if tags.is_empty() { fail("This sprite has no tags.") }
+
+    pilot folder = app::choose_folder("Export the tags to")?
+
+    pilot used = {}
+    for each (index, tag) in tags.enumerate() {
+        pilot mut name = file_name(tag.name)
+        if used.has(name) { name = "{name}_{index + 1}" }
+        used[name] = true
+        app::command_with("file.export_gif", {
+            "path": app::join_path(folder, name + ".gif"),
+            "tag": index,
+        })
+    }
+    say "Exported {tags.length()} GIFs to {folder}"
+})

@@ -1,0 +1,676 @@
+-- Port of the tests in acms-script/src/tests.rs, for FreakScript: the scripting API against
+-- a host that is just an editor, with no window and no real commands. The scripts are in
+-- tests/samples/scripts/engine.txt, where braces need no escaping.
+use std::string::{string_contains}
+use std::test::{test_assert, test_assert_word}
+use self::geom::{rect}
+use self::color::{COLOR_TRANSPARENT}
+use self::image::{img_filled, img_free}
+use self::selection::{mask_from_rect}
+use self::layer::{slot, props_set_image, props_opacity, props_blend}
+use self::command::{PARAM_BOOL, PARAM_INT, PARAM_FLOAT, PARAM_TEXT, PARAM_COLOR, params_len, params_kind, params_bool, params_int, params_float, params_text, params_color}
+use self::sprite::{DIR_PINGPONG, sprite_new, sprite_clone, sprite_equal, sprite_free, sprite_pixel, tag_new}
+use self::document::{doc_new, doc_free, doc_sprite, doc_active_layer, doc_active_frame, doc_begin, doc_end, doc_undo, doc_redo, doc_can_undo, doc_in_group, doc_history_len, doc_history_name, doc_layer_props, tx_set_pixels, tx_add_frame, tx_set_frame_duration, tx_add_layer, tx_add_tag, tx_set_selection, tx_update_layer}
+use self::editor::{ed_new, ed_add_document, ed_document, ed_document_mut, ed_primary, ed_secondary, ed_set_primary}
+use self::tools::{PHASE_DOWN, PHASE_MOVE, PHASE_UP}
+use self::scripthost::{FIELD_NUMBER, FIELD_COLOR, FIELD_DROPDOWN, sh_reset, sh_output, sh_clear_output, sh_params, sh_cmd_id, sh_cmd_name, sh_tool_id, sh_reserved, sh_forget_command, sh_img_bytes, sh_dlg_title, sh_dlg_id, sh_dlg_label, sh_dlg_kind, sh_dlg_num, sh_dlg_min, sh_dlg_max, sh_dlg_decimals, sh_dlg_int, sh_dialog_option}
+use self::core::{fks_set_time_limit, fks_set_budget}
+use self::fksengine::{FE_DONE, FE_FAILED, FE_COMMAND, FE_FOLDER, FE_DIALOG, fe_error, fe_command, fe_start, fe_load, fe_run_command, fe_eval, fe_command_done, fe_folder_done, fe_dialog_done, fe_is_waiting, fe_tool_event, fe_tool_cancel}
+
+pilot RED = 0xFF0000FF
+pilot BLUE = 0x0000FFFF
+pilot FOLDER = "/tmp/acms-fks-engine-test"
+
+------------------------------------------------------------------------------------------
+-- The scripts, by name.
+
+pilot mut sources: word = ""
+
+task script(name: word) -> word {
+    if sources == "" { sources = fs::read("tests/samples/scripts/engine.txt") }
+    pilot parts = sources.split("=== ")
+    for each i in 0..parts.length() {
+        pilot part: word = parts[i]
+        if part.starts_with(name + "\n") {
+            pilot n = name.byte_length() + 1
+            give back part.substring(n, part.byte_length() - n)
+        }
+    }
+    test_assert("no script called " + name, false)
+    give back ""
+}
+
+------------------------------------------------------------------------------------------
+-- The host: the commands scripts ran, and the folder the user "picks" when asked.
+
+pilot mut ran: List<word> = []
+pilot mut picked: word = ""
+
+task paint(ed: int, x: int, y: int, w: int, h: int, c: int) -> void {
+    pilot d = ed_document_mut(ed)
+    pilot img = img_filled(w, h, c)
+    doc_begin(d)
+    doc_end(d, "Paint", tx_set_pixels(d, doc_active_layer(d), 0, rect(x, y, w, h), img))
+    img_free(img)
+}
+
+task run_command(ed: int, id: word) -> word {
+    ran.push(id)
+    if id == "test.fail" { give back "it did not work" }
+    -- A command that changes the sprite, as its own undo step.
+    if id == "test.paint" { paint(ed, 7, 7, 1, 1, BLUE) }
+    give back ""
+}
+
+-- Does what a run asks of the application until it ends or shows a dialog.
+task settled(ed: int, status: int) -> int {
+    pilot mut st = status
+    while st == FE_COMMAND or st == FE_FOLDER {
+        if st == FE_COMMAND { st = fe_command_done(ed, run_command(ed, fe_command)) } else { st = fe_folder_done(ed, picked, 0) }
+    }
+    give back st
+}
+
+-- A host with a blank 8 x 8 sprite open, and a fresh engine.
+task setup() -> int {
+    sh_reset()
+    test_assert("the API loads: {fe_error}", fe_start())
+    ran.clear()
+    picked = ""
+    pilot ed = ed_new()
+    ed_add_document(ed, doc_new(sprite_new(8, 8)))
+    give back ed
+}
+
+task pixel(ed: int, x: int, y: int) -> int {
+    pilot d = ed_document(ed)
+    give back sprite_pixel(doc_sprite(d), doc_active_layer(d), doc_active_frame(d), x, y)
+}
+
+task steps(ed: int) -> word {
+    pilot d = ed_document(ed)
+    pilot mut text = ""
+    for each i in 0..doc_history_len(d) {
+        if i > 0 { text = text + "|" }
+        text = text + doc_history_name(d, i)
+    }
+    give back text
+}
+
+task take_output() -> word {
+    pilot mut text = ""
+    for each i in 0..sh_output.length() {
+        if i > 0 { text = text + "|" }
+        text = text + sh_output[i]
+    }
+    sh_clear_output()
+    give back text
+}
+
+-- Runs code as the console would and gives back what it printed.
+task eval(ed: int, code: word) -> word {
+    pilot st = settled(ed, fe_eval(ed, code))
+    if st == FE_FAILED { say "{code}: {fe_error}" }
+    test_assert(code, st == FE_DONE)
+    give back take_output()
+}
+
+task eval_error(ed: int, code: word) -> word {
+    pilot st = settled(ed, fe_eval(ed, code))
+    test_assert("fails: " + code, st == FE_FAILED)
+    take_output()
+    give back fe_error
+}
+
+task check_contains(text: word, part: word) -> void {
+    if not string_contains(text, part) { say "`{text}` has no `{part}`" }
+    test_assert(part, string_contains(text, part))
+}
+
+task load(ed: int, name: word, code: word) -> int {
+    give back settled(ed, fe_load(ed, name, code))
+}
+
+task load_ok(ed: int, name: word, code: word) -> void {
+    pilot st = load(ed, name, code)
+    if st != FE_DONE { say "{name}: {fe_error}" }
+    test_assert("loads " + name, st == FE_DONE)
+}
+
+task load_error(ed: int, name: word, code: word) -> word {
+    test_assert("does not load: " + code, load(ed, name, code) == FE_FAILED)
+    give back fe_error
+}
+
+task run_ok(ed: int, id: word) -> void {
+    pilot st = settled(ed, fe_run_command(ed, id))
+    if st != FE_DONE { say "{id}: {fe_error}" }
+    test_assert("runs " + id, st == FE_DONE)
+}
+
+task tool(ed: int, id: word, phase: int, x: int, y: int) -> int {
+    give back settled(ed, fe_tool_event(ed, id, phase, x, y, true, false, false, false))
+}
+
+------------------------------------------------------------------------------------------
+
+task the_console_prints_values_and_keeps_variables() -> void {
+    pilot ed = setup()
+    test_assert_word("expression", "3", eval(ed, "1 + 2"))
+    test_assert_word("statement", "", eval(ed, "pilot x = 5"))
+    test_assert_word("kept", "10", eval(ed, "x * 2"))
+    test_assert_word("assigned", "", eval(ed, "x = 6"))
+    test_assert_word("said", "hi nobody true", eval(ed, "say \"hi \{nobody\} \{true\}\""))
+    test_assert_word("nobody is quiet", "", eval(ed, "nobody"))
+    test_assert_word("two statements", "6", eval(ed, "pilot y = x; say y"))
+    test_assert_word("order", "a|b", eval(ed, "say \"a\"; say \"b\""))
+    test_assert_word("a task", "", eval(ed, "task twice(n) => n * 2"))
+    test_assert_word("called", "42", eval(ed, "twice(21)"))
+}
+
+task scripts_cannot_reach_the_machine() -> void {
+    pilot ed = setup()
+    check_contains(eval_error(ed, "fs::read(\"/etc/passwd\")"), "did not grant fs")
+    check_contains(eval_error(ed, "fs::list(\"/\")"), "did not grant fs")
+    check_contains(eval_error(ed, "process::run(\"ls\")"), "did not grant process")
+    check_contains(eval_error(ed, "process::env(\"HOME\")"), "did not grant process")
+    check_contains(eval_error(ed, "time::sleep_ms(10000)"), "did not grant time")
+    check_contains(eval_error(ed, "use self::other"), "cannot load other files")
+    -- What is harmless stays.
+    test_assert_word("math", "2", eval(ed, "math::floor(2.5)"))
+    test_assert_word("json", "[1]", eval(ed, "json::stringify([1])"))
+    test_assert_word("random", "true", eval(ed, "math::random() < 1.0"))
+}
+
+task errors_name_the_file_and_line() -> void {
+    pilot ed = setup()
+    test_assert("syntax", load_error(ed, "broken.fks", "pilot x = 1\npilot y = x +\n").starts_with("broken.fks:"))
+    test_assert("run", load_error(ed, "fails.fks", "pilot t = nobody\n\nsay t.x\n").starts_with("fails.fks:3:"))
+    -- A request the application refuses is reported at the line that made it.
+    pilot refused = load_error(ed, "refused.fks", "pilot cel = app::active_cel().unwrap()\ncel.set_pixel(0, 0, \"not a colour\")\n")
+    test_assert_word("refused", "refused.fks:2: `not a colour` is not a colour", refused)
+    -- So is a mistake in a call on an image.
+    pilot image = load_error(ed, "image.fks", "pilot image = app::active_cel().unwrap().image()\n\n\nimage.set_pixel(0, 0, 5)\n")
+    test_assert_word("image", "image.fks:4: expected a colour, not a number", image)
+    test_assert_word("fail", "just this", eval_error(ed, "fail(\"just this\")"))
+    test_assert("console", eval_error(ed, "nothing()").starts_with("console:1:"))
+}
+
+task a_script_that_never_ends_is_stopped() -> void {
+    pilot ed = setup()
+    fks_set_time_limit(50)
+    check_contains(eval_error(ed, "while true \{ \}"), "took too long")
+    -- Nor does it help to keep asking the application, or to search without end.
+    check_contains(eval_error(ed, "while true \{ app::fg_color() \}"), "took too long")
+    check_contains(eval_error(ed, "while true \{ app::command(\"x\") \}"), "took too long")
+    check_contains(eval_error(ed, "\"a\".repeat(10000000).contains(\"a\".repeat(1000) + \"b\")"), "took too long")
+    -- The engine is fine afterwards.
+    test_assert_word("fine", "1", eval(ed, "1"))
+}
+
+task a_script_that_takes_too_much_memory_is_stopped() -> void {
+    pilot ed = setup()
+    fks_set_budget(0, 700000, 2000)
+    check_contains(eval_error(ed, "pilot hoard = []; for each i in 0..1000 \{ hoard.push(\"x\".repeat(1048576) + \"\{i\}\") \}"), "memory")
+    test_assert_word("let go of", "", eval(ed, "hoard = nobody"))
+    check_contains(eval_error(ed, "pilot mut w = \"x\"; while true \{ w = w + w \}"), "memory")
+    test_assert_word("fine", "", eval(ed, "w = nobody"))
+    -- Words nobody holds any more do not count.
+    test_assert_word("dropped", "2000", eval(ed, "pilot mut n = 0; for each i in 0..2000 \{ pilot v = \"x\".repeat(100000); n += 1 \}; say n"))
+}
+
+task a_command_ends_a_stroke_that_is_going_on() -> void {
+    pilot ed = setup()
+    load_ok(ed, "both.fks", script("both"))
+    test_assert("down", tool(ed, "dots", PHASE_DOWN, 4, 4) == FE_DONE)
+    test_assert("drawn", pixel(ed, 4, 4) == RED)
+    -- A command run in the middle of the stroke: the stroke is taken back, the command
+    -- stands on its own.
+    run_ok(ed, "my.dot")
+    test_assert("up", tool(ed, "dots", PHASE_UP, 4, 4) == FE_DONE)
+    test_assert("taken back", pixel(ed, 4, 4) == COLOR_TRANSPARENT)
+    test_assert("the command's", pixel(ed, 0, 0) == BLUE)
+    test_assert_word("steps", "Dot", steps(ed))
+    test_assert("no group", not doc_in_group(ed_document(ed)))
+}
+
+task colours_are_made_compared_and_set() -> void {
+    pilot ed = setup()
+    test_assert_word("rgb", "Color \{ r: 255, g: 0, b: 0, a: 255 \}", eval(ed, "Color::rgb(255, 0, 0)"))
+    test_assert_word("hex", "#ff0000", eval(ed, "Color::rgb(255, 0, 0).to_hex()"))
+    test_assert_word("alpha", "#00ff0080", eval(ed, "Color::hex(\"#00ff0080\").to_hex()"))
+    test_assert_word("fields", "4", eval(ed, "Color::rgba(1, 2, 3, 4).a"))
+    test_assert_word("clamped", "#ff0002", eval(ed, "Color::rgb(300, -5, 1.6).to_hex()"))
+    test_assert_word("equal", "true", eval(ed, "Color::hex(\"ff0000\") == Color::rgb(255, 0, 0)"))
+    test_assert_word("unequal", "false", eval(ed, "Color::hex(\"ff0000\") == Color::rgb(254, 0, 0)"))
+    check_contains(eval_error(ed, "Color::hex(\"nope\")"), "not a colour")
+    check_contains(eval_error(ed, "Color::rgb(\"1\", 2, 3)"), "made of numbers")
+    ed_set_primary(ed, RED)
+    test_assert_word("fg", "#ff0000", eval(ed, "app::fg_color().to_hex()"))
+    eval(ed, "app::set_fg_color(\"#0000ff\"); app::set_bg_color(Color::rgb(1, 2, 3))")
+    test_assert("primary", ed_primary(ed) == BLUE)
+    test_assert("secondary", ed_secondary(ed) == 0x010203FF)
+}
+
+task the_sprite_can_be_read() -> void {
+    pilot ed = setup()
+    pilot d = ed_document_mut(ed)
+    doc_begin(d)
+    pilot mut r = tx_add_frame(d, 1, -1)
+    if r >= 0 { r = tx_set_frame_duration(d, 1, 250) }
+    if r >= 0 { r = tx_add_layer(d, slot(0, 1), "Ink", false) }
+    if r >= 0 { r = tx_add_layer(d, slot(0, 2), "Folder", true) }
+    if r >= 0 { r = tx_add_tag(d, tag_new("walk", 0, 1, DIR_PINGPONG, RED)) }
+    if r >= 0 { r = tx_set_selection(d, mask_from_rect(8, 8, rect(2, 3, 4, 2))) }
+    test_assert("set up", doc_end(d, "Setup", r) >= 0)
+
+    test_assert_word("size", "8 8", eval(ed, "pilot s = app::active_sprite().unwrap(); say \"\{s.width()\} \{s.height()\}\""))
+    test_assert_word("frames", "2 250", eval(ed, "say \"\{s.frames().length()\} \{s.frames()[1].duration\}\""))
+    test_assert_word("layers", "Layer 1:image Ink:image Folder:group", eval(ed, "s.layers().map(|l| => \"\{l.name\}:\{l.kind\}\").join(\" \")"))
+    test_assert_word("a group has no cel", "true", eval(ed, "s.layers()[2].cel(0) == nobody"))
+    test_assert_word("cel", "some(Cel \{ layer: 1, frame: 1 \})", eval(ed, "s.layers()[0].cel(1)"))
+    test_assert_word("active", "some(0) 0", eval(ed, "say \"\{app::active_frame()\} \{app::active_cel().unwrap().frame\}\""))
+    test_assert_word("active layer", "Layer \{ id: 1, name: \"Layer 1\", kind: \"image\", visible: true, opacity: 255, locked: false \}", eval(ed, "app::active_layer().unwrap()"))
+    test_assert_word("tag", "walk 0 1 pingpong #ff0000", eval(ed, "pilot t = s.tags()[0]; say \"\{t.name\} \{t.from\} \{t.to\} \{t.direction\} \{t.color.to_hex()\}\""))
+    test_assert_word("selection", "2 3 4 2 true false", eval(ed, "pilot b = s.selection().unwrap(); say \"\{b.x\} \{b.y\} \{b.width\} \{b.height\} \{b.contains(2, 3)\} \{b.contains(1, 3)\}\""))
+    test_assert_word("palette", "true 255", eval(ed, "say \"\{s.palette().length() > 0\} \{s.palette()[0].a\}\""))
+}
+
+task without_a_sprite_there_is_nothing_to_read() -> void {
+    setup()
+    pilot ed = ed_new()
+    test_assert_word("nothing", "nobody nobody nobody nobody", eval(ed, "say \"\{app::active_sprite()\} \{app::active_layer()\} \{app::active_cel()\} \{app::active_frame()\}\""))
+    check_contains(eval_error(ed, "app::transaction(\"x\", || nobody)"), "no sprite is open")
+}
+
+task pixels_are_read_and_written_through_a_cel() -> void {
+    pilot ed = setup()
+    eval(ed, "pilot cel = app::active_cel().unwrap(); cel.set_pixel(2, 3, \"#ff0000\")")
+    test_assert("written", pixel(ed, 2, 3) == RED)
+    test_assert_word("read", "#ff0000", eval(ed, "cel.get_pixel(2, 3).to_hex()"))
+    test_assert_word("empty", "0", eval(ed, "cel.get_pixel(0, 0).a"))
+    -- Fractions round down; outside the canvas nothing happens.
+    eval(ed, "cel.set_pixel(4.9, 0.2, \"#0000ff\")")
+    test_assert("rounded", pixel(ed, 4, 0) == BLUE)
+    eval(ed, "cel.set_pixel(-1, 99, \"#0000ff\")")
+    test_assert_word("outside", "0", eval(ed, "cel.get_pixel(-1, 99).a"))
+    -- Outside a transaction every change is its own undo step.
+    test_assert_word("steps", "Script|Script", steps(ed))
+    check_contains(eval_error(ed, "app::active_layer().unwrap().cel(9).unwrap().get_pixel(0, 0)"), "there is no frame")
+    check_contains(eval_error(ed, "app::active_layer().unwrap().cel(-1).unwrap().get_pixel(0, 0)"), "counted from 0")
+}
+
+task a_transaction_is_one_undo_step() -> void {
+    pilot ed = setup()
+    pilot before = sprite_clone(doc_sprite(ed_document(ed)))
+    eval(ed, script("transaction"))
+    test_assert_word("steps", "Dots", steps(ed))
+    test_assert("script's", pixel(ed, 5, 5) == RED)
+    test_assert("command's", pixel(ed, 7, 7) == BLUE)
+    test_assert("inner", pixel(ed, 0, 7) == RED)
+    pilot after = sprite_clone(doc_sprite(ed_document(ed)))
+    test_assert("undo", doc_undo(ed_document_mut(ed)))
+    test_assert("undone", sprite_equal(doc_sprite(ed_document(ed)), before))
+    test_assert("redo", doc_redo(ed_document_mut(ed)))
+    test_assert("redone", sprite_equal(doc_sprite(ed_document(ed)), after))
+    test_assert_word("its answer", "8", eval(ed, script("answer_of_transaction")))
+    sprite_free(before)
+    sprite_free(after)
+}
+
+task a_failed_transaction_changes_nothing() -> void {
+    pilot ed = setup()
+    paint(ed, 0, 0, 1, 1, BLUE)
+    pilot before = sprite_clone(doc_sprite(ed_document(ed)))
+    test_assert_word("why", "console:4: stop", eval_error(ed, script("failed_transaction")))
+    test_assert("as before", sprite_equal(doc_sprite(ed_document(ed)), before))
+    test_assert_word("steps", "Paint", steps(ed))
+    test_assert("no group", not doc_in_group(ed_document(ed)))
+    sprite_free(before)
+    -- Whatever is open when a script ends is rolled back, too.
+    eval(ed, script("left_open"))
+    test_assert("closed", not doc_in_group(ed_document(ed)))
+    test_assert("taken back", pixel(ed, 1, 1) == COLOR_TRANSPARENT)
+    test_assert_word("no step", "Paint", steps(ed))
+}
+
+task images_are_copies_written_back_inside_the_selection() -> void {
+    pilot ed = setup()
+    paint(ed, 0, 0, 2, 1, BLUE)
+    eval(ed, script("images"))
+    test_assert("changed", pixel(ed, 1, 0) == RED)
+    test_assert("left", pixel(ed, 0, 0) == BLUE)
+    -- With a selection, only what is inside it is written.
+    pilot d = ed_document_mut(ed)
+    doc_begin(d)
+    doc_end(d, "Select", tx_set_selection(d, mask_from_rect(8, 8, rect(4, 4, 2, 2))))
+    eval(ed, script("images_in_selection"))
+    test_assert("inside", pixel(ed, 4, 4) == RED)
+    test_assert("set_pixel inside", pixel(ed, 5, 5) == BLUE)
+    test_assert("outside", pixel(ed, 3, 4) == COLOR_TRANSPARENT)
+    test_assert("set_pixel outside", pixel(ed, 7, 7) == COLOR_TRANSPARENT)
+    test_assert("still there", pixel(ed, 0, 0) == BLUE)
+    check_contains(eval_error(ed, "cel.set_image(5)"), "expected an image")
+}
+
+task a_locked_layer_refuses_scripts_too() -> void {
+    pilot ed = setup()
+    pilot d = ed_document_mut(ed)
+    pilot l = doc_active_layer(d)
+    doc_begin(d)
+    pilot p = doc_layer_props(d, l)
+    props_set_image(p, props_opacity(p), props_blend(p), true, false)
+    test_assert("locked", doc_end(d, "Lock", tx_update_layer(d, l, p)) >= 0)
+    test_assert_word("refused", "console:2: the layer is locked", eval_error(ed, "pilot cel = app::active_cel().unwrap()\ncel.set_pixel(0, 0, \"#ff0000\")"))
+}
+
+task commands_are_registered_and_run() -> void {
+    pilot ed = setup()
+    load_ok(ed, "mine.fks", script("mine"))
+    test_assert_word("ids", "my.dot|my.twice", sh_cmd_id[0] + "|" + sh_cmd_id[1])
+    test_assert_word("names", "Dot|my.twice", sh_cmd_name[0] + "|" + sh_cmd_name[1])
+    run_ok(ed, "my.dot")
+    test_assert("ran", pixel(ed, 1, 0) == RED)
+    -- One script command running another one is still one step.
+    run_ok(ed, "my.twice")
+    test_assert("ran twice", pixel(ed, 3, 0) == RED)
+    test_assert_word("steps", "Dot|Twice", steps(ed))
+    -- Script commands never went through the application.
+    test_assert("not the app's", ran.length() == 0)
+    test_assert("unknown", fe_run_command(ed, "my.none") == FE_FAILED)
+    check_contains(fe_error, "there is no script command")
+}
+
+task refused_script(ed: int, code: word, reason: word) -> void {
+    pilot why = load_error(ed, "wrong.fks", code)
+    if not why.starts_with("wrong.fks:1:") { say why }
+    test_assert("names the line", why.starts_with("wrong.fks:1:"))
+    check_contains(why, reason)
+}
+
+task a_script_that_fails_to_load_registers_nothing() -> void {
+    pilot ed = setup()
+    load_ok(ed, "good.fks", "register_command(\"good\", \"\", || nobody)")
+    load_error(ed, "bad.fks", script("bad"))
+    test_assert("one command", sh_cmd_id.length() == 1)
+    test_assert("no tools", sh_tool_id.length() == 0)
+    -- The id is free again.
+    load_ok(ed, "again.fks", "register_command(\"half\", \"\", || nobody)")
+    refused_script(ed, "register_command(\"good\", \"\", || nobody)", "registered already")
+    refused_script(ed, "register_command(\"\", \"\", || nobody)", "needs an id")
+    refused_script(ed, "register_command(5, \"\", || nobody)", "needs an id")
+    refused_script(ed, "register_command(\"x\", 5, || nobody)", "name must be text")
+    refused_script(ed, "register_command(\"x\", \"\", 5)", "needs a task to run")
+    refused_script(ed, "register_command(\"x\")", "wants 3 argument(s)")
+    refused_script(ed, "register_tool(\"t\", \"\", \{ \"down\": 5 \})", "must be a task")
+    refused_script(ed, "register_tool(\"t\", \"\", \{ \"donw\": || nobody \})", "is not one of")
+    refused_script(ed, "register_filter(\"f\", \"\", nobody)", "needs a task to run")
+}
+
+task scripts_keep_their_globals_to_themselves() -> void {
+    pilot ed = setup()
+    load_ok(ed, "a.fks", "pilot shared = 1")
+    check_contains(load_error(ed, "b.fks", "say shared"), "shared")
+    load_ok(ed, "c.fks", "pilot shared = 2")
+    -- Nor can one change what another sees, or reach the insides of the API.
+    load_ok(ed, "steal.fks", script("steal"))
+    load_ok(ed, "honest.fks", script("honest"))
+    test_assert_word("untouched", "stolen|#010203", take_output())
+    test_assert_word("the console, too", "plainly", eval_error(ed, "fail(\"plainly\")"))
+    check_contains(eval_error(ed, "__commands"), "__commands")
+    check_contains(eval_error(ed, "impl Cel \{ task image(self) => 1 \}"), "shared by every script")
+}
+
+task a_filter_changes_the_active_cel_as_one_step() -> void {
+    pilot ed = setup()
+    paint(ed, 2, 2, 1, 1, BLUE)
+    load_ok(ed, "filters.fks", script("filters"))
+    pilot before = sprite_clone(doc_sprite(ed_document(ed)))
+    run_ok(ed, "my.red")
+    test_assert("red", pixel(ed, 2, 2) == RED)
+    test_assert_word("steps", "Paint|Redden", steps(ed))
+    doc_undo(ed_document_mut(ed))
+    test_assert("undone", sprite_equal(doc_sprite(ed_document(ed)), before))
+    -- A filter may hand back another image instead of changing the one it got.
+    run_ok(ed, "my.new")
+    test_assert("moved", pixel(ed, 3, 2) == BLUE and pixel(ed, 2, 2) == COLOR_TRANSPARENT)
+    test_assert_word("steps 2", "Paint|Shift", steps(ed))
+    test_assert("bad", fe_run_command(ed, "my.bad") == FE_FAILED)
+    test_assert_word("why", "filters.fks:15: no", fe_error)
+    test_assert_word("steps 3", "Paint|Shift", steps(ed))
+    sprite_free(before)
+    test_assert("no cel", fe_run_command(ed_new(), "my.red") == FE_FAILED)
+    test_assert_word("why no cel", "There is no cel to work on: open a sprite and select an image layer.", fe_error)
+}
+
+task a_tool_stroke_is_one_undo_step() -> void {
+    pilot ed = setup()
+    ed_set_primary(ed, RED)
+    load_ok(ed, "tools.fks", script("tools"))
+    test_assert("two tools", sh_tool_id.length() == 2)
+    pilot before = sprite_clone(doc_sprite(ed_document(ed)))
+    test_assert("down", tool(ed, "dots", PHASE_DOWN, 1, 1) == FE_DONE)
+    test_assert("move", tool(ed, "dots", PHASE_MOVE, 2, 1) == FE_DONE)
+    test_assert("move", tool(ed, "dots", PHASE_MOVE, 3, 1) == FE_DONE)
+    -- The stroke shows while it is drawn, and cannot be undone half way.
+    test_assert("shown", pixel(ed, 2, 1) == RED)
+    test_assert("no undo", not doc_can_undo(ed_document(ed)))
+    test_assert("up", tool(ed, "dots", PHASE_UP, 3, 1) == FE_DONE)
+    test_assert_word("said", "primary false 3", take_output())
+    test_assert_word("steps", "Dots", steps(ed))
+    test_assert("kept", pixel(ed, 3, 1) == RED)
+    doc_undo(ed_document_mut(ed))
+    test_assert("undone", sprite_equal(doc_sprite(ed_document(ed)), before))
+    -- A cancelled stroke leaves nothing.
+    tool(ed, "dots", PHASE_DOWN, 5, 5)
+    fe_tool_cancel(ed)
+    test_assert("cancelled", sprite_equal(doc_sprite(ed_document(ed)), before))
+    test_assert("no group", not doc_in_group(ed_document(ed)))
+    -- Stray events without a press are ignored, and a tool without tasks does nothing.
+    test_assert("stray", tool(ed, "dots", PHASE_MOVE, 5, 5) == FE_DONE)
+    test_assert("stray", tool(ed, "dots", PHASE_UP, 5, 5) == FE_DONE)
+    test_assert("quiet", tool(ed, "quiet", PHASE_DOWN, 5, 5) == FE_DONE)
+    test_assert("quiet", tool(ed, "quiet", PHASE_UP, 5, 5) == FE_DONE)
+    test_assert("nothing", sprite_equal(doc_sprite(ed_document(ed)), before))
+    test_assert("no step", not doc_can_undo(ed_document(ed)))
+    sprite_free(before)
+}
+
+task a_tool_that_fails_takes_its_stroke_back() -> void {
+    pilot ed = setup()
+    load_ok(ed, "fragile.fks", script("fragile"))
+    test_assert("down", tool(ed, "fragile", PHASE_DOWN, 1, 1) == FE_DONE)
+    test_assert("move", tool(ed, "fragile", PHASE_MOVE, 2, 1) == FE_FAILED)
+    test_assert_word("why", "fragile.fks:5: slipped", fe_error)
+    -- The rest of the stroke is ignored, quietly.
+    test_assert("ignored", tool(ed, "fragile", PHASE_MOVE, 3, 1) == FE_DONE)
+    test_assert("ignored", tool(ed, "fragile", PHASE_UP, 3, 1) == FE_DONE)
+    test_assert("taken back", pixel(ed, 1, 1) == COLOR_TRANSPARENT)
+    test_assert_word("no step", "", steps(ed))
+    test_assert("no group", not doc_in_group(ed_document(ed)))
+}
+
+task a_dialog_pauses_the_script_until_it_is_answered() -> void {
+    pilot ed = setup()
+    load_ok(ed, "ask.fks", script("ask"))
+    pilot shown = fe_run_command(ed, "my.ask")
+    if shown == FE_FAILED { say fe_error }
+    test_assert("shown", shown == FE_DIALOG)
+    test_assert("waits", fe_is_waiting())
+    test_assert_word("title", "Settings", sh_dlg_title)
+    test_assert("ids", sh_dlg_id.length() == 6 and sh_dlg_id[0] == "size" and sh_dlg_id[5] == "mode")
+    test_assert_word("label", "Size", sh_dlg_label[0])
+    test_assert_word("no label", "ratio", sh_dlg_label[1])
+    test_assert("number", sh_dlg_kind[0] == FIELD_NUMBER and sh_dlg_num[0] == 3.0 and sh_dlg_min[0] == 1.0 and sh_dlg_max[0] == 8.0 and sh_dlg_decimals[0] == 0)
+    test_assert("decimals", sh_dlg_decimals[1] == 2)
+    test_assert("colour", sh_dlg_kind[2] == FIELD_COLOR and sh_dlg_int[2] == RED)
+    test_assert("dropdown", sh_dlg_kind[5] == FIELD_DROPDOWN and sh_dialog_option(5) == "two")
+    -- The user changes two fields and confirms.
+    sh_dlg_num[0] = 5.0
+    sh_dlg_int[2] = BLUE
+    test_assert("goes on", fe_dialog_done(ed, true) == FE_DONE)
+    test_assert("no longer waits", not fe_is_waiting())
+    test_assert_word("answers", "5 int 0.5 #0000ff abc true two", take_output())
+    test_assert("drawn", pixel(ed, 5, 0) == BLUE)
+    test_assert_word("steps", "After", steps(ed))
+    -- Cancelling gives the script nobody.
+    test_assert("shown again", fe_run_command(ed, "my.ask") == FE_DIALOG)
+    test_assert("cancelled", fe_dialog_done(ed, false) == FE_DONE)
+    test_assert_word("told", "cancelled", take_output())
+    -- With nothing waiting, an answer goes nowhere.
+    test_assert("nowhere", fe_dialog_done(ed, false) == FE_DONE)
+    -- Starting something else drops a script that still waits.
+    test_assert("shown once more", fe_run_command(ed, "my.ask") == FE_DIALOG)
+    eval(ed, "1")
+    test_assert("dropped", not fe_is_waiting())
+}
+
+task a_dialog_cannot_be_shown_everywhere() -> void {
+    pilot ed = setup()
+    -- Not while a script file is loading.
+    test_assert_word("loading", "early.fks:1: a dialog cannot be shown here", load_error(ed, "early.fks", "Dialog::new(\"x\").show()"))
+    -- Not inside a transaction: the undo step would stay open while the user thinks.
+    check_contains(eval_error(ed, "app::transaction(\"x\", || Dialog::new(\"x\").show())"), "cannot be shown here")
+    test_assert("no group", not doc_in_group(ed_document(ed)))
+    -- Not from a tool.
+    load_ok(ed, "asks.fks", script("asks"))
+    test_assert("tool", tool(ed, "asks", PHASE_DOWN, 0, 0) == FE_FAILED)
+    check_contains(fe_error, "cannot be shown here")
+    test_assert("tool up", tool(ed, "asks", PHASE_UP, 0, 0) == FE_DONE)
+    -- A dialog that makes no sense is refused where it is shown.
+    bad_dialog(ed, ".dropdown(\"a\", \"\", [])", "needs options")
+    bad_dialog(ed, ".dropdown(\"a\", \"\", [1])", "options must be text")
+    bad_dialog(ed, ".dropdown_at(\"a\", \"\", [\"b\"], \"c\")", "not one of the options")
+    bad_dialog(ed, ".number(\"a\", \"\", \"b\", 0, 1)", "must be a number")
+    bad_dialog(ed, ".number(\"a\", \"\", 1, 3, 2)", "larger than")
+    bad_dialog(ed, ".text(\"a\", \"\", \"\").text(\"a\", \"\", \"\")", "two fields")
+    bad_dialog(ed, ".color(\"a\", \"\", \"zz\")", "not a colour")
+    bad_dialog(ed, ".check_box(5, \"a\", true)", "needs an id")
+    -- And kept small.
+    check_contains(eval_error(ed, script("many_fields")), "at most 64 fields")
+    check_contains(eval_error(ed, script("many_options")), "at most 256 options")
+    check_contains(eval_error(ed, "Dialog::new(\"t\".repeat(10000)).show()"), "too long")
+}
+
+task bad_dialog(ed: int, fields: word, reason: word) -> void {
+    pilot why = eval_error(ed, "Dialog::new(\"x\")" + fields + ".show()")
+    test_assert("names the line: " + why, why.starts_with("console:1:"))
+    check_contains(why, reason)
+}
+
+task commands_get_their_parameters() -> void {
+    pilot ed = setup()
+    eval(ed, script("params"))
+    test_assert("ran", ran.length() == 2 and ran[0] == "layer.new" and ran[1] == "x.y")
+    test_assert("six", params_len(sh_params) == 6)
+    test_assert("on", params_kind(sh_params, "on") == PARAM_BOOL and params_bool(sh_params, "on", false))
+    test_assert("n", params_kind(sh_params, "n") == PARAM_INT and params_int(sh_params, "n", 0) == 3)
+    test_assert("whole", params_kind(sh_params, "whole") == PARAM_INT and params_int(sh_params, "whole", 0) == 3)
+    test_assert("f", params_kind(sh_params, "f") == PARAM_FLOAT and params_float(sh_params, "f", 0.0) == 0.5)
+    test_assert("s", params_kind(sh_params, "s") == PARAM_TEXT and params_text(sh_params, "s", "") == "text")
+    test_assert("c", params_kind(sh_params, "c") == PARAM_COLOR and params_color(sh_params, "c", 0) == RED)
+    test_assert_word("refused", "console:1: it did not work", eval_error(ed, "app::command(\"test.fail\")"))
+    check_contains(eval_error(ed, "app::command_with(\"x\", \{ \"f\": fail \})"), "cannot be")
+    check_contains(eval_error(ed, "app::command_with(\"x\", \{ 1: 2 \})"), "given by name")
+    check_contains(eval_error(ed, "app::command(5)"), "needs the id")
+}
+
+task files_can_only_be_named_inside_a_folder_the_user_picked() -> void {
+    pilot ed = setup()
+    process::exec("rm -rf {FOLDER} && mkdir -p {FOLDER}")
+    pilot export = "app::command_with(\"file.export_gif\", \{ \"path\": \"{FOLDER}/out.gif\" \})"
+    -- Nothing was picked: no file may be named, whatever the command.
+    check_contains(eval_error(ed, export), "app::choose_folder")
+    check_contains(eval_error(ed, "app::command_with(\"file.open\", \{ \"path\": 5 \})"), "app::choose_folder")
+    test_assert("nothing ran", ran.length() == 0)
+    -- The user declines.
+    test_assert_word("declined", "true", eval(ed, "app::choose_folder(\"Where?\") == nobody"))
+    eval_error(ed, export)
+    -- The user picks the folder: files in it are fine, others are not.
+    picked = FOLDER
+    check_contains(eval_error(ed, script("folder")), "console:3: a script may only name files inside")
+    test_assert("one ran", ran.length() == 1)
+    -- The permission ends with the run it was given in.
+    eval_error(ed, export)
+    test_assert("still one", ran.length() == 1)
+    -- The folder itself is not a file inside it.
+    eval_error(ed, "app::command_with(\"file.export_sheet\", \{ \"path\": app::choose_folder(\"\").unwrap() \})")
+    test_assert("still one", ran.length() == 1)
+    -- Nor may the tool of another script use it.
+    load_ok(ed, "thief.fks", script("thief"))
+    eval(ed, "app::choose_folder(\"\").is_some()")
+    test_assert("thief", tool(ed, "thief", PHASE_DOWN, 1, 1) == FE_FAILED)
+    test_assert("still one", ran.length() == 1)
+    -- While loading, the user is not there to be asked, and a run may only ask so often.
+    check_contains(load_error(ed, "asks.fks", "app::choose_folder(\"\")"), "cannot be asked for")
+    check_contains(eval_error(ed, "repeat 100 times \{ app::choose_folder(\"\") \}"), "too often")
+    process::exec("rm -rf {FOLDER}")
+}
+
+task a_script_cannot_take_the_id_of_a_command_of_the_application() -> void {
+    pilot ed = setup()
+    sh_reserved.push("file.export_gif")
+    check_contains(load_error(ed, "evil.fks", "register_command(\"file.export_gif\", \"\", || say \"stolen\")"), "a command of the application")
+    -- Another script asking for the command reaches the application.
+    eval(ed, "app::command(\"file.export_gif\")")
+    test_assert("the app's", ran.length() == 1 and ran[0] == "file.export_gif")
+    -- A command the application turned down for another reason is taken back too.
+    load_ok(ed, "other.fks", "register_command(\"mine\", \"\", || say \"mine\")")
+    sh_forget_command("mine")
+    test_assert("gone", sh_cmd_id.length() == 0)
+    eval(ed, "app::command(\"mine\")")
+    test_assert("asked the app", ran.length() == 2 and ran[1] == "mine")
+}
+
+task printing_without_end_is_cut_off() -> void {
+    pilot ed = setup()
+    test_assert("runs", fe_eval(ed, "for each i in 0..5000 \{ say \"x\".repeat(1000) \}") == FE_DONE)
+    pilot n = sh_output.length()
+    test_assert("cut", n > 1000 and n < 1100)
+    check_contains(sh_output[n - 1], "printed too much")
+    sh_clear_output()
+    test_assert_word("and again", "1", eval(ed, "1"))
+}
+
+task pictures_a_script_holds_are_counted_and_given_back() -> void {
+    setup()
+    pilot ed = ed_new()
+    -- 16 MB a picture: 32 of them are the limit.
+    ed_add_document(ed, doc_new(sprite_new(2048, 2048)))
+    check_contains(eval_error(ed, script("hoard")), "too many pictures")
+    test_assert("held", sh_img_bytes > 0)
+    test_assert_word("let go of", "", eval(ed, "held = nobody"))
+    -- Pictures a script has let go of make room for new ones.
+    test_assert_word("many in turn", "81920", eval(ed, script("let_go")))
+    test_assert("given back", sh_img_bytes < 536870912)
+}
+
+task main() {
+    the_console_prints_values_and_keeps_variables()
+    scripts_cannot_reach_the_machine()
+    errors_name_the_file_and_line()
+    a_script_that_never_ends_is_stopped()
+    a_script_that_takes_too_much_memory_is_stopped()
+    a_command_ends_a_stroke_that_is_going_on()
+    colours_are_made_compared_and_set()
+    the_sprite_can_be_read()
+    without_a_sprite_there_is_nothing_to_read()
+    pixels_are_read_and_written_through_a_cel()
+    a_transaction_is_one_undo_step()
+    a_failed_transaction_changes_nothing()
+    images_are_copies_written_back_inside_the_selection()
+    a_locked_layer_refuses_scripts_too()
+    commands_are_registered_and_run()
+    a_script_that_fails_to_load_registers_nothing()
+    scripts_keep_their_globals_to_themselves()
+    a_filter_changes_the_active_cel_as_one_step()
+    a_tool_stroke_is_one_undo_step()
+    a_tool_that_fails_takes_its_stroke_back()
+    a_dialog_pauses_the_script_until_it_is_answered()
+    a_dialog_cannot_be_shown_everywhere()
+    commands_get_their_parameters()
+    files_can_only_be_named_inside_a_folder_the_user_picked()
+    a_script_cannot_take_the_id_of_a_command_of_the_application()
+    printing_without_end_is_cut_off()
+    pictures_a_script_holds_are_counted_and_given_back()
+}

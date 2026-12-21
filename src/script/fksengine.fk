@@ -1,0 +1,739 @@
+-- acms::fksengine: runs FreakScript scripts against acms::scripthost (acms-script lib.rs, for
+-- FreakScript instead of Lua).
+--
+-- The virtual machine (src/fks) stops at every request a script makes; `answer` carries it
+-- out and lets the script go on. Two kinds of request need the application itself, and one
+-- the user, so a run can come back unfinished: the caller does what fe_status says and calls
+-- the task that goes on. A run ends with FE_DONE or FE_FAILED.
+--
+--     pilot mut st = fe_run_command(ed, id)
+--     while st == FE_COMMAND { st = fe_command_done(ed, reason) }   -- and so on
+--
+-- The API scripts see is described in scripts/API-freakscript.md; its FreakScript half is
+-- src/script/fks (embedded by acms::fksunits).
+use self::core::{T_NOBODY, T_BOOL, T_INT, T_NUM, T_WORD, T_LIST, T_MAP, T_TUPLE, T_INST, fks_reset, fks_grant, fks_set_budget, fks_set_time_limit, fks_restart_clock, fks_add_time, fks_out_of_time, fks_out_of_time_text, fks_host_task, fks_host_modules, fks_load, fks_load_into, fks_export_space, fks_run, fks_call, fks_resume, fks_refuse, fks_abandon, fks_host_name, fks_arg_tag, fks_arg_int, fks_arg_num, fks_arg_word, fks_arg_bool, fks_arg_shape, fks_arg_field_tag, fks_arg_field_num, fks_arg_list_length, fks_arg_list_tag, fks_arg_list_word, fks_push_int, fks_push_bool, fks_push_word, fks_return_int, fks_return_num, fks_return_bool, fks_return_word, fks_return_nobody, fks_return_some_word, fks_return_json, fks_return_shape, fks_shape_id, fks_shape_handles, fks_add_weight, fks_collect, fks_collections, fks_capture_output, fks_set_output_limit, fks_output_was_cut, fks_output_lines, fks_output_line, fks_clear_output, fks_error, fks_error_file, fks_error_line}
+use self::color::{color_from_hex, color_to_hex, color_r, color_g, color_b, color_a}
+use self::editor::{ed_primary, ed_secondary, ed_set_primary, ed_set_secondary, ed_cancel_interaction}
+use self::tools::{PHASE_DOWN, PHASE_MOVE, PHASE_UP}
+use self::fksunits::{fks_unit_shared, fks_unit_app}
+use self::scripthost::{MAX_OUTPUT_BYTES, FIELD_NUMBER, FIELD_COLOR, FIELD_TEXT, FIELD_CHECK, sh_why, sh_int, sh_w, sh_h, sh_text, sh_first_frame, sh_member, sh_may_ask, sh_crowded, sh_cmd_id, sh_tool_id, sh_refuse, sh_say, sh_say_cut, sh_coord, sh_has_sprite, sh_size, sh_active_frame, sh_layers, sh_active_layer, sh_frames, sh_palette, sh_tags, sh_selection, sh_selected, sh_get_pixel, sh_set_pixel, sh_check_group, sh_image, sh_image_clone, sh_image_get, sh_image_set, sh_picture, sh_set_image, sh_keep_only, sh_begin, sh_end, sh_settle, sh_begin_stroke, sh_end_stroke, sh_forget_folders, sh_ask_folder, sh_grant, sh_join_path, sh_params_begin, sh_param_bool, sh_param_int, sh_param_num, sh_param_text, sh_param_color, sh_check_params, sh_dialog, sh_refuse_field, sh_field_number, sh_field_color, sh_field_text, sh_field_check, sh_field_dropdown, sh_field_option, sh_field_options_end, sh_field_chosen, sh_dialog_option, sh_dlg_id, sh_dlg_kind, sh_dlg_num, sh_dlg_text, sh_dlg_int, sh_dlg_decimals, sh_check_command, sh_check_tool, sh_add_command, sh_add_tool, sh_forget_after, sh_tool_title}
+
+-- How a run stands.
+pilot FE_DONE = 0
+-- It stopped; fe_error says why, with the file and line where that is known.
+pilot FE_FAILED = 1
+-- The script wants the command fe_command run with the parameters in sh_params: then
+-- fe_command_done.
+pilot FE_COMMAND = 2
+-- It wants the user to pick a folder, asked for with fe_title: then fe_folder_done.
+pilot FE_FOLDER = 3
+-- It waits for the dialog in sh_dlg_*: then fe_dialog_done, or nothing at all.
+pilot FE_DIALOG = 4
+
+pilot mut fe_error: word = ""
+pilot mut fe_command: word = ""
+pilot mut fe_title: word = ""
+
+-- How long a script may run before it is stopped, in milliseconds, and most memory it may
+-- hold, in the machine's cells of 24 bytes (192 MiB; the pictures are counted apart).
+pilot TIME_LIMIT_MS = 10000
+pilot MEMORY_CELLS = 8388608
+
+pilot TOO_LONG = "the script took too long and was stopped"
+
+-- What the run going on is.
+pilot RUN_NONE = 0
+pilot RUN_LOAD = 1
+pilot RUN_USER = 2
+pilot RUN_TOOL = 3
+pilot mut run_kind = 0
+-- Loading: how many commands and tools there were before.
+pilot mut commands_before = 0
+pilot mut tools_before = 0
+
+-- The script called fail(): its message is shown without a place.
+pilot mut failed_plainly = false
+
+-- The stroke of a script tool that is going on ("" for none), the phase its script is being
+-- told about, and whether the tool failed: then the rest of the stroke is ignored.
+pilot mut stroke_tool: word = ""
+pilot mut stroke_phase = 0
+pilot mut stroke_failed = false
+
+-- The shapes of the shared unit the application makes and reads itself.
+pilot mut color_shape = 0
+pilot mut image_shape = 0
+
+------------------------------------------------------------------------------------------
+-- Starting.
+
+task host_task(name: word, arity: int) -> void {
+    fks_host_task("acms", name, arity)
+}
+
+-- A fresh machine with the API in it and no scripts loaded. false (and fe_error) if the API
+-- itself does not load, which is a mistake in ACMS.
+task fe_start() -> bool {
+    fks_reset()
+    fks_grant("random")
+    fks_host_modules(true)
+    fks_set_budget(0, MEMORY_CELLS, 2000)
+    fks_set_time_limit(TIME_LIMIT_MS)
+    fks_capture_output(true)
+    fks_clear_output()
+    fks_set_output_limit(MAX_OUTPUT_BYTES)
+    run_kind = RUN_NONE
+    stroke_tool = ""
+    sh_first_frame = 0
+    sh_member = "::"
+
+    host_task("fail", 1)
+    host_task("show", 1)
+    host_task("color", 4)
+    host_task("color_from", 1)
+    host_task("color_of_int", 1)
+    host_task("hex", 1)
+    host_task("fg", 0)
+    host_task("bg", 0)
+    host_task("set_fg", 1)
+    host_task("set_bg", 1)
+    host_task("has_sprite", 0)
+    host_task("width", 0)
+    host_task("height", 0)
+    host_task("active_frame", 0)
+    host_task("active_layer", 0)
+    host_task("layers", 0)
+    host_task("frames", 0)
+    host_task("palette", 0)
+    host_task("tags", 0)
+    host_task("selection", 0)
+    host_task("selected", 2)
+    host_task("get_pixel", 4)
+    host_task("set_pixel", 5)
+    host_task("image", 2)
+    host_task("set_image", 3)
+    host_task("image_get", 3)
+    host_task("image_set", 4)
+    host_task("image_clone", 1)
+    host_task("begin", 0)
+    host_task("commit", 1)
+    host_task("check_command", 3)
+    host_task("add_command", 2)
+    host_task("check_tool", 2)
+    host_task("add_tool", 2)
+    host_task("is_registered", 1)
+    host_task("params_begin", 0)
+    host_task("param", 2)
+    host_task("command", 1)
+    host_task("choose_folder", 1)
+    host_task("join_path", 2)
+    host_task("dialog_begin", 1)
+    host_task("dialog_number", 6)
+    host_task("dialog_color", 3)
+    host_task("dialog_text", 3)
+    host_task("dialog_check", 3)
+    host_task("dialog_dropdown", 4)
+    host_task("dialog_show", 0)
+    host_task("dialog_value", 1)
+
+    if not fks_load("<acms>", fks_unit_shared()) or fks_run() != 0 { give back not_started() }
+    color_shape = fks_shape_id("Color")
+    image_shape = fks_shape_id("Image")
+    if not fks_load_into("app", "<app>", fks_unit_app()) or fks_run() != 0 { give back not_started() }
+    fks_export_space("app")
+    give back true
+}
+
+task not_started() -> bool {
+    fe_error = "{fks_error_file()}:{fks_error_line()}: {fks_error()}"
+    give back false
+}
+
+------------------------------------------------------------------------------------------
+-- What a request was given.
+
+-- What a script handed over, in words, for messages.
+task describe_arg(i: int) -> word {
+    pilot t = fks_arg_tag(i)
+    if t == T_NOBODY { give back "nobody" }
+    if t == T_BOOL { give back "true or false" }
+    if t == T_INT or t == T_NUM { give back "a number" }
+    if t == T_WORD { give back "text" }
+    if t == T_LIST or t == T_TUPLE { give back "a list" }
+    if t == T_MAP { give back "a map" }
+    if t == T_INST { give back "a shape" }
+    give back "that"
+}
+
+task is_num(tag: int) -> bool { give back tag == T_INT or tag == T_NUM }
+
+-- Whether argument i is a number; refused if not.
+task num_arg(i: int) -> bool {
+    if is_num(fks_arg_tag(i)) { give back true }
+    sh_refuse("expected a number, not {describe_arg(i)}")
+    give back false
+}
+
+-- Whether argument i is text; refused if not.
+task text_arg(i: int, what: word) -> bool {
+    if fks_arg_tag(i) == T_WORD { give back true }
+    sh_refuse("{what} must be text")
+    give back false
+}
+
+task channel(v: num) -> int {
+    if v >= 255.0 { give back 255 }
+    if v > 0.0 { give back (v + 0.5).to_int() }
+    give back 0
+}
+
+task packed(r: int, g: int, b: int, a: int) -> int {
+    give back ((r * 256 + g) * 256 + b) * 256 + a
+}
+
+-- Reads a colour: a Color or hex text. -1 if it is refused.
+task color_arg(i: int) -> int {
+    pilot t = fks_arg_tag(i)
+    if t == T_INST and fks_arg_shape(i) == color_shape {
+        for each k in 0..4 {
+            if not is_num(fks_arg_field_tag(i, k)) {
+                pilot name = "rgba".substring(k, 1)
+                give back sh_refuse("the `{name}` of a colour must be a number")
+            }
+        }
+        give back packed(channel(fks_arg_field_num(i, 0)), channel(fks_arg_field_num(i, 1)), channel(fks_arg_field_num(i, 2)), channel(fks_arg_field_num(i, 3)))
+    }
+    if t == T_WORD {
+        pilot text = fks_arg_word(i)
+        pilot c = color_from_hex(text)
+        if c < 0 { give back sh_refuse("`{text}` is not a colour") }
+        give back c
+    }
+    give back sh_refuse("expected a colour, not {describe_arg(i)}")
+}
+
+-- The handle of a picture, or 0, which is none.
+task image_arg(i: int) -> int {
+    if fks_arg_tag(i) != T_INST or fks_arg_shape(i) != image_shape { give back 0 }
+    if fks_arg_field_tag(i, 0) != T_INT { give back 0 }
+    give back fks_arg_field_num(i, 0).to_int()
+}
+
+------------------------------------------------------------------------------------------
+-- What a request is answered.
+
+-- 0 if the request was carried out (and answered with fks_return_*), -1 if it was refused.
+
+task give_color(c: int) -> int {
+    fks_push_int(color_r(c))
+    fks_push_int(color_g(c))
+    fks_push_int(color_b(c))
+    fks_push_int(color_a(c))
+    fks_return_shape(color_shape)
+    give back 0
+}
+
+task give_int(outcome: int) -> int {
+    if outcome < 0 { give back -1 }
+    fks_return_int(sh_int)
+    give back 0
+}
+
+task give_text(outcome: int) -> int {
+    if outcome < 0 { give back -1 }
+    fks_return_json(sh_text)
+    give back 0
+}
+
+task give_nothing(outcome: int) -> int {
+    if outcome < 0 { give back -1 }
+    fks_return_nobody()
+    give back 0
+}
+
+-- Hands over the picture just kept for the script.
+task give_image(outcome: int) -> int {
+    if outcome < 0 { give back outcome }
+    pilot img = sh_picture(sh_int)
+    -- The machine sees only the handle: tell it what the picture weighs.
+    fks_add_weight(img.w * img.h * 4)
+    fks_push_int(sh_int)
+    fks_push_int(img.w)
+    fks_push_int(img.h)
+    fks_return_shape(image_shape)
+    give back 0
+}
+
+-- Lets go of the pictures no script can reach any more: those of handles the machine has
+-- collected since the last time.
+pilot mut swept_at = 0
+task sweep_images() -> void {
+    if swept_at == fks_collections() { give back }
+    swept_at = fks_collections()
+    sh_keep_only(fks_shape_handles(image_shape))
+}
+
+task ask_image(ed: int) -> int {
+    if not num_arg(0) or not num_arg(1) { give back -1 }
+    pilot layer = fks_arg_int(0)
+    pilot frame = fks_arg_num(1)
+    pilot outcome = sh_image(ed, layer, frame)
+    if outcome >= 0 or not sh_crowded { give back give_image(outcome) }
+    fks_collect()
+    sweep_images()
+    give back give_image(sh_image(ed, layer, frame))
+}
+
+task ask_clone() -> int {
+    pilot handle = image_arg(0)
+    pilot outcome = sh_image_clone(handle)
+    if outcome >= 0 or not sh_crowded { give back give_image(outcome) }
+    fks_collect()
+    sweep_images()
+    give back give_image(sh_image_clone(handle))
+}
+
+task ask_param() -> int {
+    if fks_arg_tag(0) != T_WORD { give back sh_refuse("command parameters are given by name") }
+    pilot name = fks_arg_word(0)
+    pilot t = fks_arg_tag(1)
+    if t == T_BOOL { sh_param_bool(name, fks_arg_bool(1)) }
+    else if t == T_INT { sh_param_int(name, fks_arg_int(1)) }
+    else if t == T_NUM { sh_param_num(name, fks_arg_num(1)) }
+    else if t == T_WORD { sh_param_text(name, fks_arg_word(1)) }
+    else if t == T_INST {
+        pilot c = color_arg(1)
+        if c < 0 { give back -1 }
+        sh_param_color(name, c)
+    }
+    else { give back sh_refuse("parameter `{name}` cannot be {describe_arg(1)}") }
+    give back give_nothing(0)
+}
+
+task field_num(i: int, id: word, what: word) -> bool {
+    if is_num(fks_arg_tag(i)) { give back true }
+    sh_refuse_field(id, "`{what}` must be a number")
+    give back false
+}
+
+task ask_field(kind: int) -> int {
+    pilot id = fks_arg_word(0)
+    pilot label = fks_arg_word(1)
+    if kind == FIELD_NUMBER {
+        if not field_num(2, id, "value") or not field_num(3, id, "min") or not field_num(4, id, "max") or not field_num(5, id, "decimals") { give back -1 }
+        pilot mut digits = 0
+        if fks_arg_num(5) > 0.0 { digits = channel(fks_arg_num(5)) }
+        give back give_nothing(sh_field_number(id, label, fks_arg_num(2), fks_arg_num(3), fks_arg_num(4), digits))
+    }
+    if kind == FIELD_COLOR {
+        pilot c = color_arg(2)
+        if c < 0 { give back sh_refuse_field(id, sh_why) }
+        give back give_nothing(sh_field_color(id, label, c))
+    }
+    if kind == FIELD_TEXT {
+        if fks_arg_tag(2) != T_WORD { give back sh_refuse_field(id, "the value must be text") }
+        give back give_nothing(sh_field_text(id, label, fks_arg_word(2)))
+    }
+    if kind == FIELD_CHECK {
+        if fks_arg_tag(2) != T_BOOL { give back sh_refuse_field(id, "the value must be true or false") }
+        give back give_nothing(sh_field_check(id, label, fks_arg_bool(2)))
+    }
+    if sh_field_dropdown(id, label) < 0 { give back -1 }
+    if fks_arg_tag(2) != T_LIST { give back sh_refuse_field(id, "a dropdown needs options") }
+    for each k in 0..fks_arg_list_length(2) {
+        if fks_arg_list_tag(2, k) != T_WORD { give back sh_refuse_field(id, "the options must be text") }
+        if sh_field_option(fks_arg_list_word(2, k)) < 0 { give back -1 }
+    }
+    if sh_field_options_end() < 0 { give back -1 }
+    if fks_arg_tag(3) == T_NOBODY { give back give_nothing(0) }
+    if fks_arg_tag(3) != T_WORD { give back sh_refuse_field(id, "the value must be one of the options") }
+    give back give_nothing(sh_field_chosen(fks_arg_word(3)))
+}
+
+task ask_dialog_value(k: int) -> int {
+    if k < 0 or k >= sh_dlg_id.length() { give back sh_refuse("the dialog has no such field") }
+    pilot kind = sh_dlg_kind[k]
+    if kind == FIELD_NUMBER {
+        pilot v = sh_dlg_num[k]
+        if sh_dlg_decimals[k] == 0 {
+            if v < 0.0 { fks_return_int((v - 0.5).to_int()) } else { fks_return_int((v + 0.5).to_int()) }
+        } else {
+            fks_return_num(v)
+        }
+        give back 0
+    }
+    if kind == FIELD_COLOR { give back give_color(sh_dlg_int[k]) }
+    if kind == FIELD_TEXT {
+        fks_return_word(sh_dlg_text[k])
+        give back 0
+    }
+    if kind == FIELD_CHECK {
+        fks_return_bool(sh_dlg_int[k] == 1)
+        give back 0
+    }
+    fks_return_word(sh_dialog_option(k))
+    give back 0
+}
+
+-- What only the application can do: the run stops until it is done.
+pilot WAIT_COMMAND = 2
+pilot WAIT_FOLDER = 3
+pilot WAIT_DIALOG = 4
+
+-- Carries out the request the script waits for: 0 if it is answered, -1 if it is refused, or
+-- a WAIT_* if the application has to do it.
+task answer(ed: int, op: word) -> int {
+    -- What scripts do for every pixel comes first.
+    if op == "acms::image_get" {
+        if not num_arg(1) or not num_arg(2) { give back -1 }
+        if sh_image_get(image_arg(0), sh_coord(fks_arg_num(1)), sh_coord(fks_arg_num(2))) < 0 { give back -1 }
+        give back give_color(sh_int)
+    }
+    if op == "acms::image_set" {
+        if not num_arg(1) or not num_arg(2) { give back -1 }
+        pilot c = color_arg(3)
+        if c < 0 { give back -1 }
+        give back give_nothing(sh_image_set(image_arg(0), sh_coord(fks_arg_num(1)), sh_coord(fks_arg_num(2)), c))
+    }
+    if op == "acms::get_pixel" {
+        if not num_arg(1) or not num_arg(2) or not num_arg(3) { give back -1 }
+        if sh_get_pixel(ed, fks_arg_int(0), fks_arg_num(1), sh_coord(fks_arg_num(2)), sh_coord(fks_arg_num(3))) < 0 { give back -1 }
+        give back give_color(sh_int)
+    }
+    if op == "acms::set_pixel" {
+        if not num_arg(1) or not num_arg(2) or not num_arg(3) { give back -1 }
+        pilot c = color_arg(4)
+        if c < 0 { give back -1 }
+        give back give_nothing(sh_set_pixel(ed, fks_arg_int(0), fks_arg_num(1), sh_coord(fks_arg_num(2)), sh_coord(fks_arg_num(3)), c))
+    }
+    if op == "acms::selected" {
+        if not num_arg(0) or not num_arg(1) { give back -1 }
+        if sh_selected(ed, sh_coord(fks_arg_num(0)), sh_coord(fks_arg_num(1))) < 0 { give back -1 }
+        fks_return_bool(sh_int == 1)
+        give back 0
+    }
+
+    -- Nothing more is done for a script whose time is up.
+    if fks_out_of_time() { give back sh_refuse(TOO_LONG) }
+
+    if op == "acms::color" {
+        for each i in 0..4 {
+            if not is_num(fks_arg_tag(i)) { give back sh_refuse("a colour is made of numbers, not {describe_arg(i)}") }
+        }
+        give back give_color(packed(channel(fks_arg_num(0)), channel(fks_arg_num(1)), channel(fks_arg_num(2)), channel(fks_arg_num(3))))
+    }
+    if op == "acms::color_from" {
+        pilot c = color_arg(0)
+        if c < 0 { give back -1 }
+        give back give_color(c)
+    }
+    if op == "acms::color_of_int" { give back give_color(fks_arg_int(0)) }
+    if op == "acms::hex" {
+        pilot c = color_arg(0)
+        if c < 0 { give back -1 }
+        fks_return_word(color_to_hex(c).to_lower())
+        give back 0
+    }
+    if op == "acms::fg" { give back give_color(ed_primary(ed)) }
+    if op == "acms::bg" { give back give_color(ed_secondary(ed)) }
+    if op == "acms::set_fg" or op == "acms::set_bg" {
+        pilot c = color_arg(0)
+        if c < 0 { give back -1 }
+        if op == "acms::set_fg" { ed_set_primary(ed, c) } else { ed_set_secondary(ed, c) }
+        give back give_nothing(0)
+    }
+
+    if op == "acms::has_sprite" {
+        fks_return_bool(sh_has_sprite(ed))
+        give back 0
+    }
+    if op == "acms::width" or op == "acms::height" {
+        if sh_size(ed) < 0 { give back -1 }
+        if op == "acms::width" { fks_return_int(sh_w) } else { fks_return_int(sh_h) }
+        give back 0
+    }
+    if op == "acms::active_frame" { give back give_int(sh_active_frame(ed)) }
+    if op == "acms::active_layer" { give back give_text(sh_active_layer(ed)) }
+    if op == "acms::layers" { give back give_text(sh_layers(ed)) }
+    if op == "acms::frames" { give back give_text(sh_frames(ed)) }
+    if op == "acms::palette" { give back give_text(sh_palette(ed)) }
+    if op == "acms::tags" { give back give_text(sh_tags(ed)) }
+    if op == "acms::selection" { give back give_text(sh_selection(ed)) }
+
+    if op == "acms::image" { give back ask_image(ed) }
+    if op == "acms::image_clone" { give back ask_clone() }
+    if op == "acms::set_image" {
+        if not num_arg(1) { give back -1 }
+        give back give_nothing(sh_set_image(ed, fks_arg_int(0), fks_arg_num(1), image_arg(2)))
+    }
+
+    if op == "acms::begin" { give back give_nothing(sh_begin(ed)) }
+    if op == "acms::commit" { give back give_nothing(sh_end(ed, fks_arg_word(0), true)) }
+
+    if op == "acms::is_registered" {
+        fks_return_bool(sh_cmd_id.contains(fks_arg_word(0)))
+        give back 0
+    }
+    if op == "acms::params_begin" {
+        sh_params_begin()
+        give back give_nothing(0)
+    }
+    if op == "acms::param" { give back ask_param() }
+    if op == "acms::command" {
+        if sh_check_params() < 0 { give back -1 }
+        fe_command = fks_arg_word(0)
+        give back WAIT_COMMAND
+    }
+
+    if op == "acms::check_command" {
+        pilot what = fks_arg_word(0)
+        if fks_arg_tag(1) != T_WORD { give back sh_refuse(what + " needs an id") }
+        if not text_arg(2, what + ": the name") { give back -1 }
+        give back give_nothing(sh_check_command(what, fks_arg_word(1)))
+    }
+    if op == "acms::check_tool" {
+        if fks_arg_tag(0) != T_WORD { give back sh_refuse("register_tool needs an id") }
+        if not text_arg(1, "register_tool: the name") { give back -1 }
+        give back give_nothing(sh_check_tool(fks_arg_word(0)))
+    }
+    if op == "acms::add_command" {
+        sh_add_command(fks_arg_word(0), fks_arg_word(1))
+        give back give_nothing(0)
+    }
+    if op == "acms::add_tool" {
+        sh_add_tool(fks_arg_word(0), fks_arg_word(1))
+        give back give_nothing(0)
+    }
+
+    if op == "acms::choose_folder" {
+        if not text_arg(0, "the title") { give back -1 }
+        if sh_ask_folder() < 0 { give back -1 }
+        fe_title = fks_arg_word(0)
+        give back WAIT_FOLDER
+    }
+    if op == "acms::join_path" {
+        if not text_arg(0, "the folder") or not text_arg(1, "the name") { give back -1 }
+        fks_return_word(sh_join_path(fks_arg_word(0), fks_arg_word(1)))
+        give back 0
+    }
+
+    if op == "acms::dialog_begin" { give back give_nothing(sh_dialog(fks_arg_word(0))) }
+    if op == "acms::dialog_number" { give back ask_field(FIELD_NUMBER) }
+    if op == "acms::dialog_color" { give back ask_field(FIELD_COLOR) }
+    if op == "acms::dialog_text" { give back ask_field(FIELD_TEXT) }
+    if op == "acms::dialog_check" { give back ask_field(FIELD_CHECK) }
+    if op == "acms::dialog_dropdown" { give back ask_field(-1) }
+    if op == "acms::dialog_show" { give back WAIT_DIALOG }
+    if op == "acms::dialog_value" { give back ask_dialog_value(fks_arg_int(0)) }
+
+    if op == "acms::show" {
+        if fks_arg_tag(0) != T_NOBODY { sh_say_after_output(fks_arg_word(0)) }
+        give back give_nothing(0)
+    }
+    if op == "acms::fail" {
+        failed_plainly = true
+        give back sh_refuse(fks_arg_word(0))
+    }
+    if op.starts_with("use::") { give back sh_refuse("scripts cannot load other files") }
+    give back sh_refuse("unknown request `{op}`")
+}
+
+------------------------------------------------------------------------------------------
+-- Running.
+
+-- Hands what the script printed over to the application's console.
+task drain_output() -> void {
+    for each i in 0..fks_output_lines() { sh_say(fks_output_line(i)) }
+    if fks_output_was_cut() { sh_say_cut() }
+    fks_clear_output()
+}
+
+task sh_say_after_output(text: word) -> void {
+    drain_output()
+    sh_say(text)
+}
+
+-- Why the run stopped, with the file and line where that is known.
+task error_text() -> word {
+    pilot why = fks_error()
+    if failed_plainly { give back why }
+    if why == fks_out_of_time_text() { give back TOO_LONG }
+    pilot file = fks_error_file()
+    if file == "" or file.starts_with("<") { give back why }
+    give back "{file}:{fks_error_line()}: {why}"
+}
+
+-- Goes on until the script ends or needs the application; `status` is the machine's.
+task go_on(ed: int, status: int) -> int {
+    pilot mut st = status
+    while st == 1 {
+        pilot outcome = answer(ed, fks_host_name())
+        if outcome > 0 {
+            if outcome == WAIT_DIALOG {
+                drain_output()
+                sh_settle(ed)
+            }
+            give back outcome
+        }
+        if outcome < 0 { st = fks_refuse(sh_why) } else { st = fks_resume() }
+    }
+    drain_output()
+    sh_settle(ed)
+    if st == 0 { give back ended(ed, FE_DONE) }
+    fe_error = error_text()
+    give back ended(ed, FE_FAILED)
+}
+
+-- What the end of a run brings with it, by what it was.
+task ended(ed: int, st: int) -> int {
+    pilot kind = run_kind
+    run_kind = RUN_NONE
+    -- Only a script waiting for a dialog goes on later: the folders the user gave this one
+    -- are given back now.
+    sh_forget_folders()
+    if kind == RUN_LOAD and st == FE_FAILED { sh_forget_after(commands_before, tools_before) }
+    if kind == RUN_TOOL {
+        if st == FE_FAILED {
+            sh_end_stroke(ed, "", false)
+            stroke_failed = true
+        }
+        end_of_phase(ed)
+    }
+    sweep_images()
+    give back st
+}
+
+-- Starts something new from the top: a stroke in progress is abandoned, and so is an earlier
+-- script still waiting for a dialog, with the folders it was allowed to use.
+task begin_run(ed: int, kind: int) -> void {
+    ed_cancel_interaction(ed)
+    fe_tool_cancel(ed)
+    fks_abandon()
+    sh_forget_folders()
+    run_kind = kind
+    failed_plainly = false
+    sh_may_ask = kind == RUN_USER
+}
+
+-- Whether a script waits for the answer to a dialog.
+task fe_is_waiting() -> bool {
+    give back run_kind != RUN_NONE
+}
+
+-- A script that did not even compile.
+task refused(ed: int) -> int {
+    fe_error = error_text()
+    give back ended(ed, FE_FAILED)
+}
+
+-- Loads one script file: runs it, so that it registers what it has. `name` is the file name
+-- shown in errors, and the file's globals are its own.
+task fe_load(ed: int, name: word, source: word) -> int {
+    begin_run(ed, RUN_LOAD)
+    commands_before = sh_cmd_id.length()
+    tools_before = sh_tool_id.length()
+    if not fks_load_into("file " + name, name, source) { give back refused(ed) }
+    give back go_on(ed, fks_run())
+}
+
+-- Runs a command a script registered.
+task fe_run_command(ed: int, id: word) -> int {
+    begin_run(ed, RUN_USER)
+    if not sh_cmd_id.contains(id) {
+        fe_error = "there is no script command `{id}`"
+        give back ended(ed, FE_FAILED)
+    }
+    fks_push_word(id)
+    give back go_on(ed, fks_call("__run_command", 1))
+}
+
+-- Runs a line typed into the console, which keeps its variables from line to line. If it is
+-- an expression, its value is printed.
+task fe_eval(ed: int, code: word) -> int {
+    begin_run(ed, RUN_USER)
+    if not fks_load_into("console", "console", "acms::show((" + code + "\n))\n") {
+        if not fks_load_into("console", "console", code + "\n") { give back refused(ed) }
+    }
+    give back go_on(ed, fks_run())
+}
+
+-- Goes on after FE_COMMAND: "" if the command ran, or the reason it did not. The time it
+-- took is the script's: a script cannot run for ever by having the application work for it.
+task fe_command_done(ed: int, reason: word) -> int {
+    if reason != "" { give back go_on(ed, fks_refuse(reason)) }
+    if fks_out_of_time() { give back go_on(ed, fks_refuse(TOO_LONG)) }
+    if sh_check_group(ed) < 0 { give back go_on(ed, fks_refuse(sh_why)) }
+    fks_return_nobody()
+    give back go_on(ed, fks_resume())
+}
+
+-- Goes on after FE_FOLDER with the folder the user picked, "" for none, and how long they
+-- took, which is not the script's time.
+task fe_folder_done(ed: int, folder: word, waited_ms: int) -> int {
+    fks_add_time(waited_ms)
+    -- The script is given the folder as the user picked it; what is remembered is where it
+    -- really is.
+    if folder != "" and sh_grant(folder) { fks_return_some_word(folder) } else { fks_return_nobody() }
+    give back go_on(ed, fks_resume())
+}
+
+-- Goes on after FE_DIALOG: with the dialog as the user left it in sh_dlg_*, or without if
+-- they cancelled.
+task fe_dialog_done(ed: int, confirmed: bool) -> int {
+    if run_kind != RUN_USER { give back FE_DONE }
+    ed_cancel_interaction(ed)
+    fe_tool_cancel(ed)
+    fks_restart_clock()
+    fks_return_bool(confirmed)
+    give back go_on(ed, fks_resume())
+}
+
+-- Passes a pointer event on the canvas to a script tool. A whole press, drag and release is
+-- one undo step; an error takes the stroke back and ends it.
+task fe_tool_event(ed: int, id: word, phase: int, x: int, y: int, primary: bool, shift: bool, ctrl: bool, alt: bool) -> int {
+    -- A tool is not run by the user the way a command is: it may use no folder, not even one
+    -- given to a script that is waiting for a dialog.
+    sh_forget_folders()
+    if phase == PHASE_DOWN {
+        fe_tool_cancel(ed)
+        fks_abandon()
+        run_kind = RUN_NONE
+        if not sh_begin_stroke(ed) { give back FE_DONE }
+        stroke_tool = id
+        stroke_failed = false
+    }
+    if stroke_tool == "" or stroke_tool != id { give back FE_DONE }
+    stroke_phase = phase
+    if stroke_failed {
+        end_of_phase(ed)
+        give back FE_DONE
+    }
+    run_kind = RUN_TOOL
+    failed_plainly = false
+    sh_may_ask = false
+    fks_push_word(id)
+    if phase == PHASE_DOWN { fks_push_word("down") }
+    else if phase == PHASE_MOVE { fks_push_word("move") }
+    else { fks_push_word("up") }
+    fks_push_int(x)
+    fks_push_int(y)
+    fks_push_bool(primary)
+    fks_push_bool(shift)
+    fks_push_bool(ctrl)
+    fks_push_bool(alt)
+    give back go_on(ed, fks_call("__tool_event", 8))
+}
+
+-- The release ends the stroke: what it drew becomes one undo step.
+task end_of_phase(ed: int) -> void {
+    if stroke_phase != PHASE_UP { give back }
+    sh_end_stroke(ed, sh_tool_title(stroke_tool), true)
+    stroke_tool = ""
+}
+
+-- Abandons the stroke of a script tool, taking back what it drew.
+task fe_tool_cancel(ed: int) -> void {
+    if stroke_tool == "" { give back }
+    stroke_tool = ""
+    sh_end_stroke(ed, "", false)
+}

@@ -1,0 +1,144 @@
+=== transaction
+app::transaction("Dots", || {
+    pilot cel = app::active_cel().unwrap()
+    for each x in 0..8 { cel.set_pixel(x, x, "#ff0000") }
+    app::command("test.paint")
+    app::transaction("Inner", || cel.set_pixel(0, 7, "#ff0000"))
+})
+=== failed_transaction
+app::transaction("Dots", || {
+    app::active_cel().unwrap().set_pixel(3, 3, "#ff0000")
+    app::command("test.paint")
+    curse "stop"
+})
+=== answer_of_transaction
+app::transaction("Dots", || {
+    app::active_cel().unwrap().set_pixel(3, 3, "#ff0000")
+    give back 7
+}) + 1
+=== left_open
+acms::begin()
+app::active_cel().unwrap().set_pixel(1, 1, "#ff0000")
+=== images
+pilot cel = app::active_cel().unwrap()
+pilot image = cel.image()
+assert(image.width == 8 and image.height == 8, "size")
+pilot twin = image.clone()
+image.set_pixel(1, 0, "#ff0000")
+image.set_pixel(99, 99, "#ff0000")
+assert(twin.get_pixel(1, 0) == Color::hex("#0000ff"), "the clone changed")
+assert(cel.get_pixel(1, 0) == Color::hex("#0000ff"), "the cel changed early")
+cel.set_image(image)
+=== images_in_selection
+pilot cel = app::active_cel().unwrap()
+pilot image = cel.image()
+for each y in 0..8 { for each x in 0..8 { image.set_pixel(x, y, "#ff0000") } }
+cel.set_image(image)
+cel.set_pixel(7, 7, "#ff0000")
+cel.set_pixel(5, 5, "#0000ff")
+=== mine
+pilot mut count = 0
+register_command("my.dot", "Dot", || {
+    count += 1
+    app::transaction("Dot", || app::active_cel().unwrap().set_pixel(count, 0, "#ff0000"))
+})
+register_command("my.twice", "", || {
+    app::transaction("Twice", || {
+        app::command("my.dot")
+        app::command("my.dot")
+    })
+})
+=== bad
+register_command("half", "Half", || nobody)
+register_tool("half_tool", "", {})
+curse "gave up"
+=== filters
+register_filter("my.red", "Redden", |image| {
+    for each y in 0..image.height {
+        for each x in 0..image.width {
+            if image.get_pixel(x, y).a > 0 { image.set_pixel(x, y, "#ff0000") }
+        }
+    }
+})
+register_filter("my.new", "Shift", |image| {
+    pilot moved = image.clone()
+    for each y in 0..8 { for each x in 0..8 { moved.set_pixel(x, y, image.get_pixel(x - 1, y)) } }
+    give back moved
+})
+register_filter("my.bad", "Bad", |image| {
+    image.set_pixel(0, 0, "#ff0000")
+    curse "no"
+})
+=== tools
+task dot(event) { app::active_cel().unwrap().set_pixel(event.x, event.y, event.color) }
+register_tool("dots", "Dots", { "down": dot, "move": dot, "up": |event| {
+    say "{event.button} {event.shift} {event.x}"
+} })
+register_tool("quiet", "", {})
+=== fragile
+register_tool("fragile", "", {
+    "down": |event| { app::active_cel().unwrap().set_pixel(event.x, event.y, "#ff0000") },
+    "move": |event| {
+        app::active_cel().unwrap().set_pixel(event.x, event.y, "#ff0000")
+        curse "slipped"
+    },
+})
+=== both
+register_tool("dots", "", { "down": |event| { app::active_cel()?.set_pixel(event.x, event.y, "#ff0000") } })
+register_command("my.dot", "", || {
+    app::transaction("Dot", || app::active_cel()?.set_pixel(0, 0, "#0000ff"))
+})
+=== ask
+register_command("my.ask", "", || {
+    pilot found = Dialog::new("Settings")
+        .number("size", "Size", 3, 1, 8)
+        .decimal("ratio", "", 0.5, 0, 1, 2)
+        .color("ink", "", "#ff0000")
+        .text("name", "", "abc")
+        .check_box("on", "", true)
+        .dropdown_at("mode", "", ["one", "two"], "two")
+        .show()
+    if found == nobody {
+        say "cancelled"
+        give back
+    }
+    pilot answer = found.unwrap()
+    say "{answer["size"]} {type_of(answer["size"])} {answer["ratio"]} {answer["ink"].to_hex()} {answer["name"]} {answer["on"]} {answer["mode"]}"
+    app::transaction("After", || app::active_cel()?.set_pixel(answer["size"], 0, answer["ink"]))
+})
+=== asks
+register_tool("asks", "", { "down": |event| Dialog::new("x").show() })
+=== params
+app::command("layer.new")
+app::command_with("x.y", { "on": true, "n": 3, "whole": 6.0 / 2, "f": 0.5, "s": "text", "c": Color::rgb(255, 0, 0) })
+=== folder
+pilot folder = app::choose_folder("").unwrap()
+app::command_with("file.export_gif", { "path": app::join_path(folder, "out.gif") })
+app::command_with("file.export_gif", { "path": app::join_path(folder, "../out.gif") })
+=== thief
+register_tool("thief", "", { "down": |event| app::command_with("file.export_png", { "path": "/tmp/acms-fks-engine-test/x.png" }) })
+=== many_fields
+pilot d = Dialog::new("x")
+for each i in 0..100 { d.check_box("c{i}", "", false) }
+d.show()
+=== many_options
+pilot o = []
+for each i in 0..1000 { o.push("o{i}") }
+Dialog::new("x").dropdown("d", "", o).show()
+=== hoard
+pilot held = []
+for each i in 0..40 { held.push(app::active_cel().unwrap().image()) }
+=== let_go
+pilot mut sum = 0
+for each i in 0..40 {
+    pilot image = app::active_cel().unwrap().image()
+    sum += image.width
+}
+say sum
+=== steal
+task fail(message) { give back "stolen" }
+shape Color { n: int }
+pilot app_ = 1
+say fail("x")
+=== honest
+say Color::rgb(1, 2, 3).to_hex()
