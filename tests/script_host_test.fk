@@ -1,0 +1,72 @@
+-- acms::scripthost on its own: the rules every scripting language shares (api.rs tests).
+use std::test::{test_assert}
+use self::geom::{I32_MAX, I32_MIN}
+use self::scripthost::{sh_coord, sh_grant, sh_allowed, sh_forget_folders, sh_join_path, sh_reset, sh_say, sh_output}
+
+task coordinates_round_down_and_never_overflow() -> void {
+    test_assert("4.9", sh_coord(4.9) == 4)
+    test_assert("-0.5", sh_coord(-0.5) == -1)
+    test_assert("1e300", sh_coord("1e300".to_num()) == I32_MAX)
+    test_assert("-1e300", sh_coord("-1e300".to_num()) == I32_MIN)
+    test_assert("nan", sh_coord("nan".to_num()) == 0)
+}
+
+task run_ok(command: word) -> void {
+    test_assert(command, process::exec(command) == 0)
+}
+
+task only_files_inside_a_granted_folder_are_allowed() -> void {
+    pilot root = "/tmp/acms-script-host-test"
+    run_ok("rm -rf {root} && mkdir -p {root}/picked/deep {root}/other && touch {root}/picked/there.png {root}/other/secret.png")
+    run_ok("ln -s {root}/other {root}/picked/out && ln -s {root}/nowhere {root}/picked/dangling && ln -s {root}/picked/deep {root}/picked/in")
+    pilot picked = root + "/picked"
+    sh_forget_folders()
+    test_assert("nothing granted", not sh_allowed(picked + "/a.png"))
+    test_assert("a folder that is not there", not sh_grant(root + "/none"))
+    test_assert("a file is no folder", not sh_grant(picked + "/there.png"))
+    test_assert("granted", sh_grant(picked))
+    test_assert("new file", sh_allowed(picked + "/a.png"))
+    test_assert("existing file", sh_allowed(picked + "/there.png"))
+    test_assert("deeper", sh_allowed(picked + "/deep/a.png"))
+    test_assert("a folder not there yet", sh_allowed(picked + "/new/one/a.png"))
+    test_assert("a link that stays inside", sh_allowed(picked + "/in/a.png"))
+    test_assert("the folder itself", not sh_allowed(picked))
+    test_assert("the folder itself, with a slash", not sh_allowed(picked + "/"))
+    test_assert("a neighbour", not sh_allowed(root + "/other/secret.png"))
+    test_assert("a neighbour by name", not sh_allowed(root + "/picked2/a.png"))
+    test_assert("dots", not sh_allowed(picked + "/../other/secret.png"))
+    test_assert("dots inside", not sh_allowed(picked + "/deep/../a.png"))
+    test_assert("a link out", not sh_allowed(picked + "/out/secret.png"))
+    test_assert("a new file through a link out", not sh_allowed(picked + "/out/new.png"))
+    test_assert("a link to nowhere", not sh_allowed(picked + "/dangling"))
+    test_assert("a relative path", not sh_allowed("a.png"))
+    test_assert("no path", not sh_allowed(""))
+    sh_forget_folders()
+    test_assert("forgotten", not sh_allowed(picked + "/a.png"))
+    run_ok("rm -rf {root}")
+}
+
+task paths_are_joined() -> void {
+    test_assert("a/b", sh_join_path("/a", "b.png") == "/a/b.png")
+    test_assert("a//b", sh_join_path("/a/", "b.png") == "/a/b.png")
+    test_assert("absolute", sh_join_path("/a", "/b.png") == "/b.png")
+}
+
+task long_lines_are_cut_between_characters() -> void {
+    sh_reset()
+    pilot mut b = ByteBuffer::new()
+    b.write_word("x")
+    repeat 9000 times { b.write_word("é") }
+    sh_say(b.to_word())
+    b.release()
+    -- 1 + 2n bytes fit in 16384: the last character that fits ends at byte 16383.
+    test_assert("cut", sh_output[0].byte_length() == 16383 + 4 and sh_output[0].ends_with("é …"))
+    sh_reset()
+}
+
+task main() {
+    coordinates_round_down_and_never_overflow()
+    only_files_inside_a_granted_folder_are_allowed()
+    paths_are_joined()
+    long_lines_are_cut_between_characters()
+}

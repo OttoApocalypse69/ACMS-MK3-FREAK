@@ -1,0 +1,876 @@
+-- acms::scripthost: what a script may ask of the application (acms-script api.rs), for every
+-- scripting language ACMS runs.
+--
+-- Nothing here knows which language is asking. An engine (acms::fksengine for FreakScript)
+-- turns a script's request into one of these tasks and the answer back into a value of its
+-- own; running the application's commands and asking for a folder are the app's part
+-- (acms::scripting).
+--
+-- A request gives back 0 or more when it was carried out and -1 when it was refused, with
+-- the reason in sh_why. What it answers is in sh_int, sh_w and sh_h, or JSON text in
+-- sh_text ("null" for nothing); colours are 0xRRGGBBAA.
+--
+-- V3.5 has no value that could stand for a session, so there is one, in module globals.
+use self::heap::{hp_get, hp_len, hp_free}
+use self::color::{color_normalized}
+use self::geom::{I32_MAX, I32_MIN, Rect, rect, rect_is_empty}
+use self::image::{Image, img_new, img_none, img_free, img_clone, img_get, img_set, img_byte_size}
+use self::selection::{mask_bounds, mask_contains}
+use self::layer::{LAYER_IMAGE, LAYER_GROUP, LAYER_REFERENCE, layer_id, layer_name, layer_visible, layer_kind, layer_has_pixels, layer_opacity, layer_locked, walk_len, walk_layer}
+use self::palette::{pal_len, pal_color}
+use self::sprite::{sprite_error_text, sprite_width, sprite_height, sprite_bounds, sprite_palette, sprite_layer, sprite_walk, sprite_frame_count, sprite_frame_duration, sprite_selection, sprite_has_selection, sprite_is_selected, sprite_check_cel, sprite_pixel, sprite_read_region, sprite_tags, tag_name, tag_from, tag_to, tag_direction, tag_color, dir_id}
+use self::document::{doc_sprite, doc_active_layer, doc_active_frame, doc_begin, doc_end, tx_set_pixels, doc_begin_group, doc_end_group, doc_abort_group, doc_open_group_bytes, doc_history_limit}
+use self::editor::{ed_document, ed_active_document, ed_document_by_id}
+use self::json::{jw_quoted}
+use self::command::{PARAM_TEXT, params_new, params_free, params_kind, params_text, params_with_bool, params_with_int, params_with_float, params_with_text, params_with_color}
+
+-- Most bytes the pictures scripts hold may take together (4 per pixel, as in the original).
+pilot MAX_IMAGE_BYTES = 536870912
+
+-- Most text scripts may print before the application collects it, and most of one line.
+pilot MAX_OUTPUT_BYTES = 1048576
+pilot MAX_LINE_BYTES = 16384
+
+-- Most fields a dialog can have, options a dropdown can have, bytes any text in a dialog can
+-- have, and decimals a number field can ask for.
+pilot MAX_FIELDS = 64
+pilot MAX_OPTIONS = 256
+pilot MAX_DIALOG_TEXT = 4096
+pilot MAX_DECIMALS = 6
+
+-- How often one run may ask the user for a folder.
+pilot MAX_FOLDER_ASKS = 4
+
+------------------------------------------------------------------------------------------
+-- Answers.
+
+pilot mut sh_why: word = ""
+pilot mut sh_int = 0
+pilot mut sh_w = 0
+pilot mut sh_h = 0
+pilot mut sh_text: word = ""
+
+task sh_refuse(why: word) -> int {
+    sh_why = why
+    give back -1
+}
+
+-- Refuses with the message of a sprite error (an SE_* code).
+task sh_refuse_sprite(code: int) -> int {
+    give back sh_refuse(sprite_error_text(code))
+}
+
+------------------------------------------------------------------------------------------
+-- The session: what is remembered between requests.
+
+-- The number the language gives the first frame: 1 in Lua, 0 in FreakScript, as its lists
+-- count. Set by the engine.
+pilot mut sh_first_frame = 1
+
+-- Lines printed by scripts, until the application collects them; how many bytes they are,
+-- and whether some were left out for being too many.
+pilot mut sh_output: List<word> = []
+pilot mut sh_output_bytes = 0
+pilot mut sh_output_cut = false
+
+-- The folders the user picked, with every link followed: the only places a script may name
+-- files in. And how often the run going on asked for one.
+pilot mut sh_granted: List<word> = []
+pilot mut sh_folder_asks = 0
+
+-- The undo group a script has open: its document's id (0 for none), how many transactions
+-- are inside one another plus one for a tool's stroke, and whether it is such a stroke,
+-- which stays open between pointer events.
+pilot mut sh_group_doc = 0
+pilot mut sh_group_depth = 0
+pilot mut sh_group_stroke = false
+
+-- Whether the code running now may pause to ask the user something.
+pilot mut sh_may_ask = false
+
+-- The pictures scripts hold, by handle, and the bytes they take; the handles free again; and
+-- whether the last request for a picture was refused for want of room: the engine may then
+-- collect its garbage and ask once more.
+pilot mut sh_img_w: List<int> = []
+pilot mut sh_img_h: List<int> = []
+pilot mut sh_img_px: List<int> = []
+pilot mut sh_img_bytes = 0
+pilot mut sh_img_spare: List<int> = []
+pilot mut sh_crowded = false
+
+-- Forgets everything, as for a new engine. A group still open must be settled first.
+task sh_reset() -> void {
+    sh_clear_output()
+    sh_forget_folders()
+    sh_group_doc = 0
+    sh_group_depth = 0
+    sh_group_stroke = false
+    sh_may_ask = false
+    sh_free_images()
+}
+
+task sh_clear_output() -> void {
+    sh_output.clear()
+    sh_output_bytes = 0
+    sh_output_cut = false
+}
+
+-- The folders a run was allowed to use end with the run.
+task sh_forget_folders() -> void {
+    sh_granted.clear()
+    sh_folder_asks = 0
+}
+
+task sh_say(text: word) -> void {
+    if sh_output_bytes + text.byte_length() > MAX_OUTPUT_BYTES {
+        if not sh_output_cut {
+            sh_output_cut = true
+            sh_output.push("(the script printed too much; the rest was left out)")
+        }
+        give back
+    }
+    pilot mut line = text
+    if text.byte_length() > MAX_LINE_BYTES {
+        -- Cut between characters: a byte that continues one does not start the rest.
+        pilot mut end = MAX_LINE_BYTES
+        while end > 0 and (text.byte_at(end) & 0xC0) == 0x80 { end = end - 1 }
+        line = text.substring(0, end) + " …"
+    }
+    sh_output_bytes = sh_output_bytes + line.byte_length()
+    sh_output.push(line)
+}
+
+------------------------------------------------------------------------------------------
+-- The sprite.
+
+-- A coordinate given by a script, rounded down so that `width / 2` works, and kept within
+-- what the original's i32 holds.
+task sh_coord(v: num) -> int {
+    if not (v == v) { give back 0 }
+    if v >= 2147483647.0 { give back I32_MAX }
+    if v <= -2147483648.0 { give back I32_MIN }
+    pilot whole = v.to_int()
+    if whole.to_num() > v { give back whole - 1 }
+    give back whole
+}
+
+-- The document being edited, or -1. A stroke in progress is left alone: it may be the
+-- stroke of the script tool that is asking.
+task sh_document(ed: int) -> int {
+    pilot d = ed_document_by_id(ed, ed_active_document(ed))
+    if d == 0 { give back sh_refuse("no sprite is open") }
+    give back d
+}
+
+-- The index of a frame number given by a script, or -1.
+task sh_frame(frame: num) -> int {
+    if frame >= sh_first_frame.to_num() and frame <= 1000000000.0 {
+        pilot whole = frame.to_int()
+        if whole.to_num() == frame { give back whole - sh_first_frame }
+    }
+    give back sh_refuse("frames are whole numbers counted from {sh_first_frame}")
+}
+
+task sh_has_sprite(ed: int) -> bool {
+    give back ed_document(ed) != 0
+}
+
+task sh_size(ed: int) -> int {
+    pilot d = sh_document(ed)
+    if d < 0 { give back -1 }
+    sh_w = sprite_width(doc_sprite(d))
+    sh_h = sprite_height(doc_sprite(d))
+    give back 0
+}
+
+task sh_active_frame(ed: int) -> int {
+    pilot d = sh_document(ed)
+    if d < 0 { give back -1 }
+    sh_int = doc_active_frame(d) + sh_first_frame
+    give back 0
+}
+
+task sh_take_json(b: ByteBuffer) -> void {
+    sh_text = b.to_word()
+    b.release()
+}
+
+task write_member(b: ByteBuffer, key: word, value: int) -> void {
+    b.write_word(",\"" + key + "\":" + word_from_int(value))
+}
+
+task write_flag(b: ByteBuffer, key: word, on: bool) -> void {
+    if on { b.write_word(",\"" + key + "\":true") } else { b.write_word(",\"" + key + "\":false") }
+}
+
+task kind_text(kind: int) -> word {
+    if kind == LAYER_IMAGE { give back "image" }
+    if kind == LAYER_GROUP { give back "group" }
+    if kind == LAYER_REFERENCE { give back "reference" }
+    give back "tilemap"
+}
+
+task write_layer(b: ByteBuffer, l: int) -> void {
+    b.write_word("\{\"id\":" + word_from_int(layer_id(l)) + ",\"name\":")
+    jw_quoted(b, layer_name(l))
+    write_flag(b, "visible", layer_visible(l))
+    b.write_word(",\"kind\":\"" + kind_text(layer_kind(l)) + "\"")
+    if layer_has_pixels(l) {
+        write_member(b, "opacity", layer_opacity(l))
+        write_flag(b, "locked", layer_locked(l))
+    }
+    b.write_word("\}")
+}
+
+-- Every layer, bottom to top, groups before what is in them.
+task sh_layers(ed: int) -> int {
+    pilot d = sh_document(ed)
+    if d < 0 { give back -1 }
+    pilot b = ByteBuffer::new()
+    b.write_word("[")
+    pilot walk = sprite_walk(doc_sprite(d))
+    for each i in 0..walk_len(walk) {
+        if i > 0 { b.write_word(",") }
+        write_layer(b, walk_layer(walk, i))
+    }
+    hp_free(walk)
+    b.write_word("]")
+    sh_take_json(b)
+    give back 0
+}
+
+task sh_active_layer(ed: int) -> int {
+    sh_text = "null"
+    pilot d = ed_document(ed)
+    if d == 0 { give back 0 }
+    pilot l = sprite_layer(doc_sprite(d), doc_active_layer(d))
+    if l <= 0 { give back 0 }
+    pilot b = ByteBuffer::new()
+    write_layer(b, l)
+    sh_take_json(b)
+    give back 0
+}
+
+-- The durations of the frames, in milliseconds.
+task sh_frames(ed: int) -> int {
+    pilot d = sh_document(ed)
+    if d < 0 { give back -1 }
+    pilot s = doc_sprite(d)
+    pilot b = ByteBuffer::new()
+    b.write_word("[")
+    for each i in 0..sprite_frame_count(s) {
+        if i > 0 { b.write_word(",") }
+        b.write_word(word_from_int(sprite_frame_duration(s, i)))
+    }
+    b.write_word("]")
+    sh_take_json(b)
+    give back 0
+}
+
+task sh_palette(ed: int) -> int {
+    pilot d = sh_document(ed)
+    if d < 0 { give back -1 }
+    pilot p = sprite_palette(doc_sprite(d))
+    pilot b = ByteBuffer::new()
+    b.write_word("[")
+    for each i in 0..pal_len(p) {
+        if i > 0 { b.write_word(",") }
+        b.write_word(word_from_int(pal_color(p, i)))
+    }
+    b.write_word("]")
+    sh_take_json(b)
+    give back 0
+}
+
+task sh_tags(ed: int) -> int {
+    pilot d = sh_document(ed)
+    if d < 0 { give back -1 }
+    pilot tags = sprite_tags(doc_sprite(d))
+    pilot b = ByteBuffer::new()
+    b.write_word("[")
+    for each i in 0..hp_len(tags) {
+        pilot t = hp_get(tags, i)
+        if i > 0 { b.write_word(",") }
+        b.write_word("\{\"name\":")
+        jw_quoted(b, tag_name(t))
+        write_member(b, "from", tag_from(t) + sh_first_frame)
+        write_member(b, "to", tag_to(t) + sh_first_frame)
+        b.write_word(",\"direction\":\"" + dir_id(tag_direction(t)) + "\"")
+        write_member(b, "color", tag_color(t))
+        b.write_word("\}")
+    }
+    b.write_word("]")
+    sh_take_json(b)
+    give back 0
+}
+
+-- The box around the selection.
+task sh_selection(ed: int) -> int {
+    pilot d = sh_document(ed)
+    if d < 0 { give back -1 }
+    sh_text = "null"
+    pilot s = doc_sprite(d)
+    if not sprite_has_selection(s) { give back 0 }
+    pilot r = mask_bounds(sprite_selection(s))
+    if rect_is_empty(r) { give back 0 }
+    sh_text = "\{\"x\":" + word_from_int(r.x) + ",\"y\":" + word_from_int(r.y) + ",\"width\":" + word_from_int(r.w) + ",\"height\":" + word_from_int(r.h) + "\}"
+    give back 0
+}
+
+-- Whether tools may change a pixel as far as the selection goes; 1 or 0 in sh_int.
+task sh_selected(ed: int, x: int, y: int) -> int {
+    pilot d = sh_document(ed)
+    if d < 0 { give back -1 }
+    sh_int = 0
+    if sprite_is_selected(doc_sprite(d), x, y) { sh_int = 1 }
+    give back 0
+}
+
+------------------------------------------------------------------------------------------
+-- Cels.
+
+-- Checks that a cel can be where a script says; the frame's index, or -1.
+task sh_cel(d: int, layer: int, frame: num) -> int {
+    pilot at = sh_frame(frame)
+    if at < 0 { give back -1 }
+    pilot code = sprite_check_cel(doc_sprite(d), layer, at)
+    if code != 0 { give back sh_refuse_sprite(code) }
+    give back at
+}
+
+task sh_get_pixel(ed: int, layer: int, frame: num, x: int, y: int) -> int {
+    pilot d = sh_document(ed)
+    if d < 0 { give back -1 }
+    pilot at = sh_cel(d, layer, frame)
+    if at < 0 { give back -1 }
+    sh_int = sprite_pixel(doc_sprite(d), layer, at, x, y)
+    give back 0
+}
+
+-- One change to the document, an undo step (or part of the open group).
+task write_pixels(ed: int, d: int, layer: int, at: int, r: Rect, pixels: Image) -> int {
+    doc_begin(d)
+    pilot outcome = doc_end(d, "Script", tx_set_pixels(d, layer, at, r, pixels))
+    if outcome < 0 { give back sh_refuse_sprite(-outcome) }
+    give back sh_check_group(ed)
+}
+
+task sh_set_pixel(ed: int, layer: int, frame: num, x: int, y: int, c: int) -> int {
+    pilot d = sh_document(ed)
+    if d < 0 { give back -1 }
+    pilot at = sh_cel(d, layer, frame)
+    if at < 0 { give back -1 }
+    -- Like every tool, scripts draw inside the selection only.
+    if not sprite_is_selected(doc_sprite(d), x, y) { give back 0 }
+    pilot pixel = img_new(1, 1)
+    img_set(pixel, 0, 0, color_normalized(c))
+    pilot outcome = write_pixels(ed, d, layer, at, rect(x, y, 1, 1), pixel)
+    img_free(pixel)
+    give back outcome
+}
+
+-- Refuses to let an undo group a script keeps open grow past what the history may hold:
+-- nothing in an open group can be forgotten.
+task sh_check_group(ed: int) -> int {
+    if sh_group_doc == 0 { give back 0 }
+    pilot d = ed_document_by_id(ed, sh_group_doc)
+    if d != 0 and doc_open_group_bytes(d) > doc_history_limit(d) {
+        give back sh_refuse("the script changed more in one undo step than the undo history can hold")
+    }
+    give back 0
+}
+
+------------------------------------------------------------------------------------------
+-- Pictures owned by a script: copies it can read and change freely.
+
+-- Keeps a picture (taken over) for a script; its handle is in sh_int.
+task keep_image(img: Image) -> int {
+    pilot size = img_byte_size(img)
+    sh_crowded = sh_img_bytes + size > MAX_IMAGE_BYTES
+    if sh_crowded {
+        img_free(img)
+        give back sh_refuse("the script holds too many pictures; let go of some first")
+    }
+    sh_img_bytes = sh_img_bytes + size
+    if sh_img_spare.length() > 0 {
+        sh_int = sh_img_spare.pop()
+        sh_img_w[sh_int - 1] = img.w
+        sh_img_h[sh_int - 1] = img.h
+        sh_img_px[sh_int - 1] = img.px
+        give back 0
+    }
+    sh_img_w.push(img.w)
+    sh_img_h.push(img.h)
+    sh_img_px.push(img.px)
+    sh_int = sh_img_px.length()
+    give back 0
+}
+
+-- The picture with this handle, or the none image.
+task sh_picture(handle: int) -> Image {
+    if handle < 1 or handle > sh_img_px.length() { give back img_none() }
+    pilot i = handle - 1
+    give back Image { w: sh_img_w[i], h: sh_img_h[i], px: sh_img_px[i] }
+}
+
+-- Lets go of one picture; its handle names nothing from now on.
+task sh_free_image(handle: int) -> void {
+    pilot img = sh_picture(handle)
+    if img.px == 0 { give back }
+    sh_img_bytes = sh_img_bytes - img_byte_size(img)
+    img_free(img)
+    sh_img_w[handle - 1] = 0
+    sh_img_h[handle - 1] = 0
+    sh_img_px[handle - 1] = 0
+    sh_img_spare.push(handle)
+}
+
+-- Lets go of every picture whose handle is not in the list.
+task sh_keep_only(handles: List<int>) -> void {
+    pilot mut kept = List::filled(false, sh_img_px.length() + 1)
+    for each i in 0..handles.length() {
+        if handles[i] >= 1 and handles[i] <= sh_img_px.length() { kept[handles[i]] = true }
+    }
+    for each h in 1..sh_img_px.length() + 1 {
+        if not kept[h] { sh_free_image(h) }
+    }
+}
+
+task sh_free_images() -> void {
+    for each i in 0..sh_img_px.length() { sh_free_image(i + 1) }
+    sh_img_w.clear()
+    sh_img_h.clear()
+    sh_img_px.clear()
+    sh_img_spare.clear()
+    sh_img_bytes = 0
+}
+
+-- A copy of a whole cel, the size of the canvas.
+task sh_image(ed: int, layer: int, frame: num) -> int {
+    pilot d = sh_document(ed)
+    if d < 0 { give back -1 }
+    pilot at = sh_cel(d, layer, frame)
+    if at < 0 { give back -1 }
+    pilot s = doc_sprite(d)
+    give back keep_image(sprite_read_region(s, layer, at, sprite_bounds(s)))
+}
+
+task sh_image_clone(handle: int) -> int {
+    pilot img = sh_picture(handle)
+    if img.px == 0 { give back sh_refuse("expected an image") }
+    give back keep_image(img_clone(img))
+}
+
+task sh_image_get(handle: int, x: int, y: int) -> int {
+    pilot img = sh_picture(handle)
+    if img.px == 0 { give back sh_refuse("expected an image") }
+    sh_int = img_get(img, x, y)
+    give back 0
+}
+
+task sh_image_set(handle: int, x: int, y: int, c: int) -> int {
+    pilot img = sh_picture(handle)
+    if img.px == 0 { give back sh_refuse("expected an image") }
+    img_set(img, x, y, color_normalized(c))
+    give back 0
+}
+
+-- Replaces the picture of a cel.
+task sh_set_image(ed: int, layer: int, frame: num, handle: int) -> int {
+    pilot held = sh_picture(handle)
+    if held.px == 0 { give back sh_refuse("expected an image") }
+    pilot d = sh_document(ed)
+    if d < 0 { give back -1 }
+    pilot index = sh_frame(frame)
+    if index < 0 { give back -1 }
+    pilot s = doc_sprite(d)
+    pilot bounds = sprite_bounds(s)
+    if held.w != bounds.w or held.h != bounds.h {
+        give back sh_refuse("the image is {held.w} x {held.h} but the sprite is {bounds.w} x {bounds.h}")
+    }
+    pilot at = sh_cel(d, layer, frame)
+    if at < 0 { give back -1 }
+    if not sprite_has_selection(s) { give back write_pixels(ed, d, layer, at, bounds, held) }
+
+    -- Like every tool, scripts draw inside the selection only.
+    pilot image = img_clone(held)
+    pilot current = sprite_read_region(s, layer, at, bounds)
+    pilot mask = sprite_selection(s)
+    for each y in 0..bounds.h {
+        for each x in 0..bounds.w {
+            if not mask_contains(mask, x, y) { img_set(image, x, y, img_get(current, x, y)) }
+        }
+    }
+    img_free(current)
+    pilot outcome = write_pixels(ed, d, layer, at, bounds, image)
+    img_free(image)
+    give back outcome
+}
+
+------------------------------------------------------------------------------------------
+-- The parameters of a command, put together one by one.
+
+pilot mut sh_params = 0
+
+task sh_params_begin() -> void {
+    if sh_params != 0 { params_free(sh_params) }
+    sh_params = params_new()
+}
+
+task sh_param_bool(name: word, v: bool) -> void { sh_params = params_with_bool(sh_params, name, v) }
+task sh_param_int(name: word, v: int) -> void { sh_params = params_with_int(sh_params, name, v) }
+task sh_param_text(name: word, v: word) -> void { sh_params = params_with_text(sh_params, name, v) }
+task sh_param_color(name: word, v: int) -> void { sh_params = params_with_color(sh_params, name, v) }
+
+task sh_param_num(name: word, v: num) -> void {
+    -- Arithmetic easily leaves a whole number as a float.
+    if v > -9000000000000000.0 and v < 9000000000000000.0 {
+        pilot whole = v.to_int()
+        if whole.to_num() == v {
+            sh_param_int(name, whole)
+            give back
+        }
+    }
+    sh_params = params_with_float(sh_params, name, v)
+}
+
+-- Whether the command may be run with these parameters, as far as the files it names go.
+task sh_check_params() -> int {
+    pilot kind = params_kind(sh_params, "path")
+    if kind < 0 { give back 0 }
+    if kind == PARAM_TEXT and sh_allowed(params_text(sh_params, "path", "")) { give back 0 }
+    give back sh_refuse("a script may only name files inside a folder picked with app{sh_member}choose_folder")
+}
+
+-- How the language writes a member of `app`, for messages.
+pilot mut sh_member: word = "."
+
+------------------------------------------------------------------------------------------
+-- The dialog a script shows: checked field by field as the script describes it, changed by
+-- the user in the application, read back by the script.
+
+pilot FIELD_NUMBER = 0
+pilot FIELD_COLOR = 1
+pilot FIELD_TEXT = 2
+pilot FIELD_CHECK = 3
+pilot FIELD_DROPDOWN = 4
+
+pilot mut sh_dlg_title: word = ""
+pilot mut sh_dlg_id: List<word> = []
+pilot mut sh_dlg_label: List<word> = []
+pilot mut sh_dlg_kind: List<int> = []
+-- The value: of a number; of a text; and of the rest (a colour, 1 for a ticked box, the
+-- option chosen).
+pilot mut sh_dlg_num: List<num> = []
+pilot mut sh_dlg_text: List<word> = []
+pilot mut sh_dlg_int: List<int> = []
+-- Numbers: the limits and how many decimals.
+pilot mut sh_dlg_min: List<num> = []
+pilot mut sh_dlg_max: List<num> = []
+pilot mut sh_dlg_decimals: List<int> = []
+-- Dropdowns: where their options start in sh_dlg_options, and how many there are.
+pilot mut sh_dlg_first: List<int> = []
+pilot mut sh_dlg_count: List<int> = []
+pilot mut sh_dlg_options: List<word> = []
+
+-- Starts a dialog; refused where none may be shown.
+task sh_dialog(title: word) -> int {
+    if not sh_can_ask() { give back sh_refuse("a dialog cannot be shown here") }
+    if title.byte_length() > MAX_DIALOG_TEXT { give back sh_refuse("the title of a dialog is too long") }
+    sh_dlg_title = title
+    sh_dlg_id.clear()
+    sh_dlg_label.clear()
+    sh_dlg_kind.clear()
+    sh_dlg_num.clear()
+    sh_dlg_text.clear()
+    sh_dlg_int.clear()
+    sh_dlg_min.clear()
+    sh_dlg_max.clear()
+    sh_dlg_decimals.clear()
+    sh_dlg_first.clear()
+    sh_dlg_count.clear()
+    sh_dlg_options.clear()
+    give back 0
+}
+
+-- Refuses a dialog for what is wrong with one of its fields.
+task sh_refuse_field(id: word, what: word) -> int {
+    give back sh_refuse("dialog field `{id}`: {what}")
+}
+
+-- A field without a label is shown with its id.
+task add_field(kind: int, id: word, label: word) -> int {
+    if sh_dlg_id.length() >= MAX_FIELDS { give back sh_refuse("a dialog can have at most {MAX_FIELDS} fields") }
+    if id.byte_length() > MAX_DIALOG_TEXT { give back sh_refuse("the id of a dialog field is too long") }
+    if sh_dlg_id.contains(id) { give back sh_refuse("the dialog has two fields called `{id}`") }
+    if label.byte_length() > MAX_DIALOG_TEXT { give back sh_refuse("the label is too long") }
+    sh_dlg_kind.push(kind)
+    sh_dlg_id.push(id)
+    if label == "" { sh_dlg_label.push(id) } else { sh_dlg_label.push(label) }
+    sh_dlg_num.push(0.0)
+    sh_dlg_text.push("")
+    sh_dlg_int.push(0)
+    sh_dlg_min.push(0.0)
+    sh_dlg_max.push(0.0)
+    sh_dlg_decimals.push(0)
+    sh_dlg_first.push(sh_dlg_options.length())
+    sh_dlg_count.push(0)
+    give back sh_dlg_id.length() - 1
+}
+
+task finite(v: num) -> bool { give back v - v == 0.0 }
+
+task sh_field_number(id: word, label: word, value: num, lowest: num, highest: num, decimals: int) -> int {
+    if not finite(value) { give back sh_refuse_field(id, "`value` must be a number") }
+    if not finite(lowest) { give back sh_refuse_field(id, "`min` must be a number") }
+    if not finite(highest) { give back sh_refuse_field(id, "`max` must be a number") }
+    if lowest > highest { give back sh_refuse_field(id, "`min` is larger than `max`") }
+    pilot k = add_field(FIELD_NUMBER, id, label)
+    if k < 0 { give back -1 }
+    sh_dlg_num[k] = value
+    if value < lowest { sh_dlg_num[k] = lowest }
+    if value > highest { sh_dlg_num[k] = highest }
+    sh_dlg_min[k] = lowest
+    sh_dlg_max[k] = highest
+    pilot mut digits = decimals
+    if digits < 0 { digits = 0 }
+    if digits > MAX_DECIMALS { digits = MAX_DECIMALS }
+    sh_dlg_decimals[k] = digits
+    give back k
+}
+
+task sh_field_color(id: word, label: word, c: int) -> int {
+    pilot k = add_field(FIELD_COLOR, id, label)
+    if k >= 0 { sh_dlg_int[k] = c }
+    give back k
+}
+
+task sh_field_text(id: word, label: word, value: word) -> int {
+    if value.byte_length() > MAX_DIALOG_TEXT { give back sh_refuse("the value is too long") }
+    pilot k = add_field(FIELD_TEXT, id, label)
+    if k >= 0 { sh_dlg_text[k] = value }
+    give back k
+}
+
+task sh_field_check(id: word, label: word, on_: bool) -> int {
+    pilot k = add_field(FIELD_CHECK, id, label)
+    if k >= 0 and on_ { sh_dlg_int[k] = 1 }
+    give back k
+}
+
+-- A dropdown; its options follow, then sh_field_chosen.
+task sh_field_dropdown(id: word, label: word) -> int {
+    give back add_field(FIELD_DROPDOWN, id, label)
+}
+
+task sh_field_option(option: word) -> int {
+    pilot k = sh_dlg_id.length() - 1
+    if sh_dlg_count[k] >= MAX_OPTIONS {
+        give back sh_refuse_field(sh_dlg_id[k], "a dropdown can have at most {MAX_OPTIONS} options")
+    }
+    if option.byte_length() > MAX_DIALOG_TEXT { give back sh_refuse("an option is too long") }
+    sh_dlg_options.push(option)
+    sh_dlg_count[k] = sh_dlg_count[k] + 1
+    give back 0
+}
+
+-- Ends the options of a dropdown: the one chosen first is the first.
+task sh_field_options_end() -> int {
+    pilot k = sh_dlg_id.length() - 1
+    if sh_dlg_count[k] == 0 { give back sh_refuse_field(sh_dlg_id[k], "a dropdown needs options") }
+    give back 0
+}
+
+-- Chooses another option than the first.
+task sh_field_chosen(value: word) -> int {
+    pilot k = sh_dlg_id.length() - 1
+    for each i in 0..sh_dlg_count[k] {
+        if sh_dlg_options[sh_dlg_first[k] + i] == value {
+            sh_dlg_int[k] = i
+            give back 0
+        }
+    }
+    give back sh_refuse_field(sh_dlg_id[k], "the value is not one of the options")
+}
+
+-- The option chosen in a dropdown.
+task sh_dialog_option(k: int) -> word {
+    give back sh_dlg_options[sh_dlg_first[k] + sh_dlg_int[k]]
+}
+
+------------------------------------------------------------------------------------------
+-- Transactions.
+
+task sh_begin(ed: int) -> int {
+    if sh_group_doc != 0 {
+        sh_group_depth = sh_group_depth + 1
+        give back 0
+    }
+    pilot id = ed_active_document(ed)
+    if id == 0 { give back sh_refuse("no sprite is open") }
+    if not doc_begin_group(ed_document_by_id(ed, id)) {
+        give back sh_refuse("an undo step is being recorded already")
+    }
+    sh_group_doc = id
+    sh_group_depth = 1
+    sh_group_stroke = false
+    give back 0
+}
+
+-- Closes the innermost transaction; closing the outermost makes everything done in it one
+-- undo step called `name`, or takes it all back.
+task sh_end(ed: int, name: word, keep: bool) -> int {
+    pilot mut floor = 0
+    if sh_group_stroke { floor = 1 }
+    if sh_group_doc == 0 or sh_group_depth <= floor { give back sh_refuse("no transaction is open") }
+    sh_group_depth = sh_group_depth - 1
+    if sh_group_depth == 0 { close_group(ed, name, keep) }
+    give back 0
+}
+
+task close_group(ed: int, name: word, keep: bool) -> void {
+    pilot d = ed_document_by_id(ed, sh_group_doc)
+    sh_group_doc = 0
+    sh_group_depth = 0
+    sh_group_stroke = false
+    if d == 0 { give back }
+    if keep { doc_end_group(d, name) } else { doc_abort_group(d) }
+}
+
+-- After a run: takes back whatever a transaction left open; the stroke of a tool stays.
+task sh_settle(ed: int) -> void {
+    if sh_group_doc == 0 { give back }
+    if sh_group_stroke {
+        sh_group_depth = 1
+    } else {
+        close_group(ed, "", false)
+    }
+}
+
+-- The stroke of a script tool, from press to release: one undo step.
+task sh_begin_stroke(ed: int) -> bool {
+    pilot id = ed_active_document(ed)
+    if id == 0 { give back false }
+    if not doc_begin_group(ed_document_by_id(ed, id)) { give back false }
+    sh_group_doc = id
+    sh_group_depth = 1
+    sh_group_stroke = true
+    give back true
+}
+
+task sh_end_stroke(ed: int, name: word, keep: bool) -> void {
+    if sh_group_doc != 0 { close_group(ed, name, keep) }
+}
+
+-- Whether the user may be asked something now: only when the user ran the script and
+-- nothing is half done.
+task sh_can_ask() -> bool {
+    give back sh_may_ask and sh_group_doc == 0
+}
+
+------------------------------------------------------------------------------------------
+-- Files.
+
+-- Whether a folder may be asked for now; counts the question.
+task sh_ask_folder() -> int {
+    if not sh_can_ask() { give back sh_refuse("a folder cannot be asked for here") }
+    if sh_folder_asks >= MAX_FOLDER_ASKS { give back sh_refuse("the script asked for folders too often") }
+    sh_folder_asks = sh_folder_asks + 1
+    give back 0
+}
+
+-- The path with every link in it followed, or "" if it is not there.
+task real_path(path: word) -> word {
+    pilot ticket = fs::canonical_path(path)
+    pilot mut real = ""
+    if fs::result_ok(ticket) { real = fs::result_word(ticket) }
+    fs::result_release(ticket)
+    give back real
+}
+
+-- Lets the script name files inside a folder the user picked. false if it is not there.
+task sh_grant(folder: word) -> bool {
+    pilot real = real_path(folder)
+    if real == "" { give back false }
+    pilot stat = fs::stat_checked(real)
+    pilot is_dir = fs::result_ok(stat) and fs::result_kind(stat) == 2
+    fs::result_release(stat)
+    if not is_dir { give back false }
+    sh_granted.push(real)
+    give back true
+}
+
+task is_separator(c: int) -> bool {
+    give back c == 47 or (c == 92 and process::platform_is_windows())
+}
+
+-- A folder and a file name put together, as Rust's Path::join does.
+task sh_join_path(folder: word, name: word) -> word {
+    if folder == "" or (name.byte_length() > 0 and is_separator(name.byte_at(0))) { give back name }
+    if is_separator(folder.byte_at(folder.byte_length() - 1)) { give back folder + name }
+    give back folder + "/" + name
+}
+
+-- Whether nothing at all has this name: not even a link that leads nowhere.
+task nothing_there(path: word) -> bool {
+    pilot stat = fs::stat_checked(path)
+    pilot missing = not fs::result_ok(stat) and fs::result_missing(stat)
+    fs::result_release(stat)
+    give back missing
+}
+
+-- Whether a path is absolute and has no `.` or `..` in it.
+task plain_absolute(path: word) -> bool {
+    pilot n = path.byte_length()
+    if n == 0 { give back false }
+    pilot drive = n > 2 and path.byte_at(1) == 58 and is_separator(path.byte_at(2))
+    if not is_separator(path.byte_at(0)) and not drive { give back false }
+    pilot mut start = 0
+    for each i in 0..n + 1 {
+        if i == n or is_separator(path.byte_at(i)) {
+            pilot part = path.substring(start, i - start)
+            if part == "." or part == ".." { give back false }
+            start = i + 1
+        }
+    }
+    give back true
+}
+
+-- Whether a script may name this file: only a file inside a folder the user picked (never
+-- the folder itself), with no `..` in the way and no link that leads out of the folder.
+task sh_allowed(path: word) -> bool {
+    if not plain_absolute(path) { give back false }
+    -- The deepest part of the path that can be followed to something real, and the rest.
+    pilot mut existing = path
+    pilot mut first = ""
+    pilot mut rest = ""
+    pilot mut real = real_path(existing)
+    while real == "" {
+        pilot mut end = existing.byte_length()
+        while end > 0 and is_separator(existing.byte_at(end - 1)) { end = end - 1 }
+        pilot mut cut = end
+        while cut > 0 and not is_separator(existing.byte_at(cut - 1)) { cut = cut - 1 }
+        if cut == 0 or cut == end { give back false }
+        if first != "" { rest = "/" + first + rest }
+        first = existing.substring(cut, end - cut)
+        pilot mut parent = cut
+        while parent > 1 and is_separator(existing.byte_at(parent - 1)) { parent = parent - 1 }
+        existing = existing.substring(0, parent)
+        real = real_path(existing)
+    }
+    if first != "" {
+        real = sh_join_path(real, first)
+        -- The rest must not exist yet, so that it cannot be a link: one that leads nowhere,
+        -- or anything that cannot be looked at, is refused.
+        if not nothing_there(real) { give back false }
+        real = real + rest
+    }
+    for each i in 0..sh_granted.length() {
+        pilot folder = sh_granted[i]
+        pilot mut n = folder.byte_length()
+        -- The root ends in its separator already.
+        if is_separator(folder.byte_at(n - 1)) { n = n - 1 }
+        if real.byte_length() > n + 1 and real.substring(0, n) == folder.substring(0, n) and is_separator(real.byte_at(n)) { give back true }
+    }
+    give back false
+}
