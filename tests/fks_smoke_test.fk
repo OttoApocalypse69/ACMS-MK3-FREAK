@@ -1,6 +1,6 @@
 -- The vendored FreakScript as ACMS uses it: host tasks, the line a curse is named after when
 -- it is raised in a library unit, and the time limit (src/fks/README.md).
-use std::test::{test_assert}
+use std::test::{test_assert, test_assert_word}
 use self::core::{fks_reset, fks_host_task, fks_load, fks_load_into, fks_run, fks_resume, fks_host_name, fks_arg_int, fks_return_int, fks_error, fks_error_line, fks_error_file, fks_capture_output, fks_clear_output, fks_output, fks_set_time_limit, fks_out_of_time_text}
 
 task run_answering() -> int {
@@ -73,7 +73,15 @@ task spaces_keep_their_names_apart() -> void {
     test_assert("no main", say_in("m3", "say 1\n") == "1\n")
 }
 
+task a_closure_may_be_one_statement() -> void {
+    fks_reset()
+    fks_capture_output(true)
+    test_assert_word("say", "hi|nobody|5|", say_in("a", "pilot hello = |w| say w\npilot n = hello(\"hi\")\nsay n\n[5].each(|x| say x)\n").replace("\n", "|"))
+    test_assert("curse", say_in("a", "(|| curse \"no\")()\n") == "curse: no")
+}
+
 task main() {
+    a_closure_may_be_one_statement()
     spaces_keep_their_names_apart()
     host_tasks_answer()
     a_curse_in_a_library_unit_names_the_caller()

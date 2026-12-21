@@ -185,8 +185,13 @@ pilot mut st_mark: List<int> = []
 pilot mut st_free: List<int> = []
 pilot mut st_live = 0
 
+-- What a word weighs, in arena cells of 24 bytes: its slot and its text.
+task word_cells(w: word) -> int { give back 2 + w.byte_length() / 24 }
+
 task str_new(w: word) -> int {
     st_live += 1
+    gc_alloc += word_cells(w)
+    if gc_alloc > gc_threshold { gc_wanted = true }
     if st_free.length() > 0 {
         pilot id = st_free.pop()
         st_text[id] = w
@@ -467,6 +472,31 @@ task curse(msg: word) -> void {
     }
 }
 
+-- Natives whose work grows with what they are given call this for every piece of it, so that
+-- the time limit holds inside them too. false once the run is over: stop there.
+pilot mut native_work = 0
+task still_time() -> bool {
+    if deadline_ms == 0 { give back true }
+    native_work += 1
+    if native_work >= 1048576 {
+        native_work = 0
+        if vm_status != FKS_CURSED and time::now_ms() > deadline_ms { curse(OUT_OF_TIME) }
+    }
+    give back vm_status != FKS_CURSED
+}
+
+-- Most bytes one word may have.
+pilot MAX_WORD_BYTES = 268435456
+
+-- whether text being put together is still allowed to grow
+task room_for_text(b: ByteBuffer) -> bool {
+    if b.length() > MAX_WORD_BYTES {
+        curse("this would make a word too big")
+        give back false
+    }
+    give back still_time()
+}
+
 -- ── object helpers ───────────────────────────────────────────────────────
 task slot_set(at: int, t: int, i: int, f: num) -> void {
     ar_t[at] = t
@@ -638,6 +668,7 @@ task show_into(b: ByteBuffer, t: int, i: int, f: num, quoted: bool, depth: int) 
         b.write_word("...")
         give back
     }
+    if not room_for_text(b) { give back }
     if t == T_NOBODY { b.write_word("nobody") }
     else if t == T_BOOL {
         if i == 1 { b.write_word("true") } else { b.write_word("false") }
@@ -2342,6 +2373,11 @@ task compile_function(kind: int, name: int, copy_mode: bool) -> int {
     if accept_p("=>") {
         sub_expr(P_PIPE)
         emit_return_path()
+    } else if kind == FN_CLOSURE and tkind(0) == TK_NAME_ and not at_p1("(") and (at_k("say") or at_k("say_err") or at_k("write") or at_k("curse") or at_k("panic")) {
+        -- || say "hi": a statement of one word, gives nobody
+        statement(false)
+        emit(OP_NOBODY)
+        emit_return_path()
     } else if kind == FN_CLOSURE and not at_p("{") {
         -- |x| expr
         sub_expr(P_PIPE)
@@ -2872,6 +2908,10 @@ task impl_decl() -> void {
     }
     if ty < 0 {
         c_fail("{nm_text[first_name]} is not a shape or variant")
+        give back
+    }
+    if type_is_foreign(ty) {
+        c_fail("{nm_text[ty_name[ty]]} is shared by every script: this one can't add to it")
         give back
     }
     expect_p("{", "to open the impl")
@@ -3877,10 +3917,35 @@ pilot mut out_capture = false
 pilot mut out_buf: List<word> = []
 pilot mut out_pending: word = ""
 
+-- Captured output: pieces of text, and whether each ends its line. A host may limit it
+-- (0 = no limit); what goes past the limit is dropped, and out_cut says so.
+pilot mut out_ends: List<int> = []
+pilot mut out_bytes = 0
+pilot mut out_limit = 0
+pilot mut out_cut = false
+
+task keep_output(w: word, ends: bool) -> void {
+    if out_cut { give back }
+    if out_limit > 0 and out_bytes + w.byte_length() > out_limit {
+        out_cut = true
+        give back
+    }
+    -- a line weighs something even when it is empty
+    out_bytes += w.byte_length() + 1
+    out_buf.push(w)
+    if ends { out_ends.push(1) } else { out_ends.push(0) }
+}
+
+task drop_output() -> void {
+    out_buf.clear()
+    out_ends.clear()
+    out_bytes = 0
+    out_cut = false
+}
+
 task emit_line(w: word) -> void {
     if out_capture {
-        out_buf.push(w)
-        out_buf.push("\n")
+        keep_output(w, true)
         give back
     }
     if out_pending != "" {
@@ -3893,7 +3958,7 @@ task emit_line(w: word) -> void {
 
 task emit_raw(w: word) -> void {
     if out_capture {
-        out_buf.push(w)
+        keep_output(w, false)
         give back
     }
     pilot parts = w.split("\n")
@@ -5864,10 +5929,12 @@ task gc_collect() -> void {
     -- sweep words
     st_free.clear()
     st_live = 0
+    pilot mut live_words = 0
     for each id in 0..st_text.length() {
         if st_perm[id] == 1 or st_mark[id] == 1 {
             st_mark[id] = 0
             st_live += 1
+            live_words += word_cells(st_text[id])
         } else {
             st_text[id] = ""
             st_perm[id] = 2
@@ -5876,7 +5943,7 @@ task gc_collect() -> void {
     }
     gc_compact()
     gc_alloc = 0
-    pilot live_cells = ar_t.length()
+    pilot live_cells = ar_t.length() + live_words
     gc_threshold = 262144
     if live_cells * 2 > gc_threshold { gc_threshold = live_cells * 2 }
     if budget_cells > 0 and live_cells > budget_cells {
@@ -6447,9 +6514,10 @@ task find_bytes(w: word, needle: word, from: int) -> int {
     repeat while i + m <= n {
         if w.byte_at(i) == needle.byte_at(0) {
             pilot mut j = 1
-            repeat while j < m and w.byte_at(i + j) == needle.byte_at(j) { j += 1 }
+            repeat while j < m and w.byte_at(i + j) == needle.byte_at(j) and still_time() { j += 1 }
             if j == m { give back i }
         }
+        if not still_time() { give back 0 - 1 }
         i += 1
     }
     give back 0 - 1
@@ -6594,7 +6662,19 @@ task nat_word(code: int) -> void {
                 ret_word(w)
                 give back
             }
-            ret_word(w.replace(a, at_word(2)))
+            pilot by = at_word(2)
+            pilot mut found = 0
+            pilot mut from = find_bytes(w, a, 0)
+            repeat while from >= 0 {
+                found += 1
+                from = find_bytes(w, a, from + a.byte_length())
+            }
+            if vm_status == FKS_CURSED { give back }
+            if w.byte_length() + found * (by.byte_length() - a.byte_length()) > MAX_WORD_BYTES {
+                curse("this would make a word too big")
+                give back
+            }
+            ret_word(w.replace(a, by))
         }
         312 -> {
             if not need_t("split", 1, T_WORD, "a word") { give back }
@@ -6673,8 +6753,8 @@ task nat_word(code: int) -> void {
                 curse("repeat takes a count of 0 or more")
                 give back
             }
-            if n * w.byte_length() > 268435456 {
-                curse("repeat would make a word too big")
+            if w.byte_length() > 0 and n > MAX_WORD_BYTES / w.byte_length() {
+                curse("this would make a word too big")
                 give back
             }
             pilot mut b = ByteBuffer::with_capacity(w.byte_length() * n + 1)
@@ -7688,6 +7768,7 @@ task json_write(b: ByteBuffer, t: int, i: int, f: num, indent: int, depth: int) 
         b.write_word("null")
         give back
     }
+    if not room_for_text(b) { give back }
     if t == T_NOBODY { b.write_word("null") }
     else if t == T_BOOL {
         if i == 1 { b.write_word("true") } else { b.write_word("false") }
@@ -7920,7 +8001,8 @@ task fks_reset_state() -> void {
     mod_state.clear()
     mod_entry.clear()
     open_upv.clear()
-    out_buf.clear()
+    drop_output()
+    out_limit = 0
     out_pending = ""
     c_prefix = ""
     c_modnames.clear()
@@ -8122,6 +8204,19 @@ task sp_drop_all() -> void {
     sp_doc.clear()
 }
 
+-- the space being loaded into ("" = none) and the first type declared by that load
+pilot mut sp_loading: word = ""
+pilot mut sp_first_type = 0
+
+-- whether a type belongs to others than the space being loaded into
+task type_is_foreign(ty: int) -> bool {
+    if sp_loading == "" or ty >= sp_first_type { give back false }
+    for each k in 0..sp_name.length() {
+        if sp_space[k] == sp_loading and sp_type[k] == ty { give back false }
+    }
+    give back true
+}
+
 task sp_find(space: word, name: int) -> int {
     for each k in 0..sp_name.length() {
         if sp_name[k] == name and sp_space[k] == space { give back k }
@@ -8202,8 +8297,24 @@ task fks_load_into(space: word, name: word, source: word) -> bool {
         }
     }
     sp_cover_declared(space, source)
+    -- Names that start with "__" are private to where they were declared, and to other
+    -- library units (files named "<...>").
+    pilot mut hidden_to = nm_text.length()
+    if name.starts_with("<") { hidden_to = 0 }
+    for each nm in 0..hidden_to {
+        if nm_glob[nm] >= 0 and nm != N_ARGS and nm_text[nm].starts_with("__") {
+            pilot own = sp_find(space, nm)
+            if own < 0 or sp_glob[own] != nm_glob[nm] {
+                sp_cover(nm)
+                nm_glob[nm] = 0 - 1
+            }
+        }
+    }
     pilot first_slot = gl_t.length()
+    sp_loading = space
+    sp_first_type = ty_name.length()
     pilot loaded = fks_load(name, source)
+    sp_loading = ""
     -- a name met for the first time belongs to the space too: it may be declared later
     for each g in first_slot..gl_t.length() {
         if not cu_name.contains(gl_name[g]) {
@@ -8393,6 +8504,39 @@ task fks_resume() -> int {
     give back finish_run(vm_loop())
 }
 
+-- ends the run at the open host call: the host refuses it. The curse names the line of the
+-- script that made the call (or that called the library task that made it)
+task fks_refuse(msg: word) -> int {
+    if vm_status != FKS_HOST {
+        api_error = "fks_refuse with no open host call"
+        give back FKS_LOAD_ERROR
+    }
+    vm_status = ST_RUN
+    curse(msg)
+    give back finish_run(vm_status)
+}
+
+-- gives up the run waiting at a host call, if there is one: it is never resumed
+task fks_abandon() -> void {
+    if vm_status != FKS_HOST { give back }
+    vm_status = FKS_DONE
+    sp = 0
+    fp = 0 - 1
+    open_upv.clear()
+}
+
+-- Makes a space (fks_load_into) reachable for every script as a namespace: `space::name` for
+-- each task and binding of it so far whose name does not start with "__".
+task fks_export_space(space: word) -> void {
+    ensure_ready()
+    pilot k = ns_new(space, "")
+    for each e in 0..sp_name.length() {
+        if sp_space[e] == space and sp_glob[e] >= 0 and not nm_text[sp_name[e]].starts_with("__") {
+            mt_set(OWN_NS + k, sp_name[e], 0 - 1, sp_glob[e])
+        }
+    }
+}
+
 task fks_status() -> int { give back vm_status }
 task fks_host_name() -> word { give back hc_name }
 task fks_arg_count() -> int { give back hc_argc }
@@ -8420,11 +8564,74 @@ task fks_arg_json(i: int) -> word {
     give back json_text(vs_t[q], vs_i[q], vs_f[q], 0)
 }
 
+-- the tag of an argument (T_INT, T_NUM, T_WORD, ...), quicker to look at than its type name
+task fks_arg_tag(i: int) -> int { give back vs_t[hc_base + i] }
+
+-- an argument that is a list: its length (-1 if it is not one), and one item's tag and text
+task fks_arg_list_length(i: int) -> int {
+    pilot q = hc_base + i
+    if vs_t[q] != T_LIST { give back 0 - 1 }
+    give back ob_len[vs_i[q]]
+}
+task fks_arg_list_tag(i: int, k: int) -> int { give back ar_t[ob_start[vs_i[hc_base + i]] + k] }
+task fks_arg_list_word(i: int, k: int) -> word {
+    pilot q = ob_start[vs_i[hc_base + i]] + k
+    give back show(ar_t[q], ar_i[q], ar_f[q], false)
+}
+
+-- Shapes of shared units, for hosts that read and make them without a detour through JSON.
+-- The id of a shape, -1 if there is none of that name.
+task fks_shape_id(name: word) -> int {
+    ensure_ready()
+    give back nm_type[name_id(name)]
+}
+-- the shape an argument is an instance of, or -1
+task fks_arg_shape(i: int) -> int {
+    pilot q = hc_base + i
+    if vs_t[q] != T_INST { give back 0 - 1 }
+    give back ob_a[vs_i[q]]
+}
+-- the tag and the value of the k-th field of an argument that is a shape
+task fks_arg_field_tag(i: int, k: int) -> int { give back ar_t[ob_start[vs_i[hc_base + i]] + k] }
+task fks_arg_field_num(i: int, k: int) -> num {
+    pilot q = ob_start[vs_i[hc_base + i]] + k
+    give back as_num(ar_t[q], ar_i[q], ar_f[q])
+}
+-- answers a host call with a new instance of a shape; its fields, in the order they were
+-- declared, are the values pushed with fks_push_*
+task fks_return_shape(shape_: int) -> void {
+    pilot n = pa_t.length()
+    pilot id = ob_new(T_INST, n)
+    ob_a[id] = shape_
+    ob_len[id] = n
+    pilot s = ob_start[id]
+    for each k in 0..n { slot_set(s + k, pa_t[k], pa_i[k], pa_f[k]) }
+    pa_t.clear()
+    pa_i.clear()
+    pa_f.clear()
+    ret_v(T_INST, id, 0.0)
+}
+-- the int in the first field of every instance of a shape that is not collected yet: for
+-- hosts that keep something for each, and let go of it when the script has
+task fks_shape_handles(shape_: int) -> List<int> {
+    pilot mut out: List<int> = []
+    for each id in 0..ob_kind.length() {
+        if ob_kind[id] == T_INST and ob_a[id] == shape_ and ar_t[ob_start[id]] == T_INT { out.push(ar_i[ob_start[id]]) }
+    }
+    give back out
+}
+-- tells the collector about memory the host holds for a script
+task fks_add_weight(bytes: int) -> void {
+    gc_alloc += bytes / 24
+    if gc_alloc > gc_threshold { gc_wanted = true }
+}
+
 task fks_return_int(n: int) -> void { ret_int(n) }
 task fks_return_num(n: num) -> void { ret_num(n) }
 task fks_return_word(w: word) -> void { ret_word(w) }
 task fks_return_bool(b: bool) -> void { ret_bool(b) }
 task fks_return_nobody() -> void { ret_nobody() }
+task fks_return_some_word(w: word) -> void { ret_some(T_WORD, str_new(w), 0.0) }
 task fks_return_ok_word(w: word) -> void { ret_ok(T_WORD, str_new(w), 0.0) }
 task fks_return_err_word(w: word) -> void { ret_err_word(w) }
 task fks_return_json(w: word) -> bool {
@@ -8468,13 +8675,46 @@ task fks_capture_output(on: bool) -> void {
 
 task fks_output() -> word {
     pilot mut b = ByteBuffer::with_capacity(256)
-    for each k in 0..out_buf.length() { b.write_word(out_buf[k]) }
+    for each k in 0..out_buf.length() {
+        b.write_word(out_buf[k])
+        if out_ends[k] == 1 { b.write_byte(10) }
+    }
     pilot w = b.to_word()
     b.release()
     give back w
 }
 
-task fks_clear_output() -> void { out_buf.clear() }
+task fks_clear_output() -> void { drop_output() }
+
+-- Limits what is captured until the next fks_clear_output, in bytes (0 = no limit), and says
+-- whether something went past the limit and was dropped.
+task fks_set_output_limit(bytes: int) -> void {
+    ensure_ready()
+    out_limit = bytes
+}
+task fks_output_was_cut() -> bool { give back out_cut }
+
+-- The captured output line by line: how many say calls it holds, and the text of one. What
+-- `write` left without an end is a line too.
+pilot mut ol_text: List<word> = []
+task fks_output_lines() -> int {
+    ol_text.clear()
+    pilot mut open = ""
+    pilot mut is_open = false
+    for each k in 0..out_buf.length() {
+        if out_ends[k] == 1 {
+            if is_open { ol_text.push(open + out_buf[k]) } else { ol_text.push(out_buf[k]) }
+            open = ""
+            is_open = false
+        } else {
+            open = open + out_buf[k]
+            is_open = true
+        }
+    }
+    if is_open { ol_text.push(open) }
+    give back ol_text.length()
+}
+task fks_output_line(k: int) -> word { give back ol_text[k] }
 task fks_flush() -> void { flush_output() }
 
 task fks_error() -> word { give back api_error }
@@ -8488,6 +8728,7 @@ task fks_clear_warnings() -> void { api_warnings.clear() }
 
 -- gc statistics for tests and hosts
 task fks_collect() -> void { gc_collect() }
+task fks_collections() -> int { give back gc_runs }
 task fks_heap_cells() -> int { give back ar_t.length() }
 task fks_live_objects() -> int { give back ob_live }
 
