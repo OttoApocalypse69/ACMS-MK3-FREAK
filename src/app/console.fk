@@ -1,0 +1,79 @@
+-- acms::console: the Script Console panel (scripting.rs show_console): the console's lines
+-- above, the input line with Run, Reload Scripts and Clear at the bottom.
+use self::fmath::{fadd, fsub, fmul}
+use self::emath::{ALIGN_CENTER, inf}
+use self::style::{TS_MONOSPACE, tokens}
+use self::context::{lost_focus, request_focus}
+use self::input::{key_pressed, KEY_ENTER}
+use self::ui::{Ui, ui_available_height, ui_available_width, ui_allocate_ui_with_layout_begin, ui_scope_end, layout_right_to_left}
+use self::scroll::{scroll_begin, scroll_end, scroll_vertical, scroll_max_height, scroll_auto_shrink, scroll_stick_to_bottom}
+use self::widgets::{rich, wt_monospace, wt_color, label, ui_button, ui_separator}
+use self::popup::{on_hover_text}
+use self::text_edit::{te_singleline, te_desired_width, te_hint, te_font, te_show}
+use self::command::{params_new, params_free, params_with_text}
+use self::commands::{cmd_run}
+use self::scripting::{scr_lines, scr_kinds, LK_INPUT, LK_ERROR}
+use self::appstate::{AppState}
+
+-- ConsoleUi: the line being typed.
+pilot mut con_input = ""
+
+task console_reset() -> void {
+    con_input = ""
+}
+
+-- The trimmed text is empty (str::trim().is_empty()).
+task blank(text: word) -> bool {
+    for each i in 0..text.byte_length() {
+        pilot b = text.byte_at(i)
+        if b != 32 and b != 9 and b != 10 and b != 13 { give back false }
+    }
+    give back true
+}
+
+-- scripting::show_console.
+task console_panel(u: Ui, reg: int, st: AppState, theme: int) -> void {
+    pilot t = tokens(theme)
+    pilot mut run = ""
+    pilot mut code = ""
+
+    -- The output scrolls in the space above the input line, which stays at the bottom.
+    pilot row_height = u.style.interact_y
+    pilot below = fadd(fadd(row_height, fmul(3.0, u.style.item_y)), 6.0)
+    pilot mut output_height = fsub(ui_available_height(u), below)
+    if output_height < row_height { output_height = row_height }
+    pilot sp = scroll_begin(u, scroll_stick_to_bottom(scroll_auto_shrink(scroll_max_height(scroll_vertical(), output_height), false, false), true))
+    pilot su = sp.inner
+    for each i in 0..scr_lines.length() {
+        pilot mut color = t.text
+        if scr_kinds[i] == LK_INPUT { color = t.text_muted }
+        if scr_kinds[i] == LK_ERROR { color = t.danger }
+        label(su, wt_color(wt_monospace(rich(scr_lines[i])), color))
+    }
+    scroll_end(u, sp)
+    ui_separator(u)
+
+    pilot row = ui_allocate_ui_with_layout_begin(u, ui_available_width(u), row_height, layout_right_to_left(ALIGN_CENTER))
+    if ui_button(row, "Clear").clicked { run = "script.clear_console" }
+    pilot reload = ui_button(row, "Reload Scripts")
+    on_hover_text(row, reload, "Load every script again, without restarting")
+    if reload.clicked { run = "script.reload" }
+    pilot run_clicked = ui_button(row, "Run").clicked
+    pilot field = te_font(te_hint(te_desired_width(te_singleline(con_input), inf()), "Lua, for example: app.active_sprite.width"), TS_MONOSPACE)
+    pilot edit = te_show(row, field)
+    con_input = field.text
+    pilot entered = lost_focus(edit.id) and key_pressed(KEY_ENTER)
+    if (entered or run_clicked) and not blank(con_input) {
+        code = con_input
+        con_input = ""
+        run = "script.run"
+        request_focus(edit.id)
+    }
+    ui_scope_end(u, row)
+    if run != "" {
+        pilot mut params = params_new()
+        if run == "script.run" { params = params_with_text(params, "code", code) }
+        cmd_run(reg, st, run, params)
+        params_free(params)
+    }
+}

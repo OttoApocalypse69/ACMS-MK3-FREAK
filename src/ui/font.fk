@@ -15,12 +15,14 @@
 -- Glyphs go into acms::atlas the first time they are drawn, in the order the layout asks
 -- for them, as in epaint (FontFace::allocate_glyph).
 --
--- A character outside the baked set shows as the replacement character, and a size that
--- was not baked shows no pixels (fn_missing counts them).
+-- A character outside the baked set shows as the replacement character. A size that was
+-- not baked (another interface size) is drawn from the glyph outlines by acms::glyphraster
+-- with the faces' TrueType hinting, as skrifa + vello_cpu draw it (fn_drawn counts them).
 use std::math
 use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fround, ffloor}
 use self::atlas::{at_allocate, at_ax, at_ay, at_set, at_color_from_u8, at_new, at_w, at_h0, at_transfer}
 use self::fontdata::{FD_FACES, FD_CMAP, FD_LIGA, FD_KERN, FD_GLYPHS}
+use self::glyphraster::{gr_rasterize_hinted, gr_w, gr_h, gr_x0, gr_y0, gr_cov}
 
 -- Font families (egui's FontFamily).
 pilot FAMILY_PROPORTIONAL = 0
@@ -95,8 +97,9 @@ pilot mut ga_y0: List<int> = [0]
 pilot mut ga_x1: List<int> = [0]
 pilot mut ga_y1: List<int> = [0]
 
--- Glyphs that had to be drawn but have no baked raster.
+-- Glyphs that had to be drawn but have no baked raster (drawn from their outlines).
 pilot mut fn_missing = 0
+pilot mut fn_drawn = 0
 
 -- StyledMetrics of the last fn_metrics call.
 pilot mut fm_ppp = 1.0
@@ -277,6 +280,7 @@ task fn_load() -> void {
     ga_x1.clear()
     ga_y1.clear()
     fn_missing = 0
+    fn_drawn = 0
 
     -- FontDefinitions::default(): Proportional = Ubuntu-Light, NotoEmoji, emoji-icon-font;
     -- Monospace = Hack, Ubuntu-Light, NotoEmoji, emoji-icon-font.
@@ -521,6 +525,35 @@ task fn_place_raster(r: int, ppp: num, y_offset: num) -> int {
     give back a
 }
 
+-- Draws a glyph that has no baked raster from its outline at fm_scale pixels per em, like
+-- FontCell::allocate_glyph_uncached, and records the allocation.
+task fn_draw_glyph(face: int, gid: int, bin: int) -> int {
+    fn_missing = fn_missing + 1
+    fn_drawn = fn_drawn + 1
+    gr_rasterize_hinted(face, gid, fm_scale, fc_upm[face].to_int(), bin.to_num() * 0.25)
+    pilot w = gr_w
+    pilot h = gr_h
+    pilot a = ga_ox.length()
+    if w == 0 or h == 0 {
+        fn_push_alloc(0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0)
+        give back a
+    }
+    at_allocate(w, h)
+    pilot x0 = at_ax
+    pilot y0 = at_ay
+    for each y in 0..h {
+        for each x in 0..w {
+            pilot v = gr_cov[y * w + x]
+            if v != 0 { at_set(x0 + x, y0 + y, at_color_from_u8(v)) }
+        }
+    }
+    pilot ppp = fm_ppp
+    pilot ox = fdiv(gr_x0.to_num(), ppp)
+    pilot oy = fadd(fdiv(gr_y0.to_num(), ppp), fm_y_offset)
+    fn_push_alloc(ox, oy, fdiv(w.to_num(), ppp), fdiv(h.to_num(), ppp), x0, y0, x0 + w, y0 + h)
+    give back a
+}
+
 task fn_push_alloc(ox: num, oy: num, sx: num, sy: num, x0: int, y0: int, x1: int, y1: int) -> void {
     ga_ox.push(ox)
     ga_oy.push(oy)
@@ -562,9 +595,7 @@ task fn_allocate_glyph(face: int, gid: int, h_pos: num, cjk: bool) -> void {
     }
     pilot r = ht_get(key_glyph(K_RASTER, face, fm_size, gid, bin))
     if r < 0 {
-        fn_missing = fn_missing + 1
-        fa_alloc = ga_ox.length()
-        fn_push_alloc(0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0)
+        fa_alloc = fn_draw_glyph(face, gid, bin)
     } else {
         fa_alloc = fn_place_raster(r, fm_ppp, fm_y_offset)
     }

@@ -161,6 +161,11 @@ shape AppState {
     quit_requested: bool
     -- The command palette is open (PaletteState::open).
     palette_open: bool
+    -- PaletteState: the search text, the selected row of the filtered list, and whether
+    -- the search field takes focus on the next frame (just opened).
+    palette_query: word
+    palette_selected: int
+    palette_focus: bool
 }
 
 -- The Log panel's lines.
@@ -206,7 +211,7 @@ task app_state_new() -> AppState {
     st_log.clear()
     kc_clear()
     pk_clear()
-    give back AppState { ed: ed_new(), file_path: "", has_path: false, saved_revision: 0, shown: 0, playing: false, play_pb: 0, play_return_to: 0, play_has_clock: false, play_clock: 0.0, play_tag: -1, onion_enabled: false, onion_before: 1, onion_after: 1, onion_opacity: 96, onion_tint: true, range_layer: -1, range_anchor: 0, range_extent: 0, swatch_selection: hp_new(0, 0), zoom_index: ZOOM_100, pan_x: 0.0, pan_y: 0.0, show_grid: true, viewport_w: 0.0, viewport_h: 0.0, fit_pending: false, preview_scale: 2, preview_tiled: false, radial_count: 6, system_clipboard: false, layout_generation: 0, theme: 0, history_mb: 256, ui_scale: 1.0, autosave_minutes: 5, recent: hp_new(0, 0), p_keymap: "", p_scripts: "", p_prefs: "", p_session: "", p_recovery: "", dlg_kind: DLG_NONE, dlg_a: 0, dlg_b: 0, dlg_c: 0, dlg_d: 0, dlg_e: 0, dlg_f: 0, dlg_g: 0, dlg_h: 0, dlg_i: 0, dlg_j: 0, dlg_p: false, dlg_q: false, dlg_title: "", dlg_x: 0.0, dlg_text: "", dlg_then: "", dlg_params: 0, fr_kind: FR_NONE, fr_scale: 0, fr_command: "", fr_params: 0, fr_type_name: "", fr_type_ext: "", rename_layer_request: -1, quit_requested: false, palette_open: false }
+    give back AppState { ed: ed_new(), file_path: "", has_path: false, saved_revision: 0, shown: 0, playing: false, play_pb: 0, play_return_to: 0, play_has_clock: false, play_clock: 0.0, play_tag: -1, onion_enabled: false, onion_before: 1, onion_after: 1, onion_opacity: 96, onion_tint: true, range_layer: -1, range_anchor: 0, range_extent: 0, swatch_selection: hp_new(0, 0), zoom_index: ZOOM_100, pan_x: 0.0, pan_y: 0.0, show_grid: true, viewport_w: 0.0, viewport_h: 0.0, fit_pending: false, preview_scale: 2, preview_tiled: false, radial_count: 6, system_clipboard: false, layout_generation: 0, theme: 0, history_mb: 256, ui_scale: 1.0, autosave_minutes: 5, recent: hp_new(0, 0), p_keymap: "", p_scripts: "", p_prefs: "", p_session: "", p_recovery: "", dlg_kind: DLG_NONE, dlg_a: 0, dlg_b: 0, dlg_c: 0, dlg_d: 0, dlg_e: 0, dlg_f: 0, dlg_g: 0, dlg_h: 0, dlg_i: 0, dlg_j: 0, dlg_p: false, dlg_q: false, dlg_title: "", dlg_x: 0.0, dlg_text: "", dlg_then: "", dlg_params: 0, fr_kind: FR_NONE, fr_scale: 0, fr_command: "", fr_params: 0, fr_type_name: "", fr_type_ext: "", rename_layer_request: -1, quit_requested: false, palette_open: false, palette_query: "", palette_selected: 0, palette_focus: false }
 }
 
 task pk_clear() -> void {

@@ -1,0 +1,75 @@
+-- The History and Log panels (panels.rs history, log) against the Rust build:
+-- tools/rust-harness replays SCRIPT on SHOT_SCENE=doc and dumps the shapes at each
+-- checkpoint into tests/samples/screens/history_log/p<N>/.
+--   p40: two strokes, the second undone, the History tab clicked: Start, the current
+--        step selected, the undone step weak,
+--   p90: hovering the undone step: its tooltip (pixels too),
+--   p106: the undone step clicked: done again and selected,
+--   p128: Start clicked: back to the blank sprite, both steps weak,
+--   p150: the Log tab clicked: "Nothing logged yet." (pixels too).
+use std::test::{test_assert, test_assert_int}
+use self::atlas::{TF_TWO_COVERAGE, at_new}
+use self::font::{fn_forget_allocations}
+use self::editor::{ed_add_tool}
+use self::tools::{tool_custom}
+use self::shapes::{sh_count}
+use self::scripting::{script_say}
+use self::app::{app_ed, app_reg, app_flags, app_init, app_frame, app_file_new}
+use self::commands::{cmd_run0}
+use self::command::{cmd_new, reg_register}
+use self::shapecmp::{sc_compare, sc_paint, sc_bad, sc_rust_count}
+use self::inputscript::{script_load, script_queue, sc_errors, sc_run}
+
+pilot SCRIPT = "10 move 445 193; 12 press 0; 14 release 0; 16 move 505 253; 18 press 0; 20 release 0; 24 run edit.undo; 30 move 1096 552; 32 press 0; 34 release 0; 50 move 1060 664; 100 press 0; 102 release 0; 120 move 1060 593; 122 press 0; 124 release 0; 140 move 322 562; 142 press 0; 144 release 0"
+pilot DIR = "tests/samples/screens/history_log/"
+
+pilot mut pass = 0
+
+task run_to(passes: int) -> void {
+    while pass < passes {
+        script_queue(pass)
+        for each i in 0..sc_run.length() { cmd_run0(app_reg, app_flags, sc_run[i]) }
+        app_frame(pass.to_num() / 60.0)
+        pass = pass + 1
+    }
+}
+
+task check_at(passes: int, what: word) -> void {
+    run_to(passes)
+    sc_compare(DIR + "p{passes}/")
+    test_assert_int(what + ": shape count", sh_count(), sc_rust_count)
+    test_assert(what + ": every shape matches Rust", sc_bad == 0)
+}
+
+task check_px(passes: int) -> void {
+    pilot same = sc_paint(DIR + "p{passes}/soft8.png")
+    say "p{passes} pixels like Rust: {same} of 1024000"
+    test_assert("p{passes}: at least 99.9% of the Rust frame", same * 1000 >= 1280 * 800 * 999)
+}
+
+task main() {
+    at_new(2048, 32, TF_TWO_COVERAGE)
+    fn_forget_allocations()
+    app_init()
+    ed_add_tool(app_ed, tool_custom("spray", "Spray", true))
+    -- The commands the harness app's scripts register (scripts/*.lua), so that the list
+    -- is the same; they run nothing here.
+    reg_register(app_reg, cmd_new("example.outline", "Outline", 0))
+    reg_register(app_reg, cmd_new("example.palette_swap", "Palette Swap…", 0))
+    reg_register(app_reg, cmd_new("example.mirror_sprite", "Mirror Sprite", 0))
+    reg_register(app_reg, cmd_new("example.export_tags", "Export Every Tag as a GIF…", 0))
+    reg_register(app_reg, cmd_new("tool.spray", "Tool: Spray", 0))
+    -- The harness app's scripts have said something in the script console by now, so
+    -- Clear Script Console is enabled there.
+    script_say(0, "loaded scripts")
+    app_file_new(64, 64)
+    script_load(SCRIPT)
+    test_assert_int("script reads", sc_errors, 0)
+    check_at(40, "history shown")
+    check_at(90, "undone step tooltip")
+    check_px(90)
+    check_at(106, "redone by a click")
+    check_at(128, "back to the start")
+    check_at(150, "log shown")
+    check_px(150)
+}

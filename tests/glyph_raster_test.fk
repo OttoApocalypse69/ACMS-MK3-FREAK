@@ -1,0 +1,133 @@
+-- Glyphs drawn at sizes that were not baked (acms::glyphraster) against epaint.
+--
+-- tools/font-baker --check dumps epaint's rasters of every character at interface sizes
+-- 0.75, 1.5 and 2 (tests/samples/fonts/*.lines, one raster record per line). With font
+-- hinting off, skrifa's scaling and vello_cpu's fill are all the raster depends on; with
+-- it on (hinted.lines), also the TrueType bytecode of Ubuntu-Light and Hack.
+use std::test::{test_assert, test_assert_int}
+use self::iofile::{io_read_file}
+use self::glyphraster::{gr_rasterize, gr_rasterize_hinted, gr_w, gr_h, gr_x0, gr_y0, gr_cov}
+
+pilot mut bad = 0
+pilot mut first_bad = ""
+
+task hex_digit(c: int) -> int {
+    if c >= 48 and c <= 57 { give back c - 48 }
+    if c >= 97 and c <= 102 { give back c - 87 }
+    give back 0
+}
+
+task read_lines(path: word) -> List<word> {
+    pilot bytes = io_read_file(path)
+    pilot text = bytes.to_word()
+    bytes.release()
+    give back text.split("\n")
+}
+
+task upem(face: int) -> int {
+    if face == 0 { give back 1000 }
+    if face == 3 { give back 1024 }
+    give back 2048
+}
+
+task note(what: word) -> void {
+    if bad == 0 { first_bad = what }
+    bad = bad + 1
+}
+
+-- Compares every record; gives back how many there were. Coverage bytes off by one count
+-- in off_by_one, others as differences.
+pilot mut off_by_one = 0
+pilot mut bytes_total = 0
+
+task compare(path: word, hinted: bool) -> int {
+    pilot lines = read_lines(path)
+    pilot mut n = 0
+    for each line in lines {
+        pilot f = line.split(" ")
+        pilot mut take = f.length() >= 10
+        -- skrifa auto-hints the emoji faces (no TrueType instructions): not ported.
+        if take and hinted and f[0].to_int() >= 2 { take = false }
+        if take {
+            n = n + 1
+            pilot face = f[0].to_int()
+            pilot gid = f[1].to_int()
+            pilot scale = f[2].to_num()
+            pilot bin = f[4].to_int()
+            pilot w = f[5].to_int()
+            pilot h = f[6].to_int()
+            if hinted {
+                gr_rasterize_hinted(face, gid, scale, upem(face), bin.to_num() * 0.25)
+            } else {
+                gr_rasterize(face, gid, scale, upem(face), bin.to_num() * 0.25)
+            }
+            pilot at = "face {face} glyph {gid} at {scale} bin {bin}"
+            if gr_w != w or gr_h != h {
+                note(at + ": size {gr_w}x{gr_h}, Rust {w}x{h}")
+            } else if (w > 0 and gr_x0 != f[7].to_int()) or (w > 0 and gr_y0 != f[8].to_int()) {
+                note(at + ": offset {gr_x0},{gr_y0}, Rust {f[7]},{f[8]}")
+            } else {
+                -- Expand the coverage text (hex bytes, 'g'..'z' = runs of zeros).
+                pilot data = f[9]
+                pilot mut p = 0
+                pilot mut k = 0
+                pilot mut worst = 0
+                while p < data.byte_length() and data != "-" {
+                    pilot b = data.byte_at(p)
+                    if b >= 103 {
+                        for each z in 0..(b - 102) {
+                            if gr_cov[k + z] > worst { worst = gr_cov[k + z] }
+                            if gr_cov[k + z] == 1 { off_by_one = off_by_one + 1 }
+                        }
+                        k = k + (b - 102)
+                        p = p + 1
+                    } else {
+                        pilot v = hex_digit(b) * 16 + hex_digit(data.byte_at(p + 1))
+                        pilot mut d = gr_cov[k] - v
+                        if d < 0 { d = 0 - d }
+                        if d == 1 { off_by_one = off_by_one + 1 }
+                        if d > worst { worst = d }
+                        k = k + 1
+                        p = p + 2
+                    }
+                }
+                bytes_total = bytes_total + k
+                if worst > 1 { note(at + ": coverage off by {worst}") }
+            }
+        }
+    }
+    give back n
+}
+
+task unhinted_glyphs_match_epaint() -> void {
+    bad = 0
+    first_bad = ""
+    pilot n = compare("tests/samples/fonts/unhinted.lines", false)
+    say "{n} rasters, {bytes_total} bytes, {off_by_one} off by one, {bad} different"
+    if bad != 0 { say "first difference: {first_bad}" }
+    test_assert("rasters", n > 2000)
+    test_assert_int("differences", bad, 0)
+    -- vello sums areas in f32 (fused multiply-adds), this port in f64: a handful of bytes
+    -- land on the other side of a rounding step.
+    test_assert("bytes off by one", off_by_one <= 20)
+}
+
+-- Ubuntu-Light and Hack with their TrueType hinting run (acms::tthint).
+task hinted_glyphs_match_epaint() -> void {
+    bad = 0
+    first_bad = ""
+    off_by_one = 0
+    bytes_total = 0
+    pilot n = compare("tests/samples/fonts/hinted.lines", true)
+    say "hinted: {n} rasters, {bytes_total} bytes, {off_by_one} off by one, {bad} different"
+    if bad != 0 { say "first difference: {first_bad}" }
+    test_assert("hinted rasters", n > 1500)
+    test_assert_int("hinted differences", bad, 0)
+    -- Same f32 vs f64 area sums as above (36 bytes of 313445 when this was written).
+    test_assert("hinted bytes off by one", off_by_one <= 50)
+}
+
+task main() {
+    unhinted_glyphs_match_epaint()
+    hinted_glyphs_match_epaint()
+}

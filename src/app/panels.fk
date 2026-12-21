@@ -8,26 +8,30 @@ use self::stroke::{Brush, BRUSH_ROUND, BRUSH_SQUARE, MAX_BRUSH_SIZE, brush_new, 
 use self::tool::{OPT_INK, OPT_TILED, OPT_PIXEL_PERFECT, OPT_SHAPE_FILLED, OPT_FILL_CONTIGUOUS, OPT_TOLERANCE, OPT_GRADIENT_DITHER, OPT_TILE, OPT_TILE_AUTO, OPTION_BRUSH, OPTION_INK, OPTION_PIXEL_PERFECT, OPTION_SYMMETRY, OPTION_SHAPE_FILL, OPTION_SIMILARITY, OPTION_GRADIENT, OPTION_TILES, OPTION_SLICES, OPTION_SELECTION_MODE, INK_KIND_COUNT, INK_KIND_SHADE, ink_kind_name}
 use self::slider::{Slider, sl_int, sl_show}
 use self::color::{color_to_hex, color_from_hex}
-use self::editor::{ed_primary, ed_secondary, ed_set_primary, ed_set_secondary, ed_swap_colors, ed_tool_count, ed_tool_id, ed_tool_name, ed_active_tool, ed_document, ed_tool_options, ed_options, ed_brush, ed_set_brush}
+use self::editor::{ed_primary, ed_secondary, ed_set_primary, ed_set_secondary, ed_swap_colors, ed_tool_count, ed_tool_id, ed_tool_name, ed_active_tool, ed_document, ed_tool_options, ed_options, ed_brush, ed_set_brush, ed_generation}
 use self::emath::{ERect, height, intersect, ALIGN_MIN, ALIGN_CENTER}
-use self::fmath::{fadd, fmul, fsub, fclamp}
-use self::style::{Style, TS_MONOSPACE, WRAP_TRUNCATE, tokens, strong_text_color}
+use self::fmath::{fadd, fmul, fsub, fclamp, fdiv}
+use self::style::{Style, TS_MONOSPACE, WRAP_TRUNCATE, tokens, strong_text_color, TRANSPARENT, WHITE}
 use self::context::{SENSE_CLICK, SENSE_DRAG, id_word, SENSE_FOCUSABLE, lost_focus}
 use self::shapes::{SK_INSIDE, SK_MIDDLE}
-use self::ui::{Ui, Response, ui_horizontal_begin, ui_scope_begin, ui_scope_end, ui_style_mut, ui_available_width, ui_available_rect_before_wrap, ui_allocate_exact_size, ae_rect, painter_with_clip, painter_rect_filled, painter_rect_stroke, ub_new, ub_max_rect, ui_with_layout_begin, layout_top_down, layout_top_down_justified, ui_add_space, ui_horizontal_wrapped_begin, painter_path}
-use self::widgets::{WText, rich, wt_weak, label, ui_label, checkbox, ui_button, ui_heading, button_new, button_selected, button_frame, button_ui, button_small, button_enabled, wt, Button, selectable_label}
+use self::ui::{Ui, Response, ui_horizontal_begin, ui_scope_begin, ui_scope_end, ui_style_mut, ui_available_width, ui_available_rect_before_wrap, ui_allocate_exact_size, ae_rect, painter_with_clip, painter_rect_filled, painter_rect_stroke, ub_new, ub_max_rect, ui_with_layout_begin, layout_top_down, layout_top_down_justified, ui_add_space, ui_horizontal_wrapped_begin, painter_path, painter_image, ui_is_rect_visible}
+use self::widgets::{WText, rich, wt_weak, label, ui_label, checkbox, ui_button, ui_heading, button_new, button_selected, button_frame, button_ui, button_small, button_enabled, wt, Button, selectable_label, selectable_label_w, ui_monospace}
 use self::text_edit::{te_singleline, te_font, te_desired_width, te_show}
 use self::ecolor::{Hsva, hsva_from_srgba_unmultiplied, hsva_to_srgba_unmultiplied, color32_from_rgba_unmultiplied}
 use self::color_picker::{color_picker_hsva_2d, show_color_at, ALPHA_ONLY_BLEND}
 use self::palette::{pal_len, pal_color, pal_ramp_count, pal_ramp}
-use self::sprite::{sprite_palette, sprite_symmetry, sprite_symmetry_count}
+use self::sprite::{sprite_slices, sprite_palette, sprite_symmetry, sprite_symmetry_count}
 use self::layer::{SYM_RADIAL, MAX_RADIAL, sym_name, sym_id}
 use self::combo_box::{combo_box, combo_begin, combo_ui, combo_end}
 use self::drag_value::{dv_int, dv_show}
-use self::document::{doc_sprite}
-use self::appstate::{AppState}
+use self::document::{doc_sprite, doc_revision, doc_active_slice, doc_history_len, doc_history_name, doc_history_cursor}
+use self::tiles::{slice_name, slice_rect, tileset_len, tileset_atlas_columns, tileset_tile_width, tileset_tile_height, tileset_name, tileset_id, tileset_atlas}
+use self::cmd_tile::{active_tileset}
+use self::textures::{tx_load, tx_free}
+use self::image::{img_free}
+use self::appstate::{AppState, log_len, log_at}
 use self::commands::{cmd_run, cmd_run0}
-use self::command::{params_new, params_free, params_with_color, params_with_text, params_with_int}
+use self::command::{params_new, params_free, params_with_color, params_with_text, params_with_int, params_with_bool}
 use self::popup::{on_hover_text}
 use self::keymap::{with_shortcut}
 
@@ -186,8 +190,24 @@ task tool_options(u: Ui, reg: int, st: AppState) -> void {
             weak_label(u, "The right button clears a cell.")
         }
         if kind == OPTION_SLICES {
-            -- TODO: the selected slice's name and its Edit/Delete buttons.
-            weak_label(u, "No slice selected.")
+            pilot d = ed_document(ed)
+            pilot mut index = -1
+            if d != 0 { index = doc_active_slice(d) }
+            if index >= 0 and index < hp_len(sprite_slices(doc_sprite(d))) {
+                pilot sl = hp_get(sprite_slices(doc_sprite(d)), index)
+                pilot r = slice_rect(sl)
+                ui_label(u, "{slice_name(sl)} ({r.w} × {r.h})")
+                pilot h = ui_horizontal_begin(u)
+                pilot edit = ui_button(h, "Edit…")
+                on_hover_text(h, edit, "Name, position, 9-slice centre and pivot")
+                if edit.clicked { cmd_run0(reg, st, "slice.edit") }
+                pilot del = ui_button(h, "Delete")
+                on_hover_text(h, del, "Delete this slice")
+                if del.clicked { cmd_run0(reg, st, "slice.delete") }
+                ui_scope_end(u, h)
+            } else {
+                weak_label(u, "No slice selected.")
+            }
             weak_label(u, "Drag to make a slice. Click one to select it.")
         }
         if kind == OPTION_SELECTION_MODE { weak_label(u, "Shift adds, Alt subtracts, both intersect.") }
@@ -379,4 +399,163 @@ task palette_panel(u: Ui, ed: int, st: AppState) -> void {
         button_ui(rh, button_small(button_new(wt("×"))))
         ui_scope_end(u, rh)
     }
+}
+
+-- ---------------------------------------------------------------------------
+-- History and Log.
+
+-- panels.rs history: "Start", then every undo step; the current one is selected, undone
+-- ones are weak, and a click jumps there (edit.history_jump).
+task history(u: Ui, reg: int, st: AppState, ed: int) -> void {
+    pilot d = ed_document(ed)
+    if d == 0 {
+        no_sprite(u)
+        give back
+    }
+    pilot cursor = doc_history_cursor(d)
+    pilot names: List<word> = ["Start"]
+    for each i in 0..doc_history_len(d) { names.push(doc_history_name(d, i)) }
+    pilot l = ui_with_layout_begin(u, layout_top_down_justified(ALIGN_MIN))
+    for each steps in 0..names.length() {
+        pilot mut w = rich(names[steps])
+        -- Steps after the cursor have been undone and can still be redone.
+        if steps > cursor { w = wt_weak(w) }
+        pilot mut tip = "Undone; click to do it again"
+        if steps < cursor { tip = "Go back to the sprite as it was after this step" }
+        if steps == cursor { tip = "The sprite as it is now" }
+        pilot row = selectable_label_w(l, steps == cursor, w)
+        on_hover_text(l, row, tip)
+        if row.clicked and steps != cursor {
+            pilot params = params_with_int(params_new(), "steps", steps)
+            cmd_run(reg, st, "edit.history_jump", params)
+            params_free(params)
+        }
+    }
+    ui_scope_end(u, l)
+}
+
+-- panels.rs log: the log's lines in monospace.
+task log_panel(u: Ui) -> void {
+    if log_len() == 0 { label(u, wt_weak(rich("Nothing logged yet."))) }
+    for each i in 0..log_len() { ui_monospace(u, log_at(i)) }
+}
+
+-- ---------------------------------------------------------------------------
+-- Tileset.
+
+-- Side of one tile in the Tileset panel, in points.
+pilot TILE_SWATCH = 36.0
+-- Largest side of the texture a tileset is shown with; graphics cards take no larger.
+pilot MAX_ATLAS_SIDE = 8192
+
+-- TilesetUi: the panel's picture of the tiles (-1 = none), and the generation, revision and
+-- tileset it was made for.
+pilot mut tsu_tex = -1
+pilot mut tsu_gen = 0
+pilot mut tsu_rev = 0
+pilot mut tsu_set = 0
+
+-- TilesetUi::default.
+task tileset_panel_reset() -> void {
+    if tsu_tex >= 0 { tx_free(tsu_tex) }
+    tsu_tex = -1
+}
+
+-- panels.rs tileset: the tiles of the tileset in use, to pick the one the Tile Stamp places.
+task tileset_panel(u: Ui, reg: int, st: AppState) -> void {
+    pilot ed = st.ed
+    pilot d = ed_document(ed)
+    if d == 0 {
+        no_sprite(u)
+        give back
+    }
+    pilot set = active_tileset(st)
+    if set == 0 {
+        label(u, wt_weak(rich("No tileset yet. Layer → New Tilemap Layer… makes one.")))
+        give back
+    }
+    pilot count = tileset_len(set)
+    pilot columns = tileset_atlas_columns(set)
+    pilot tw = tileset_tile_width(set)
+    pilot th = tileset_tile_height(set)
+    -- Shown as one texture: one too large for the graphics card is not made.
+    pilot atlas_w = columns * tw
+    pilot atlas_h = ((count + columns - 1) / columns) * th
+    if atlas_w > MAX_ATLAS_SIDE or atlas_h > MAX_ATLAS_SIDE {
+        label(u, wt_weak(rich(tileset_name(set) + ": {count} tiles, too many to show here.")))
+        give back
+    }
+    pilot generation = ed_generation(ed)
+    pilot revision = doc_revision(d)
+    pilot id = tileset_id(set)
+    if tsu_tex < 0 or tsu_gen != generation or tsu_rev != revision or tsu_set != id {
+        pilot atlas = tileset_atlas(set, columns)
+        -- A new texture each time, as ctx.load_texture makes one (the old one goes).
+        if tsu_tex >= 0 { tx_free(tsu_tex) }
+        tsu_tex = tx_load(atlas, false, false)
+        img_free(atlas)
+        tsu_gen = generation
+        tsu_rev = revision
+        tsu_set = id
+    }
+    pilot opts = ed_options(ed)
+    pilot picked = hp_get(opts, OPT_TILE)
+    pilot auto = hp_get(opts, OPT_TILE_AUTO) != 0
+
+    pilot h = ui_horizontal_wrapped_begin(u)
+    ui_label(h, tileset_name(set) + ": {count} tiles of {tw} × {th}")
+    pilot mode = checkbox(h, auto, "Auto mode")
+    on_hover_text(h, mode, "On: pixel tools draw on tilemaps and change their tiles. Off (stamp mode): only the Tile Stamp touches a tilemap.")
+    if mode.changed {
+        pilot params = params_with_bool(params_new(), "auto", not auto)
+        cmd_run(reg, st, "tile.toggle_mode", params)
+        params_free(params)
+    }
+    ui_scope_end(u, h)
+    if count == 0 {
+        label(u, wt_weak(rich("No tiles yet: draw on the tilemap layer to make some.")))
+        give back
+    }
+    pilot rows = ((count + columns - 1) / columns).to_num()
+    -- Tiles keep their shape; the longer side is one swatch long.
+    pilot mut longer = tw
+    if th > longer { longer = th }
+    pilot scale = fdiv(TILE_SWATCH, longer.to_num())
+    pilot sw = fmul(tw.to_num(), scale)
+    pilot sh = fmul(th.to_num(), scale)
+    pilot g = ui_horizontal_wrapped_begin(u)
+    pilot gs = ui_style_mut(g)
+    gs.item_x = 4.0
+    gs.item_y = 4.0
+    -- Tile 0 is "no tile": the eraser of the stamp.
+    for each tile in 0..count + 1 {
+        pilot resp = ui_allocate_exact_size(g, sw, sh, SENSE_CLICK)
+        pilot r = ae_rect
+        -- Of a large set, only the tiles in view are drawn.
+        if ui_is_rect_visible(g, r) {
+            pilot p = painter_with_clip(g.painter, intersect(g.painter.clip, r))
+            show_color_at(p, TRANSPARENT, r)
+            if tile > 0 {
+                pilot index = tile - 1
+                pilot column = (index % columns).to_num()
+                pilot row = (index / columns).to_num()
+                pilot cols = columns.to_num()
+                painter_image(p, tsu_tex, r, fdiv(column, cols), fdiv(row, rows), fdiv(fadd(column, 1.0), cols), fdiv(fadd(row, 1.0), rows), WHITE)
+            }
+            if tile == picked {
+                painter_rect_stroke(p, r, 2, 2.0, g.style.selection_stroke_c, SK_INSIDE)
+            } else {
+                painter_rect_stroke(p, r, 2, 1.0, g.style.w_noninteractive.bg_stroke_c, SK_INSIDE)
+            }
+            pilot mut tip = "Tile {tile}"
+            if tile == 0 { tip = "No tile" }
+            on_hover_text(g, resp, tip)
+            if resp.clicked {
+                pilot params = params_with_int(params_new(), "tile", tile)
+                cmd_run(reg, st, "tile.select", params)
+                params_free(params)
+            }
+        }
+    }
+    ui_scope_end(u, g)
 }

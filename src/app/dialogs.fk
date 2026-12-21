@@ -19,6 +19,7 @@ use self::color_picker::{color_edit_button_srgba_unmultiplied, ce_color}
 use self::color::{color_to_hex}
 use self::context::{id_word}
 use self::popup::{modal_begin, modal_end, mo_should_close, on_hover_text}
+use self::recovery::{rc_found, leftover_has_target, leftover_title, leftover_target}
 use self::grid::{grid_begin, grid_begin_with, grid_end}
 use self::drag_value::{dv_new, dv_int, dv_suffix, dv_prefix, dv_speed, dv_range, dv_show}
 use self::sprite::{MAX_SPRITE_SIZE, MAX_FRAME_MS, sprite_width, sprite_height, sprite_frame_count, sprite_tags, tag_name, dir_name, dir_id}
@@ -29,7 +30,7 @@ use self::document::{doc_sprite, doc_history_cursor}
 use self::editor::{ed_document, ed_primary, ed_secondary}
 use self::command::{reg_get, reg_len, reg_at, cmd_name, cmd_id, cmd_runs_without_params, cmd_is_hidden, params_new, params_free, params_with_int, params_with_text, params_with_bool, params_with_float, params_with_color}
 use self::settings::{UI_SCALE_LOW, UI_SCALE_HIGH, HISTORY_MB_LOW, HISTORY_MB_HIGH, AUTOSAVE_MINUTES_HIGH}
-use self::appstate::{AppState, DLG_NONE, DLG_NEW_SPRITE, DLG_EXPORT_PNG, DLG_CONFIRM_DISCARD, DLG_MESSAGE, DLG_SIZE, DLG_RAMP, DLG_TAG, DLG_FRAME_DURATION, DLG_PREFERENCES, DLG_TIMELAPSE, DLG_SLICE, DLG_EXPORT, DLG_KEYMAP, SIZE_CANVAS, SIZE_SPRITE, SIZE_SCALE_SELECTION, SIZE_NEW_TILEMAP, EXPORT_GIF, EXPORT_SHEET, EXPORT_SEQUENCE, ANCHORS, dlg_clear, st_document_title}
+use self::appstate::{AppState, DLG_NONE, DLG_NEW_SPRITE, DLG_EXPORT_PNG, DLG_CONFIRM_DISCARD, DLG_MESSAGE, DLG_SIZE, DLG_RAMP, DLG_TAG, DLG_FRAME_DURATION, DLG_PREFERENCES, DLG_TIMELAPSE, DLG_SLICE, DLG_EXPORT, DLG_KEYMAP, DLG_RECOVER, SIZE_CANVAS, SIZE_SPRITE, SIZE_SCALE_SELECTION, SIZE_NEW_TILEMAP, EXPORT_GIF, EXPORT_SHEET, EXPORT_SEQUENCE, ANCHORS, dlg_clear, st_document_title}
 use self::commands::{cmd_run}
 
 -- Outcome.
@@ -81,6 +82,7 @@ task dialogs_show(root: Ui, reg: int, st: AppState) -> void {
     if kind == DLG_SLICE { slice_dialog(u, st) }
     if kind == DLG_EXPORT { export_dialog(u, st) }
     if kind == DLG_KEYMAP { keymap_editor(u, reg, st) }
+    if kind == DLG_RECOVER { recover_dialog(u, st) }
     modal_end(root)
     -- Clicking outside the dialog or pressing Escape is the same as Cancel.
     pilot dismissed = mo_should_close
@@ -206,6 +208,42 @@ task message(u: Ui, st: AppState) -> void {
     label(u, rich(st.dlg_text))
     ui_add_space(u, 8.0)
     if ui_button(u, "OK").clicked { dg_outcome = OC_DISMISSED }
+}
+
+-- dialogs.rs recover: the sprites a run that did not end normally left behind.
+task recover_dialog(u: Ui, st: AppState) -> void {
+    ui_heading(u, "Recover Unsaved Sprites")
+    pilot count = rc_found.length()
+    if count == 1 {
+        ui_label(u, "ACMS did not close properly last time. One sprite with unsaved changes was kept:")
+    } else {
+        ui_label(u, "ACMS did not close properly last time. {count} sprites with unsaved changes were kept:")
+    }
+    for each i in 0..count {
+        -- Where a recovered sprite will be saved is said plainly: the note naming it is a
+        -- file anyone could have written.
+        if leftover_has_target(i) {
+            ui_label(u, "  •  " + leftover_title(i) + "  (" + leftover_target(i) + ")")
+        } else {
+            ui_label(u, "  •  " + leftover_title(i) + "  (not saved before)")
+        }
+    }
+    ui_add_space(u, 8.0)
+    pilot h = ui_horizontal_begin(u)
+    pilot rb = ui_button(h, "Recover")
+    on_hover_text(h, rb, "Open them as they were when they were last autosaved")
+    pilot db = ui_button(h, "Discard")
+    on_hover_text(h, db, "Delete the kept copies")
+    pilot lb = ui_button(h, "Later")
+    on_hover_text(h, lb, "Keep the copies and ask again next time")
+    ui_scope_end(u, h)
+    if rb.clicked {
+        dg_run("file.recover", params_new())
+    } else if db.clicked {
+        dg_run("file.recover", params_with_bool(params_new(), "discard", true))
+    } else if lb.clicked {
+        dg_outcome = OC_DISMISSED
+    }
 }
 
 -- A weak line of explanation.

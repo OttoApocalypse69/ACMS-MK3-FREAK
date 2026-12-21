@@ -183,7 +183,13 @@ task sc_compare(dir: word) -> int {
 -- user textures, against a screenshot (1280 x 800). Gives back how many pixels are the same
 -- (alpha aside); the total is 1280 * 800.
 task sc_paint(png_path: word) -> int {
-    ts_begin(1.0, at_w, at_h)
+    give back sc_paint_at(png_path, 1.0)
+}
+
+-- The same at ppp physical pixels per point (a 1280 x 800 point screen is drawn into a
+-- framebuffer the size of the screenshot).
+task sc_paint_at(png_path: word, ppp: num) -> int {
+    ts_begin(ppp, at_w, at_h)
     for each k in 0..at_disc_count() {
         ts_add_disc(at_disc_r(k), at_disc_w(k), at_disc_u0(k), at_disc_v0(k), at_disc_u1(k), at_disc_v1(k))
     }
@@ -206,9 +212,9 @@ task sc_paint(png_path: word) -> int {
             }
         }
     }
-    fb_clear(1280, 800, 0x000000FF)
-    rasterize(1.0)
     pilot shot = png_decode(io_read_file(png_path))
+    fb_clear(shot.w, shot.h, 0x000000FF)
+    rasterize(ppp)
     pilot mut same = 0
     for each y in 0..shot.h {
         for each x in 0..shot.w {

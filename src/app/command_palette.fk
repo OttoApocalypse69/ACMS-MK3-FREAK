@@ -1,0 +1,226 @@
+-- acms::command_palette: palette.rs + fuzzy.rs, the command palette. Fuzzy search over every
+-- command that runs without parameters; Enter or a click runs the selected one.
+--
+-- The state lives in AppState (palette_open, palette_query, palette_selected,
+-- palette_focus); view.command_palette opens it.
+use self::command::{reg_len, reg_at, cmd_id, cmd_name, cmd_runs_without_params, cmd_is_hidden}
+use self::fmath::{fsub, fadd, fmul}
+use self::emath::{ERect, ALIGN_MIN, ALIGN_CENTER, ALIGN_MAX, rect, width, height}
+use self::style::{TS_BODY, TS_SMALL, weak_text_color, strong_text_color}
+use self::input::{count_and_consume_key, KEY_ARROW_UP, KEY_ARROW_DOWN, KEY_ENTER}
+use self::context::{id_word, request_focus, SENSE_CLICK, SENSE_HOVER, SENSE_FOCUSABLE}
+use self::ui::{Ui, Response, ui_set_width, ui_style_mut, ui_available_width, ui_allocate_exact_size, painter_rect_filled, response_scroll_to_me}
+use self::widgets::{label, wt_weak, rich, ui_separator, painter_text}
+use self::text_edit::{te_singleline, te_hint, te_desired_width, te_show}
+use self::scroll::{scroll_begin, scroll_end, scroll_vertical, scroll_max_height}
+use self::popup::{modal_begin_at, modal_end, mo_should_close}
+use self::keymap::{shortcuts_text}
+use self::appstate::{AppState, DLG_NONE}
+use self::commands::{cmd_is_enabled}
+
+pilot PL_WIDTH = 520.0
+pilot PL_ROW_HEIGHT = 30.0
+pilot PL_MAX_LIST_HEIGHT = 300.0
+-- Distance from the top of the window.
+pilot PL_TOP_OFFSET = 72.0
+-- fuzzy::score's None.
+pilot NO_MATCH = -1000000000
+
+-- The characters of a word (one entry per UTF-8 sequence).
+task chars_of(w: word) -> List<word> {
+    pilot mut out: List<word> = []
+    pilot n = w.byte_length()
+    pilot mut i = 0
+    while i < n {
+        pilot b = w.byte_at(i)
+        pilot mut len = 1
+        if b >= 0xF0 {
+            len = 4
+        } else {
+            if b >= 0xE0 {
+                len = 3
+            } else {
+                if b >= 0xC0 { len = 2 }
+            }
+        }
+        if i + len > n { len = n - i }
+        out.push(w.substring(i, len))
+        i = i + len
+    }
+    give back out
+}
+
+-- char::to_lowercase for ASCII letters (command names and ids are ASCII apart from
+-- punctuation, which has no case).
+task lower_char(c: word) -> word {
+    if c.byte_length() == 1 {
+        pilot b = c.byte_at(0)
+        if b >= 65 and b <= 90 { give back "abcdefghijklmnopqrstuvwxyz".substring(b - 65, 1) }
+    }
+    give back c
+}
+
+task is_space(c: word) -> bool {
+    give back c == " " or c == "\t" or c == "\n" or c == "\r"
+}
+
+task is_alnum(c: word) -> bool {
+    if c.byte_length() != 1 { give back false }
+    pilot b = c.byte_at(0)
+    give back (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+}
+
+-- fuzzy::score: how well query matches text, higher is better; NO_MATCH when it doesn't.
+-- The query's characters must appear in text in order, ignoring case and spaces. Runs of
+-- adjacent characters and matches at the start of a word score higher.
+task fuzzy_score(query: word, text: word) -> int {
+    pilot q = chars_of(query)
+    pilot mut wanted: List<word> = []
+    for each i in 0..q.length() {
+        if not is_space(q[i]) { wanted.push(lower_char(q[i])) }
+    }
+    pilot t = chars_of(text)
+    pilot mut next = 0
+    pilot mut score = 0
+    pilot mut previous = ""
+    pilot mut previous_matched = false
+    for each i in 0..t.length() {
+        if next < wanted.length() {
+            pilot ch = t[i]
+            pilot matched = lower_char(ch) == wanted[next]
+            if matched {
+                score = score + 10
+                if previous_matched { score = score + 15 }
+                if previous == "" or not is_alnum(previous) { score = score + 10 }
+                next = next + 1
+            } else {
+                score = score - 1
+            }
+            previous = ch
+            previous_matched = matched
+        }
+    }
+    if next < wanted.length() { give back NO_MATCH }
+    give back score
+}
+
+-- matching: the commands (registry entries) matching query, best first; ties keep the
+-- registration order. Commands that need parameters or are hidden are left out.
+task palette_matching(reg: int, query: word) -> List<int> {
+    pilot mut cmds: List<int> = []
+    pilot mut scores: List<int> = []
+    for each i in 0..reg_len(reg) {
+        pilot c = reg_at(reg, i)
+        if cmd_runs_without_params(c) and not cmd_is_hidden(c) {
+            pilot by_name = fuzzy_score(query, cmd_name(c))
+            pilot by_id = fuzzy_score(query, cmd_id(c))
+            pilot mut best = by_name
+            if by_id > best { best = by_id }
+            if best != NO_MATCH {
+                -- Insert after every entry scoring at least as much (a stable sort).
+                pilot mut at = cmds.length()
+                while at > 0 and scores[at - 1] < best { at = at - 1 }
+                pilot mut nc: List<int> = []
+                pilot mut ns: List<int> = []
+                for each k in 0..cmds.length() {
+                    if k == at {
+                        nc.push(c)
+                        ns.push(best)
+                    }
+                    nc.push(cmds[k])
+                    ns.push(scores[k])
+                }
+                if at == cmds.length() {
+                    nc.push(c)
+                    ns.push(best)
+                }
+                cmds = nc
+                scores = ns
+            }
+        }
+    }
+    give back cmds
+}
+
+-- show: the palette if it is open. Gives back the id of the command picked, or "".
+task palette_show(root: Ui, reg: int, st: AppState) -> word {
+    if not st.palette_open { give back "" }
+    -- A dialog opened over it (a shortcut such as Ctrl+N): the palette closes, so its keys
+    -- (Enter above all) can't run its selection behind the dialog.
+    if st.dlg_kind != DLG_NONE {
+        st.palette_open = false
+        give back ""
+    }
+    -- Taken before the text field sees them: the arrows move the selection, not the text
+    -- cursor, and Enter does not just unfocus the field.
+    pilot up = count_and_consume_key(0, KEY_ARROW_UP)
+    pilot down = count_and_consume_key(0, KEY_ARROW_DOWN)
+    pilot enter = count_and_consume_key(0, KEY_ENTER) > 0
+    pilot mut picked = ""
+    pilot u = modal_begin_at(root, id_word("command_palette"), ALIGN_CENTER + 3 * ALIGN_MIN, 0.0, PL_TOP_OFFSET)
+    ui_set_width(u, PL_WIDTH)
+    pilot field = te_desired_width(te_hint(te_singleline(st.palette_query), "Type a command…"), 1.0 / 0.0)
+    pilot search = te_show(u, field)
+    st.palette_query = field.text
+    -- The selection starts at the top when the palette opens or the search changes: bring
+    -- it into view then too (the list keeps its scroll offset between openings).
+    pilot mut reset = st.palette_focus
+    if st.palette_focus {
+        st.palette_focus = false
+        request_focus(search.id)
+    }
+    if search.changed {
+        st.palette_selected = 0
+        reset = true
+    }
+    pilot cmds = palette_matching(reg, st.palette_query)
+    pilot moved = up + down > 0
+    pilot mut sel = st.palette_selected + down - up
+    if sel < 0 { sel = 0 }
+    pilot mut last = cmds.length() - 1
+    if last < 0 { last = 0 }
+    if sel > last { sel = last }
+    st.palette_selected = sel
+    ui_separator(u)
+    if cmds.length() == 0 {
+        label(u, wt_weak(rich("No matching commands")))
+    } else {
+        pilot sp = scroll_begin(u, scroll_max_height(scroll_vertical(), PL_MAX_LIST_HEIGHT))
+        pilot su = sp.inner
+        pilot ss = ui_style_mut(su)
+        ss.item_y = 0.0
+        for each i in 0..cmds.length() {
+            pilot c = cmds[i]
+            pilot id = cmd_id(c)
+            pilot enabled = cmd_is_enabled(reg, st, id)
+            pilot selected = i == sel
+            pilot row = palette_row(su, cmd_name(c), shortcuts_text(id), selected, enabled)
+            if selected and (moved or reset) { response_scroll_to_me(row, -1.0) }
+            if enabled and (row.clicked or (selected and enter)) { picked = id }
+        }
+        scroll_end(u, sp)
+    }
+    modal_end(root)
+    if picked != "" or mo_should_close { st.palette_open = false }
+    give back picked
+}
+
+-- row: one line of the list, the command's name on the left and its shortcuts on the right.
+task palette_row(u: Ui, name: word, shortcut: word, selected: bool, enabled: bool) -> Response {
+    pilot mut sense = SENSE_HOVER
+    if enabled { sense = SENSE_CLICK | SENSE_FOCUSABLE }
+    pilot resp = ui_allocate_exact_size(u, ui_available_width(u), PL_ROW_HEIGHT, sense)
+    pilot s = u.style
+    pilot r = resp.rect
+    if selected {
+        painter_rect_filled(u.painter, r, s.w_inactive.cr_nw, s.selection_bg)
+    } else {
+        if enabled and resp.hovered { painter_rect_filled(u.painter, r, s.w_inactive.cr_nw, s.w_hovered.bg_fill) }
+    }
+    pilot mut name_colour = weak_text_color(s)
+    if enabled { name_colour = strong_text_color(s) }
+    pilot cy = fmul(fadd(r.y0, r.y1), 0.5)
+    painter_text(u.painter, s, fadd(r.x0, 10.0), cy, ALIGN_MIN, ALIGN_CENTER, name, TS_BODY, name_colour)
+    painter_text(u.painter, s, fsub(r.x1, 10.0), cy, ALIGN_MAX, ALIGN_CENTER, shortcut, TS_SMALL, weak_text_color(s))
+    give back resp
+}

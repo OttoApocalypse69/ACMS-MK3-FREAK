@@ -3,7 +3,11 @@
 -- V3.5 shapes cannot hold a List, and lists cannot nest, so every variable-length
 -- piece of the document (pixels, layer lists, frame lists, ...) is a vector handle:
 -- an int that names a block of the pool. Handle 0 is "none" and is never handed out.
--- Freed blocks become garbage; the pool is compacted when garbage outweighs live data.
+-- Freed blocks are kept in free lists by size class and handed out again to vectors that
+-- fit, so the common churn (a picture freed and another of the same size made) reuses the
+-- same slots. Blocks not reused are garbage; the pool is compacted when garbage outweighs
+-- live data. Compaction copies every live slot, a long pause with a large document, which
+-- the reuse keeps rare.
 -- A handle stays valid across compaction; only raw offsets (hp_base) move, so a raw
 -- offset may only be held while no vector is created, grown or freed.
 
@@ -20,6 +24,17 @@ pilot mut hp_live = 0
 -- Compaction runs only once at least this many slots are garbage, so small edits never pay for it.
 pilot HP_COMPACT_FLOOR = 1048576
 
+-- Free blocks: class k holds blocks of 2^k .. 2^(k+1) - 1 slots, as a linked list of nodes
+-- (fb_*, node 0 unused; fb_head[k] = 0 when empty). Spare nodes are kept in fb_spare.
+pilot HP_CLASSES = 48
+pilot mut fb_head: List<int> = [0]
+pilot mut fb_off: List<int> = [0]
+pilot mut fb_cap: List<int> = [0]
+pilot mut fb_next: List<int> = [0]
+pilot mut fb_spare: List<int> = [0]
+-- The capacity of the block hp_block_alloc handed out.
+pilot mut fb_got = 0
+
 task hp_init() -> void {
     if hp_ready { give back }
     hp_data.clear()
@@ -33,7 +48,98 @@ task hp_init() -> void {
     hp_off.push(0)
     hp_len_of.push(0)
     hp_cap_of.push(0)
+    fb_reset()
     hp_ready = true
+}
+
+-- Forgets every free block (after compaction, when none of them exist any more).
+task fb_reset() -> void {
+    fb_head.clear()
+    for each k in 0..HP_CLASSES { fb_head.push(0) }
+    fb_off.clear()
+    fb_cap.clear()
+    fb_next.clear()
+    fb_spare.clear()
+    fb_off.push(0)
+    fb_cap.push(0)
+    fb_next.push(0)
+}
+
+-- floor(log2(n)) for n >= 1.
+task fb_class(n: int) -> int {
+    pilot mut k = 0
+    pilot mut v = n
+    while v > 1 {
+        v = v >> 1
+        k = k + 1
+    }
+    give back k
+}
+
+-- Keeps the block (off, cap) for reuse. It stays counted as garbage until reused.
+task fb_put(off: int, cap: int) -> void {
+    if cap <= 0 { give back }
+    pilot k = fb_class(cap)
+    pilot mut n = 0
+    if fb_spare.length() > 0 {
+        n = fb_spare.pop()
+        fb_off[n] = off
+        fb_cap[n] = cap
+    } else {
+        fb_off.push(off)
+        fb_cap.push(cap)
+        fb_next.push(0)
+        n = fb_off.length() - 1
+    }
+    fb_next[n] = fb_head[k]
+    fb_head[k] = n
+}
+
+-- A free block of at least `want` slots, taken off its list: its offset (fb_got = its
+-- capacity), or -1. Blocks of the next class up always fit; the class of `want` itself is
+-- searched a little way; larger classes are not used, so a small vector never takes a large
+-- block.
+task fb_take(want: int) -> int {
+    pilot k = fb_class(want)
+    if k + 1 < HP_CLASSES and fb_head[k + 1] != 0 {
+        pilot n = fb_head[k + 1]
+        fb_head[k + 1] = fb_next[n]
+        fb_spare.push(n)
+        fb_got = fb_cap[n]
+        give back fb_off[n]
+    }
+    pilot mut prev = 0
+    pilot mut n = fb_head[k]
+    pilot mut looked = 0
+    while n != 0 and looked < 8 {
+        if fb_cap[n] >= want {
+            if prev == 0 { fb_head[k] = fb_next[n] } else { fb_next[prev] = fb_next[n] }
+            fb_spare.push(n)
+            fb_got = fb_cap[n]
+            give back fb_off[n]
+        }
+        prev = n
+        n = fb_next[n]
+        looked = looked + 1
+    }
+    give back -1
+}
+
+-- A block of at least `want` slots, each holding `fill`: a free one reused, or new slots at
+-- the end of the pool. Gives back its offset; fb_got = its capacity. Counts it as live.
+task hp_block_alloc(want: int, fill: int) -> int {
+    pilot reused = fb_take(want)
+    if reused >= 0 {
+        for each i in 0..fb_got { hp_data[reused + i] = fill }
+        hp_garbage = hp_garbage - fb_got
+        hp_live = hp_live + fb_got
+        give back reused
+    }
+    pilot off = hp_data.length()
+    for each i in 0..want { hp_data.push(fill) }
+    fb_got = want
+    hp_live = hp_live + want
+    give back off
 }
 
 task hp_take_handle() -> int {
@@ -55,12 +161,10 @@ task hp_new(len: int, fill: int) -> int {
     pilot mut cap = len
     if cap < 4 { cap = 4 }
     pilot h = hp_take_handle()
-    pilot off = hp_data.length()
-    for each i in 0..cap { hp_data.push(fill) }
+    pilot off = hp_block_alloc(cap, fill)
     hp_off[h] = off
     hp_len_of[h] = len
-    hp_cap_of[h] = cap
-    hp_live = hp_live + cap
+    hp_cap_of[h] = fb_got
     give back h
 }
 
@@ -115,13 +219,13 @@ task hp_grow(h: int, want: int) -> void {
         hp_live = hp_live + extra
         give back
     }
-    pilot off = hp_data.length()
-    for each i in 0..len { hp_data.push(hp_data[old_off + i]) }
-    for each i in len..want { hp_data.push(0) }
+    pilot off = hp_block_alloc(want, 0)
+    for each i in 0..len { hp_data[off + i] = hp_data[old_off + i] }
     hp_off[h] = off
-    hp_cap_of[h] = want
+    hp_cap_of[h] = fb_got
     hp_garbage = hp_garbage + old_cap
-    hp_live = hp_live + want - old_cap
+    hp_live = hp_live - old_cap
+    fb_put(old_off, old_cap)
     hp_maybe_compact()
 }
 
@@ -265,6 +369,7 @@ task hp_free(h: int) -> void {
     hp_refs_of[h] = 0
     hp_garbage = hp_garbage + hp_cap_of[h]
     hp_live = hp_live - hp_cap_of[h]
+    fb_put(hp_off[h], hp_cap_of[h])
     hp_cap_of[h] = -1
     hp_len_of[h] = 0
     hp_spare.push(h)
@@ -290,6 +395,7 @@ task hp_compact() -> void {
     }
     hp_data = fresh
     hp_garbage = 0
+    fb_reset()
 }
 
 -- Slots in use by live vectors and slots waiting for compaction, for memory reports.

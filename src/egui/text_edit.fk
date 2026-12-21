@@ -13,8 +13,8 @@ use self::fmath::{f32r, fadd, fsub, fmul, fdiv, fround}
 use self::emath::{ERect, ALIGN_MIN, ALIGN_MAX, rect, rect_from_min_size, width, height, at_least, at_most, emax, emin, expand, intersect, sub_margin, add_margin, align_size_within_rect, floor_ui}
 use self::style::{Style, WV, TS_MONOSPACE, TS_BODY, TRANSPARENT, style_wv, text_edit_bg_color, weak_text_color, text_color, WRAP_TRUNCATE}
 use self::context::{id_with, mem_find, mem_get_or_insert, md_d, in_ppp, in_time, SENSE_HOVER, SENSE_CLICK, SENSE_DRAG, SENSE_FOCUSABLE, fo_has, fo_id, has_focus, request_focus, surrender_focus, set_focus_lock_filter, filter_matches, sn_has_dragged, sn_dragged}
-use self::input::{ie_kind, ie_a, ie_b, ie_c, ie_text, EV_KEY, EV_TEXT, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_COMMAND, KEY_TAB, KEY_ENTER, KEY_BACKSPACE, KEY_DELETE, KEY_H, KEY_K, KEY_U, KEY_W, KEY_Y, KEY_Z, is_mods, is_focused, ps_any_pressed}
-use self::text_select::{char_count, cr_two, cc, cc_index, cc_prefer, cc_add, cr_primary, cr_secondary, cr_has_hpos, cr_hpos, cr_one, cr_min, cr_max, cr_is_empty, cr_clamp, cr_on_key_press, g_end, cursor_from_pos, pos_from_cursor, pc_x, cursor_begin_of_paragraph, cursor_end_of_paragraph, ccursor_previous_word, ccursor_next_word, select_word_at, select_line_at, tb_insert, tb_delete, tb_text, cursor_rect, paint_text_selection}
+use self::input::{ie_kind, ie_a, ie_b, ie_c, ie_text, EV_KEY, EV_TEXT, EV_COPY, EV_CUT, EV_PASTE, ctx_copy_text, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_COMMAND, KEY_TAB, KEY_ENTER, KEY_BACKSPACE, KEY_DELETE, KEY_H, KEY_K, KEY_U, KEY_W, KEY_Y, KEY_Z, is_mods, is_focused, ps_any_pressed}
+use self::text_select::{char_count, cr_two, cc, cc_index, cc_prefer, cc_add, cr_primary, cr_secondary, cr_has_hpos, cr_hpos, cr_one, cr_min, cr_max, cr_is_empty, cr_clamp, cr_on_key_press, g_end, cursor_from_pos, pos_from_cursor, pc_x, cursor_begin_of_paragraph, cursor_end_of_paragraph, ccursor_previous_word, ccursor_next_word, select_word_at, select_line_at, tb_insert, tb_delete, tb_text, byte_of_char, cursor_rect, paint_text_selection}
 use self::shapes::{SK_INSIDE}
 use self::text::{ELLIPSIS, NO_ROW_LIMIT, job_wrap, job_new, job_section, section_format, job_layout_options, layout_job, gl_get, L_RECT}
 use self::ui::{Ui, Response, Painter, ui_available_size, au_w, au_h, ui_allocate_space, ui_interact, ui_next_auto_id, ui_make_persistent_id, ui_is_rect_visible, response_state, painter_rect_at, painter_line_segment, painter_galley, painter_with_clip, galley_w, galley_h}
@@ -417,6 +417,26 @@ task te_events(te: TextEdit, id: int, g0: int, size: num, family: int, color: in
     pilot mut going = true
     for each i in 0..ie_kind.length() {
         pilot kind = ie_kind[i]
+        if going and (kind == EV_COPY or kind == EV_CUT or kind == EV_PASTE) {
+            -- Copy and Cut take the selected text (never a password's: there are none yet).
+            if kind == EV_COPY and not cr_is_empty() { ctx_copy_text(selected_text(te.text)) }
+            if kind == EV_CUT and not cr_is_empty() {
+                ctx_copy_text(selected_text(te.text))
+                cr_one(te_delete_selected(te))
+                any_change = true
+                g = te_layout(te, size, family, color, line_height, wrap_width)
+            }
+            if kind == EV_PASTE and ie_text[i].byte_length() > 0 {
+                pilot mut paste = ie_text[i]
+                if not te.multiline { paste = single_line(paste) }
+                pilot c = te_delete_selected(te)
+                pilot added = tb_insert(te.text, cc_index(c), paste)
+                te.text = tb_text
+                cr_one(cc_add(c, added))
+                any_change = true
+                g = te_layout(te, size, family, color, line_height, wrap_width)
+            }
+        }
         if going and (kind == EV_KEY or kind == EV_TEXT) {
             pilot mut mutated = false
             if kind == EV_TEXT {
@@ -489,6 +509,23 @@ task te_events(te: TextEdit, id: int, g0: int, size: num, family: int, color: in
     undo_feed(id, in_time, te.text)
     ev_galley = g
     give back any_change
+}
+
+-- CCursorRange::slice_str: the selected text.
+task selected_text(w: word) -> word {
+    pilot b0 = byte_of_char(w, cc_index(cr_min()))
+    pilot b1 = byte_of_char(w, cc_index(cr_max()))
+    give back w.substring(b0, b1 - b0)
+}
+
+-- text_to_insert.replace(['\r', '\n'], " ").
+task single_line(w: word) -> word {
+    pilot mut out = ""
+    for each i in 0..w.byte_length() {
+        pilot b = w.byte_at(i)
+        if b == 10 or b == 13 { out = out + " " } else { out = out + w.substring(i, 1) }
+    }
+    give back out
 }
 
 -- TextBuffer::delete_selected on te.text: the cursor where the selection was.

@@ -1,0 +1,75 @@
+-- The Timeline panel's cel and frame dragging (timeline.rs) against the Rust build:
+-- tools/rust-harness replays SCRIPT on SHOT_SCENE=doc and dumps the shapes at each
+-- checkpoint into tests/samples/screens/timeline_panel/p<N>/.
+--   p50: a dot drawn on frame 1, two frames added, frame 1's cel dragged over frame 2's:
+--        the landing outline (pixels too),
+--   p56: dropped: the dot moved to frame 2 ("Move Cel"),
+--   p78: frame 3's number dragged over frame 1's: the landing outline on the number,
+--   p84: dropped: the frame moved to the front,
+--   p110: a click on frame 3's cel: it is shown and selected (pixels too).
+use std::test::{test_assert, test_assert_int}
+use self::atlas::{TF_TWO_COVERAGE, at_new}
+use self::font::{fn_forget_allocations}
+use self::editor::{ed_add_tool}
+use self::tools::{tool_custom}
+use self::shapes::{sh_count}
+use self::scripting::{script_say}
+use self::app::{app_ed, app_reg, app_flags, app_init, app_frame, app_file_new}
+use self::commands::{cmd_run0}
+use self::command::{cmd_new, reg_register}
+use self::shapecmp::{sc_compare, sc_paint, sc_bad, sc_rust_count}
+use self::inputscript::{script_load, script_queue, sc_errors, sc_run}
+
+pilot SCRIPT = "10 move 577 325; 12 press 0; 14 release 0; 20 run frame.new; 22 run frame.new; 40 move 133 682; 42 press 0; 44 move 141 682; 46 move 150 682; 48 move 155 682; 52 release 0; 70 move 177 660; 72 press 0; 74 move 169 660; 76 move 133 660; 80 release 0; 100 move 177 682; 102 press 0; 103 release 0"
+pilot DIR = "tests/samples/screens/timeline_panel/"
+
+pilot mut pass = 0
+
+task run_to(passes: int) -> void {
+    while pass < passes {
+        script_queue(pass)
+        for each i in 0..sc_run.length() { cmd_run0(app_reg, app_flags, sc_run[i]) }
+        app_frame(pass.to_num() / 60.0)
+        pass = pass + 1
+    }
+}
+
+task check_at(passes: int, what: word) -> void {
+    run_to(passes)
+    sc_compare(DIR + "p{passes}/")
+    test_assert_int(what + ": shape count", sh_count(), sc_rust_count)
+    test_assert(what + ": every shape matches Rust", sc_bad == 0)
+}
+
+task check_px(passes: int) -> void {
+    pilot same = sc_paint(DIR + "p{passes}/soft8.png")
+    say "p{passes} pixels like Rust: {same} of 1024000"
+    test_assert("p{passes}: at least 99.9% of the Rust frame", same * 1000 >= 1280 * 800 * 999)
+}
+
+task main() {
+    at_new(2048, 32, TF_TWO_COVERAGE)
+    fn_forget_allocations()
+    app_init()
+    ed_add_tool(app_ed, tool_custom("spray", "Spray", true))
+    -- The commands the harness app's scripts register (scripts/*.lua), so that the list
+    -- is the same; they run nothing here.
+    reg_register(app_reg, cmd_new("example.outline", "Outline", 0))
+    reg_register(app_reg, cmd_new("example.palette_swap", "Palette Swap…", 0))
+    reg_register(app_reg, cmd_new("example.mirror_sprite", "Mirror Sprite", 0))
+    reg_register(app_reg, cmd_new("example.export_tags", "Export Every Tag as a GIF…", 0))
+    reg_register(app_reg, cmd_new("tool.spray", "Tool: Spray", 0))
+    -- The harness app's scripts have said something in the script console by now, so
+    -- Clear Script Console is enabled there.
+    script_say(0, "loaded scripts")
+    app_file_new(64, 64)
+    script_load(SCRIPT)
+    test_assert_int("script reads", sc_errors, 0)
+    check_at(50, "dragging a cel")
+    check_px(50)
+    check_at(56, "cel dropped")
+    check_at(78, "dragging a frame number")
+    check_at(84, "frame dropped")
+    check_at(110, "cel clicked")
+    check_px(110)
+}

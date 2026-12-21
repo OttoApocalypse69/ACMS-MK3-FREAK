@@ -70,7 +70,11 @@ fn shape(face: &Face<'_>, text: &str) -> Vec<(u32, i32, i32, i32)> {
 }
 
 fn main() {
-    let out_path = std::env::args().nth(1).expect("usage: font-baker <out.fk>");
+    let out_path = std::env::args().nth(1).expect("usage: font-baker <out.fk> | font-baker --check <dir>");
+    if out_path == "--check" {
+        check(&std::env::args().nth(2).expect("usage: font-baker --check <dir>"));
+        return;
+    }
     let chars = charset();
     let faces: Vec<Face<'_>> = FACES
         .iter()
@@ -240,6 +244,39 @@ fn main() {
     }
     eprintln!("{bad} corpus mismatches");
 
+    // Outlines (FD_GLYF): the glyf data of every glyph the app can show, so the FREAK build
+    // can draw them at sizes that were not baked. Simple glyphs give their contour ends and
+    // points (font units, on-curve flag); composites give their components as glyf stores
+    // them, because skrifa scales each component and its offset on its own.
+    let mut want: BTreeSet<(usize, u32)> = BTreeSet::new();
+    for (&f, cs) in &per_face {
+        for &c in cs {
+            want.insert((f, glyph_id(&faces[f], c).unwrap()));
+        }
+    }
+    for ((f, _), (g, _)) in &ligas {
+        want.insert((*f, *g));
+    }
+    let mut glyf_txt = String::new();
+    let mut todo: Vec<(usize, u32)> = want.iter().copied().collect();
+    let mut done: BTreeSet<(usize, u32)> = BTreeSet::new();
+    while let Some((f, g)) = todo.pop() {
+        if !done.insert((f, g)) {
+            continue;
+        }
+        let comps = write_glyf(&mut glyf_txt, &faces[f].font, f, g);
+        for c in comps {
+            todo.push((f, c));
+        }
+    }
+    writeln!(o, "pilot FD_GLYF = \"{}\"", glyf_txt.trim_end()).unwrap();
+    let mut hint_txt = String::new();
+    for f in 0..FACES.len() {
+        write_hint(&mut hint_txt, &faces[f].font, f);
+    }
+    writeln!(o, "pilot FD_HINT = \"{}\"", hint_txt.trim_end()).unwrap();
+    eprintln!("{} outlines", done.len());
+
     // Rasters, from epaint's own atlas with the transfer function off (raw coverage).
     let options = TextOptions {
         max_texture_side: 16384,
@@ -272,54 +309,10 @@ fn main() {
                     if !seen.insert(key) {
                         continue;
                     }
-                    let mut job = LayoutJob::default();
-                    let format = TextFormat {
-                        font_id: if mono { FontId::monospace(size) } else { FontId::proportional(size) },
-                        color: Color32::WHITE,
-                        ..Default::default()
-                    };
-                    job.append(&text, bin as f32 * 0.25 / ppp, format);
-                    let galley = fonts.with_pixels_per_point(ppp).layout_job(job);
-                    let glyph = &galley.rows[0].row.glyphs[0];
-                    let uv = glyph.uv_rect;
-                    let image = fonts.image();
-                    let w = (uv.max[0] - uv.min[0]) as usize;
-                    let h = (uv.max[1] - uv.min[1]) as usize;
-                    let ox = (uv.offset.x * ppp).round() as i32;
-                    let oy = (uv.offset.y * ppp).round() as i32;
-                    write!(glyphs_txt, "{f} {g} {} {} {bin} {w} {h} {ox} {oy} ", scale as f64, ppp as f64).unwrap();
-                    // Coverage bytes as hex, except that a run of 1..=20 zero bytes is one
-                    // letter 'g'..='z'.
-                    let mut hex = String::new();
-                    let mut zeros = 0u8;
-                    for y in 0..h {
-                        for x in 0..w {
-                            let a = image[(uv.min[0] as usize + x, uv.min[1] as usize + y)].a();
-                            if a == 0 {
-                                zeros += 1;
-                                if zeros == 20 {
-                                    hex.push((b'g' + zeros - 1) as char);
-                                    zeros = 0;
-                                }
-                            } else {
-                                if zeros > 0 {
-                                    hex.push((b'g' + zeros - 1) as char);
-                                    zeros = 0;
-                                }
-                                write!(hex, "{a:02x}").unwrap();
-                            }
-                        }
-                    }
-                    if zeros > 0 {
-                        hex.push((b'g' + zeros - 1) as char);
-                    }
-                    if hex.is_empty() {
-                        hex.push('-');
-                    }
-                    glyphs_txt += &hex;
-                    glyphs_txt.push(' ');
+                    let (rec, n) = raster_record(&mut fonts, &text, mono, size, ppp, bin, f, g, scale);
+                    glyphs_txt += &rec;
                     count += 1;
-                    bytes += w * h;
+                    bytes += n;
                 }
             }
         }
@@ -327,4 +320,210 @@ fn main() {
     writeln!(o, "pilot FD_GLYPHS = \"{}\"", glyphs_txt.trim_end()).unwrap();
     eprintln!("{count} glyph rasters, {bytes} coverage bytes");
     std::fs::write(&out_path, o).unwrap();
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return "-".into();
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Writes one glyph's glyf record to `out` and gives back the glyphs it uses as components.
+/// Every record starts "{face} {gid} {kind} {x_min} {y_max} {lsb} {advance} {instructions}"
+/// (instructions as hex, "-" for none), then:
+///   simple (S):    "{contours} {end..} {points} {x y on..}"
+///   composite (C): "{components} {gid flags kind a b xx yx xy yy..}" where kind 0 is an
+///                  offset (a, b) = (x, y), kind 1 matches points (a, b) = (base, component),
+///                  and the transform is F2Dot14 bits;
+///   empty (E):     nothing more.
+fn write_glyf(out: &mut String, font: &skrifa::FontRef<'_>, f: usize, g: u32) -> Vec<u32> {
+    use skrifa::raw::TableProvider as _;
+    use skrifa::raw::tables::glyf::{Anchor, Glyph};
+    let glyf = font.glyf().unwrap();
+    let loca = font.loca(None).unwrap();
+    let hmtx = font.hmtx().unwrap();
+    let gid = skrifa::GlyphId::new(g);
+    let lsb = hmtx.side_bearing(gid).unwrap_or_default() as i32;
+    let adv = hmtx.advance(gid).unwrap_or_default() as i32;
+    match loca.get_glyf(gid, &glyf).unwrap() {
+        None => {
+            write!(out, "{f} {g} E 0 0 {lsb} {adv} - ").unwrap();
+            Vec::new()
+        }
+        Some(Glyph::Simple(s)) => {
+            let ends = s.end_pts_of_contours();
+            write!(out, "{f} {g} S {} {} {lsb} {adv} {} {} ", s.x_min(), s.y_max(), hex_bytes(s.instructions()), ends.len()).unwrap();
+            for e in ends {
+                write!(out, "{} ", e.get()).unwrap();
+            }
+            let pts: Vec<_> = s.points().collect();
+            write!(out, "{} ", pts.len()).unwrap();
+            for p in pts {
+                write!(out, "{} {} {} ", p.x, p.y, p.on_curve as u8).unwrap();
+            }
+            Vec::new()
+        }
+        Some(Glyph::Composite(c)) => {
+            let comps: Vec<_> = c.components().collect();
+            let ins = c.instructions().unwrap_or_default();
+            write!(out, "{f} {g} C {} {} {lsb} {adv} {} {} ", c.x_min(), c.y_max(), hex_bytes(ins), comps.len()).unwrap();
+            let mut ids = Vec::new();
+            for k in comps {
+                let (kind, a, b) = match k.anchor {
+                    Anchor::Offset { x, y } => (0, x as i32, y as i32),
+                    Anchor::Point { base, component } => (1, base as i32, component as i32),
+                };
+                let t = k.transform;
+                write!(
+                    out,
+                    "{} {} {kind} {a} {b} {} {} {} {} ",
+                    k.glyph.to_u32(),
+                    k.flags.bits(),
+                    t.xx.to_bits(),
+                    t.yx.to_bits(),
+                    t.xy.to_bits(),
+                    t.yy.to_bits()
+                )
+                .unwrap();
+                ids.push(k.glyph.to_u32());
+            }
+            ids
+        }
+    }
+}
+
+/// One face's TrueType hinting data:
+/// "{face} {head flags} {units per em} {typo ascender} {typo descender} {max stack}
+///  {max storage} {max function defs} {max instruction defs} {max twilight points}
+///  {cvt count} {cvt..} {fpgm} {prep}" (maxp values as maxp stores them, programs as hex).
+fn write_hint(out: &mut String, font: &skrifa::FontRef<'_>, f: usize) {
+    use skrifa::raw::TableProvider as _;
+    let head = font.head().unwrap();
+    let maxp = font.maxp().unwrap();
+    let (asc, desc) = font.os2().map(|o| (o.s_typo_ascender(), o.s_typo_descender())).unwrap_or_default();
+    let cvt: Vec<i16> = font.cvt().map(|c| c.iter().map(|v| v.get()).collect()).unwrap_or_default();
+    let data = |tag: &[u8; 4]| font.data_for_tag(skrifa::Tag::new(tag)).map(|d| d.as_bytes().to_vec()).unwrap_or_default();
+    write!(
+        out,
+        "{f} {} {} {asc} {desc} {} {} {} {} {} {} ",
+        head.flags().bits(),
+        head.units_per_em(),
+        maxp.max_stack_elements().unwrap_or_default(),
+        maxp.max_storage().unwrap_or_default(),
+        maxp.max_function_defs().unwrap_or_default(),
+        maxp.max_instruction_defs().unwrap_or_default(),
+        maxp.max_twilight_points().unwrap_or_default(),
+        cvt.len()
+    )
+    .unwrap();
+    for v in cvt {
+        write!(out, "{v} ").unwrap();
+    }
+    write!(out, "{} {} ", hex_bytes(&data(b"fpgm")), hex_bytes(&data(b"prep"))).unwrap();
+}
+
+/// One glyph raster record, laid out by epaint at `size` points and `ppp`, subpixel `bin`:
+/// "{face} {gid} {scale} {ppp} {bin} {w} {h} {ox} {oy} {coverage}", and w * h.
+#[allow(clippy::too_many_arguments)]
+fn raster_record(fonts: &mut Fonts, text: &str, mono: bool, size: f32, ppp: f32, bin: u8, f: usize, g: u32, scale: f32) -> (String, usize) {
+    let mut out = String::new();
+    let mut job = LayoutJob::default();
+    let format = TextFormat {
+        font_id: if mono { FontId::monospace(size) } else { FontId::proportional(size) },
+        color: Color32::WHITE,
+        ..Default::default()
+    };
+    job.append(text, bin as f32 * 0.25 / ppp, format);
+    let galley = fonts.with_pixels_per_point(ppp).layout_job(job);
+    let glyph = &galley.rows[0].row.glyphs[0];
+    let uv = glyph.uv_rect;
+    let image = fonts.image();
+    let w = (uv.max[0] - uv.min[0]) as usize;
+    let h = (uv.max[1] - uv.min[1]) as usize;
+    let ox = (uv.offset.x * ppp).round() as i32;
+    let oy = (uv.offset.y * ppp).round() as i32;
+    write!(out, "{f} {g} {} {} {bin} {w} {h} {ox} {oy} ", scale as f64, ppp as f64).unwrap();
+    // Coverage bytes as hex, except that a run of 1..=20 zero bytes is one
+    // letter 'g'..='z'.
+    let mut hex = String::new();
+    let mut zeros = 0u8;
+    for y in 0..h {
+        for x in 0..w {
+            let a = image[(uv.min[0] as usize + x, uv.min[1] as usize + y)].a();
+            if a == 0 {
+                zeros += 1;
+                if zeros == 20 {
+                    hex.push((b'g' + zeros - 1) as char);
+                    zeros = 0;
+                }
+            } else {
+                if zeros > 0 {
+                    hex.push((b'g' + zeros - 1) as char);
+                    zeros = 0;
+                }
+                write!(hex, "{a:02x}").unwrap();
+            }
+        }
+    }
+    if zeros > 0 {
+        hex.push((b'g' + zeros - 1) as char);
+    }
+    if hex.is_empty() {
+        hex.push('-');
+    }
+    out += &hex;
+    out.push(' ');
+    (out, w * h)
+}
+
+/// Sizes the check rasters are drawn at: (monospace, points, pixels per point, bins).
+/// Interface sizes 0.75, 1.5 and 2 times the app's text sizes.
+const CHECK_SIZES: [(bool, f32, f32, &[u8]); 5] = [
+    (false, 11.5, 1.5, &[0, 1, 2, 3]),
+    (true, 13.0, 1.5, &[0, 1, 2, 3]),
+    (false, 14.0, 0.75, &[1]),
+    (false, 20.0, 2.0, &[2]),
+    (true, 13.0, 1.0, &[0, 3]),
+];
+
+/// Writes {dir}/unhinted.lines and {dir}/hinted.lines: epaint's rasters of every character
+/// at CHECK_SIZES, one raster record per line, with font hinting off and on. The FREAK
+/// glyph rasterizer is checked against them.
+fn check(dir: &str) {
+    let chars = charset();
+    let faces: Vec<skrifa::FontRef<'_>> = FACES.iter().map(|(_, data, _)| skrifa::FontRef::new(data).unwrap()).collect();
+    let gid = |f: usize, c: char| faces[f].charmap().map(c).map(|g| g.to_u32()).filter(|g| *g != 0);
+    for (name, hinting) in [("unhinted", false), ("hinted", true)] {
+        let options = TextOptions {
+            max_texture_side: 16384,
+            color_transfer_function: FontColorTransferFunction::Off,
+            font_hinting: hinting,
+            ..Default::default()
+        };
+        let mut fonts = Fonts::new(options, FontDefinitions::default());
+        let mut txt = String::new();
+        let mut seen: BTreeSet<(usize, u32, u32, u32, u8)> = BTreeSet::new();
+        for &(mono, size, ppp, bins) in &CHECK_SIZES {
+            let family = if mono { &MONOSPACE[..] } else { &PROPORTIONAL[..] };
+            for &c in &chars {
+                // harfrust shapes the soft hyphen (default ignorable) to an invisible glyph.
+                if c == '\u{AD}' {
+                    continue;
+                }
+                let Some(f) = family.iter().copied().find(|&f| gid(f, c).is_some()) else { continue };
+                let g = gid(f, c).unwrap();
+                let scale = size * FACES[f].2 * ppp;
+                for &bin in bins {
+                    if !seen.insert((f, g, scale.to_bits(), ppp.to_bits(), bin)) {
+                        continue;
+                    }
+                    let (rec, _) = raster_record(&mut fonts, &c.to_string(), mono, size, ppp, bin, f, g, scale);
+                    txt += rec.trim_end();
+                    txt.push('\n');
+                }
+            }
+        }
+        std::fs::write(format!("{dir}/{name}.lines"), txt).unwrap();
+    }
 }

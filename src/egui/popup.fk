@@ -840,11 +840,17 @@ pilot mut mo_is_top = false
 
 -- Modal::show up to the content: the Ui the content goes in.
 task modal_begin(host: Ui, id: int) -> Ui {
+    give back modal_begin_at(host, id, ALIGN_CENTER + 3 * ALIGN_CENTER, 0.0, 0.0)
+}
+
+-- Modal::new(id).area(Modal::default_area(id).anchor(pivot, offset)).show: a modal
+-- anchored elsewhere than the centre (pivot = Align2 packed as x + 3 * y).
+task modal_begin_at(host: Ui, id: int, pivot: int, dx: num, dy: num) -> Ui {
     pilot l = layer(ORDER_FOREGROUND, id)
     set_modal_layer(l)
     pilot is_top = top_modal_layer() == l
     pilot any_popup = popup_any_open()
-    pilot mut ao = area_anchor(area_new(id), ALIGN_CENTER + 3 * ALIGN_CENTER, 0.0, 0.0)
+    pilot mut ao = area_anchor(area_new(id), pivot, dx, dy)
     ao.kind = UK_MODAL
     ao.sense = SENSE_HOVER
     ao.order = ORDER_FOREGROUND

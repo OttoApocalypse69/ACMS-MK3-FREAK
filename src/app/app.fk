@@ -10,10 +10,10 @@
 use self::editor::{ed_new, ed_document, ed_document_count, ed_active_document, ed_add_document, ed_set_active_document}
 use self::document::{doc_new, doc_sprite, doc_active_frame}
 use self::sprite::{sprite_new, sprite_width, sprite_height, sprite_frame_count}
-use self::fmath::{fmul}
+use self::fmath::{fmul, fsub, fabs}
 use self::style::{THEME_DARK, theme_style, tokens, style_text_transfer}
 use self::font::{fn_begin_pass}
-use self::context::{ctx_begin_pass, ctx_end_pass, ctx_another_pass, id_word}
+use self::context::{ctx_begin_pass, ctx_end_pass, ctx_another_pass, id_word, ctx_zoom, ctx_set_zoom_factor}
 use self::mesh::{sm_reset}
 use self::text::{tl_reset}
 use self::emath::{ALIGN_CENTER}
@@ -28,21 +28,27 @@ use self::context::{SENSE_HOVER}
 use self::containers::{panel_top, panel_bottom, panel_begin, panel_end, central_begin, central_end, frame_new, frame_fill}
 use self::menus::{menus_show}
 use self::dialogs::{dialogs_show}
-use self::keymap::{km_triggered, km_command, km_args, km_defaults, km_apply_user_json, km_skipped, km_bind, km_unbind, km_clear, km_reset, km_to_user_json, parse_chord, pc_mods}
+use self::keymap::{km_cmd, km_triggered, km_command, km_args, km_defaults, km_apply_user_json, km_skipped, km_bind, km_unbind, km_clear, km_reset, km_to_user_json, parse_chord, pc_mods}
 use self::settings::{settings_paths_user, settings_paths_in_dir, settings_load, settings_apply_pending, settings_save_session, settings_write_text}
 use self::iofile::{io_read_file, io_status, io_message}
 use self::text_edit::{text_edit_focused}
+use self::command_palette::{palette_show}
+use self::input::{ie_kind, ie_a, ie_b, ie_c, EV_KEY, EV_CUT, EV_COPY, EV_PASTE, KEY_X, KEY_C, KEY_V, MOD_COMMAND, input_push_key, close_requested, out_close, out_cancel_close, out_repaint_after, ctx_request_repaint_after, in_dropped, ke_key, ke_pressed}
 use self::layouts::{P_CANVAS, P_TOOLS, P_TOOL_OPTIONS, P_COLOUR, P_PALETTE, P_LAYERS, P_TIMELINE, P_TILESET, P_HISTORY, P_PREVIEW, P_SCRIPT_CONSOLE, P_LOG, layout_default}
 use self::dock::{dock_tab_info, dock_tab_body_override, acms_dock_style, dock_begin, dock_next, dock_tab, dock_tab_ui, dock_leaf_end, dock_end}
-use self::appstate::{AppState, DLG_NONE, KC_BIND, KC_UNBIND, KC_CLEAR, KC_RESET, kc_kind, kc_command, kc_keys, kc_clear, log_push, app_state_new, st_open_document, st_document_title, st_title_of}
+use self::appstate::{AppState, DLG_NONE, KC_BIND, KC_UNBIND, KC_CLEAR, KC_RESET, kc_kind, kc_command, kc_keys, kc_clear, log_push, app_state_new, st_any_unsaved_changes, st_tick_playback, st_open_document, st_document_title, st_title_of}
 use self::commands::{commands_new, cmd_run, cmd_run0}
-use self::command::{params_new, params_with_int, params_free}
+use self::flappy::{fp_open, fp_close, flappy_best, flappy_show, konami_press, konami_reset}
+use self::recovery::{recovery_reset, recovery_check_at_start, recovery_clean_exit, recovery_tick}
+use self::command::{reg_get, params_new, params_with_int, params_with_text, params_free}
 use self::editor::{ed_document_id_at}
 use self::timeline::{TimelineUi, timeline_ui_new, timeline}
 use self::canvas::{CanvasView, canvas_view_new, canvas}
 use self::layers::{LayersUi, layers_ui_new, layers}
 use self::appstate::{view_zoom}
-use self::panels::{ColourUi, colour_ui_new, palette_panel, no_sprite, tools, tool_options, colour, canvas_empty}
+use self::preview::{preview, preview_reset}
+use self::console::{console_panel, console_reset}
+use self::panels::{ColourUi, colour_ui_new, palette_panel, no_sprite, tools, tool_options, colour, canvas_empty, history, log_panel, tileset_panel, tileset_panel_reset}
 
 -- AppState.
 pilot mut app_ed = 0
@@ -53,8 +59,19 @@ pilot mut app_flags = app_state_new()
 pilot mut app_timeline = timeline_ui_new()
 pilot mut app_canvas = canvas_view_new()
 pilot mut app_layers = layers_ui_new()
+-- AcmsApp::closing: the window has been told to close, so a close request is no longer
+-- questioned.
+pilot mut app_closing = false
 
 task app_init() -> void {
+    app_closing = false
+    recovery_reset()
+    konami_reset()
+    if fp_open { fp_close() }
+    preview_reset()
+    tileset_panel_reset()
+    console_reset()
+    flappy_best = 0
     app_theme = THEME_DARK
     app_colour = colour_ui_new()
     app_flags = app_state_new()
@@ -71,9 +88,17 @@ task app_init() -> void {
 task app_use_files(dir: word) -> void {
     if dir == "" { settings_paths_user(app_flags) } else { settings_paths_in_dir(app_flags, dir) }
     settings_load(app_flags)
+    recovery_check_at_start(app_flags)
     app_theme = app_flags.theme
+    app_load_keymap(app_flags.p_keymap)
+    -- The binding is kept: the chord is the user's choice, and pressing it says the same.
+    pilot unknown = unknown_keymap_commands()
+    for each i in 0..unknown.length() { log_push("Keymap: there is no command `" + unknown[i] + "`") }
+}
+
+-- config::load_keymap: the user's keymap file, or the defaults (saying why in the log).
+task app_load_keymap(path: word) -> void {
     km_defaults()
-    pilot path = app_flags.p_keymap
     if path == "" { give back }
     if not fs::exists(path) {
         log_push("Keymap: using the defaults (no file at {path})")
@@ -95,6 +120,48 @@ task app_use_files(dir: word) -> void {
         km_defaults()
         log_push("Keymap: {path} is not a valid keymap file, using the defaults")
     }
+}
+
+-- The commands the keymap names that are not registered, sorted (a BTreeSet in Rust).
+task unknown_keymap_commands() -> List<word> {
+    pilot mut out: List<word> = []
+    for each i in 0..km_cmd.length() {
+        pilot id = km_cmd[i]
+        if id != "" and reg_get(app_reg, id) == 0 {
+            pilot mut seen = false
+            for each k in 0..out.length() {
+                if out[k] == id { seen = true }
+            }
+            if not seen { out.push(id) }
+        }
+    }
+    -- Insertion sort by bytes.
+    pilot mut sorted: List<word> = []
+    for each i in 0..out.length() {
+        pilot mut nxt: List<word> = []
+        pilot mut placed = false
+        for each k in 0..sorted.length() {
+            if not placed and word_less(out[i], sorted[k]) {
+                nxt.push(out[i])
+                placed = true
+            }
+            nxt.push(sorted[k])
+        }
+        if not placed { nxt.push(out[i]) }
+        sorted = nxt
+    }
+    give back sorted
+}
+
+task word_less(a: word, b: word) -> bool {
+    pilot n = a.byte_length()
+    pilot m = b.byte_length()
+    pilot mut i = 0
+    while i < n and i < m {
+        if a.byte_at(i) != b.byte_at(i) { give back a.byte_at(i) < b.byte_at(i) }
+        i = i + 1
+    }
+    give back n < m
 }
 
 -- apply_keymap_changes: what the keymap.* commands asked for, then the user's keymap file.
@@ -121,9 +188,29 @@ task app_apply_keymap_changes() -> void {
     }
 }
 
+-- AcmsApp::use_system_clipboard: copied images also go to the system clipboard, and
+-- pasting takes images from it (main.rs turns this on; tests leave it off).
+task app_use_system_clipboard() -> void {
+    app_flags.system_clipboard = true
+}
+
 -- What has to happen when the app closes normally.
 task app_exit() -> void {
     settings_save_session(app_flags)
+    recovery_clean_exit(app_flags)
+}
+
+-- file.open with a path, run as a command.
+task app_open_file(path: word) -> void {
+    pilot p = params_with_text(params_new(), "path", path)
+    cmd_run(app_reg, app_flags, "file.open", p)
+    params_free(p)
+}
+
+-- AcmsApp::open_files: files named on the command line (also how "Open with" and a double
+-- click on an .acms file reach the app).
+task app_open_files(paths: List<word>) -> void {
+    for each i in 0..paths.length() { app_open_file(paths[i]) }
 }
 
 -- AppState::open_document.
@@ -231,8 +318,36 @@ task app_frame(time: num) -> void {
 -- AcmsApp::frame for a window of w x h points: a pass, and another (same time, no new
 -- events) when the pass asked to be discarded (Context::run).
 task app_frame_at(w: num, h: num, time: num) -> void {
+    out_close = false
+    out_cancel_close = false
+    out_repaint_after = -1.0
     app_pass_at(w, h, time)
     while ctx_another_pass() { app_pass_at(w, h, time) }
+}
+
+-- See adapt_clipboard_keys.
+pilot mut app_paste_seen = false
+
+-- app.rs adapt_clipboard_keys: makes Ctrl+X / C / V reach the keymap like any other chord.
+-- A window sends Cut and Copy events instead of those key presses, and for Ctrl+V a Paste
+-- event with the clipboard's text, or nothing when it holds no text (as after copying
+-- pixels); the release of V does arrive, so that is used when no Paste came first.
+task adapt_clipboard_keys() -> void {
+    pilot mut chords: List<int> = []
+    for each i in 0..ie_kind.length() {
+        pilot kind = ie_kind[i]
+        if kind == EV_CUT { chords.push(KEY_X) }
+        if kind == EV_COPY { chords.push(KEY_C) }
+        if kind == EV_PASTE {
+            app_paste_seen = true
+            chords.push(KEY_V)
+        }
+        if kind == EV_KEY and ie_a[i].to_int() == KEY_V and ie_b[i] < 0.5 {
+            if (ie_c[i].to_int() & MOD_COMMAND) != 0 and not app_paste_seen { chords.push(KEY_V) }
+            app_paste_seen = false
+        }
+    }
+    for each i in 0..chords.length() { input_push_key(chords[i], true, MOD_COMMAND) }
 }
 
 task app_pass_at(w: num, h: num, time: num) -> void {
@@ -241,11 +356,35 @@ task app_pass_at(w: num, h: num, time: num) -> void {
     sm_reset()
     app_apply_keymap_changes()
     settings_apply_pending(app_flags)
+    -- The interface size is egui's zoom factor (in force from the next pass).
+    if fabs(fsub(ctx_zoom, app_flags.ui_scale)) > 0.001 { ctx_set_zoom_factor(app_flags.ui_scale) }
     pilot style = theme_style(app_theme)
     fn_begin_pass(style_text_transfer(style))
     pilot root = ui_new_root(id_word("root"), style)
+    -- Files dropped onto the window are opened.
+    for each i in 0..in_dropped.length() { app_open_file(in_dropped[i]) }
+    -- Closing the window is quitting, which asks before unsaved changes are lost.
+    if close_requested() and not app_closing and st_any_unsaved_changes(app_flags) {
+        out_cancel_close = true
+        cmd_run0(app_reg, app_flags, "app.quit")
+    }
+    -- A playing animation moves on with the clock, and asks to be drawn again when its
+    -- next frame is due.
+    -- So does autosave: an idle app draws nothing, and would never get round to it.
+    pilot autosave_wait = recovery_tick(app_flags, time)
+    if autosave_wait >= 0.0 { ctx_request_repaint_after(autosave_wait) }
+    pilot wait = st_tick_playback(app_flags, time)
+    if wait >= 0 { ctx_request_repaint_after(wait.to_num() / 1000.0) }
+    -- The hidden minigame takes the keyboard while it is open.
+    if not fp_open and app_flags.dlg_kind == DLG_NONE and not text_edit_focused() {
+        -- A key held down repeats; that is still the key.
+        for each i in 0..ke_key.length() {
+            if ke_pressed[i] and konami_press(ke_key[i]) { cmd_run0(app_reg, app_flags, "fun.flappy") }
+        }
+    }
     -- A dialog is modal: shortcuts wait until it is closed.
-    if app_flags.dlg_kind == DLG_NONE {
+    if app_flags.dlg_kind == DLG_NONE and not fp_open {
+        if not text_edit_focused() { adapt_clipboard_keys() }
         pilot b = km_triggered(text_edit_focused())
         if b >= 0 {
             if km_args(b) == 0 {
@@ -277,15 +416,27 @@ task app_pass_at(w: num, h: num, time: num) -> void {
         }
         if tab == P_PALETTE { palette_panel(dock_tab_ui(), app_ed, app_flags) }
         if tab == P_LAYERS { layers(dock_tab_ui(), app_reg, app_flags, app_layers) }
-        if tab == P_HISTORY { no_sprite(dock_tab_ui()) }
+        if tab == P_HISTORY { history(dock_tab_ui(), app_reg, app_flags, app_ed) }
+        if tab == P_LOG { log_panel(dock_tab_ui()) }
+        if tab == P_SCRIPT_CONSOLE { console_panel(dock_tab_ui(), app_reg, app_flags, app_theme) }
+        if tab == P_TILESET { tileset_panel(dock_tab_ui(), app_reg, app_flags) }
+        if tab == P_PREVIEW { preview(dock_tab_ui(), app_reg, app_flags, app_theme) }
         if tab == P_TOOLS { tools(dock_tab_ui(), app_reg, app_flags, app_ed) }
         if tab == P_TOOL_OPTIONS { tool_options(dock_tab_ui(), app_reg, app_flags) }
         dock_leaf_end(du)
     }
     dock_end(du)
     central_end(root, cp)
+    pilot picked = palette_show(root, app_reg, app_flags)
+    if picked != "" { cmd_run0(app_reg, app_flags, picked) }
     dialogs_show(root, app_reg, app_flags)
+    if fp_open and flappy_show(root, "Best") { cmd_run0(app_reg, app_flags, "fun.flappy") }
     -- A new theme (Preferences, View > Toggle Theme) shows from the next pass.
     app_theme = app_flags.theme
+    if app_flags.quit_requested {
+        app_flags.quit_requested = false
+        app_closing = true
+        out_close = true
+    }
     ctx_end_pass()
 }

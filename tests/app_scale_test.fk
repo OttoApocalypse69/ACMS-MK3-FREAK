@@ -1,0 +1,48 @@
+-- app.rs tests, the interface size: the_interface_size_and_the_new_dialogs_are_drawn,
+-- driven through acms::appharness. A UI scale is egui's zoom factor, so everything is drawn
+-- at 1.5 physical pixels per point, glyphs included (drawn from their outlines).
+use std::test::{test_assert, test_assert_int}
+use self::input::{KEY_ESCAPE}
+use self::appstate::{DLG_NONE}
+use self::command::{params_new, params_free, params_with_float}
+use self::commands::{cmd_run}
+use self::context::{ctx_zoom, in_ppp}
+use self::font::{fn_drawn}
+use self::app::{app_reg, app_flags}
+use self::appharness::{ah_with_sprite, ah_frame, ah_press, ah_command, ah_drag_pixels, ah_pixel}
+
+task the_interface_size_and_the_new_dialogs_are_drawn() -> void {
+    ah_with_sprite()
+    ah_drag_pixels(0, [1, 4], [3, 3])
+    pilot p = params_with_float(params_new(), "ui_scale", 1.5)
+    cmd_run(app_reg, app_flags, "prefs.set", p)
+    params_free(p)
+    -- The new size is asked for in one frame and in force from the next.
+    ah_frame()
+    ah_frame()
+    ah_frame()
+    test_assert("zoom factor 1.5", ctx_zoom == 1.5)
+    test_assert("1.5 pixels per point", in_ppp == 1.5)
+    test_assert("glyphs drawn at the new size", fn_drawn > 0)
+    -- Each dialog is shown for a few frames; drawing it must not fail or close it.
+    pilot ids = ["app.preferences", "keymap.edit", "file.export_timelapse"]
+    for each id in ids {
+        ah_command(id)
+        pilot opened = app_flags.dlg_kind
+        test_assert(id + " opens", opened != DLG_NONE)
+        ah_frame()
+        ah_frame()
+        test_assert_int(id + " stays open", app_flags.dlg_kind, opened)
+        ah_press(0, KEY_ESCAPE)
+        test_assert_int(id + " closes", app_flags.dlg_kind, DLG_NONE)
+    }
+    -- Drawing still lands on the right pixel at another interface size.
+    ah_frame()
+    ah_drag_pixels(0, [9, 12], [9, 9])
+    test_assert("drawn at (10, 9)", ah_pixel(10, 9) != 0)
+    test_assert_int("nothing at (10, 10)", ah_pixel(10, 10), 0)
+}
+
+task main() {
+    the_interface_size_and_the_new_dialogs_are_drawn()
+}

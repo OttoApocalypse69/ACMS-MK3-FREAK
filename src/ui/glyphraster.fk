@@ -1,0 +1,955 @@
+-- acms::glyphraster: draws a glyph at any size, the way epaint 0.36 does it with skrifa 0.44
+-- and vello_cpu 0.1 (FontCell::allocate_glyph_uncached), for the sizes tools/font-baker did
+-- not bake.
+--
+--   1. The outline comes from FD_GLYF (glyf data as the font stores it) and is scaled to
+--      26.6 fixed point with skrifa's 16.16 arithmetic: each point of a simple glyph, and
+--      each composite component and its offset on their own.
+--   2. The points become a path as skrifa's FreeType path style makes it (implied on-curve
+--      midpoints in 26.6, integer division), shifted by the subpixel bin and flipped to y down.
+--   3. The raster covers the path's control box, expanded to whole pixels.
+--   4. Quadratic curves are flattened as vello_common does (kurbo's parabola approximation,
+--      tolerance 0.25), and the lines are filled with the exact area coverage vello's sparse
+--      strips compute (non-zero, alpha = min(|area| * 255 + 0.5, 255)).
+--
+-- gr_rasterize_hinted draws like epaint does with hinting on: the TrueType bytecode of the
+-- face (acms::tthint) moves the scaled points before step 2.
+--
+-- The result is in gr_w, gr_h, gr_x0, gr_y0 (offset of the raster in pixels) and gr_cov
+-- (w * h coverage bytes, row by row).
+use std::math
+use self::fmath::{f32r}
+use self::fontdata::{FD_GLYF}
+use self::tthint::{th_configure, th_hint, th_enabled, th_has_instructions, th_force_integer_ppem, th_ascent, th_descent, tz_clear, tz_x, tz_y, tz_ox, tz_oy, tz_ux, tz_uy, tz_on, tz_t, tz_ends, th_glyph}
+
+pilot GR_CAP = 4096
+
+-- 16.16 one, and the tolerance vello flattens with (SQRT_TOL = 0.5, TOL = 0.25).
+pilot FIXED_ONE = 65536
+pilot SQRT_TOL = 0.5
+pilot TOL_2 = 0.0625
+
+-- Composite flags (glyf).
+pilot CF_SCALE = 8
+pilot CF_XY_SCALE = 64
+pilot CF_TWO_BY_TWO = 128
+pilot CF_SCALED_OFFSET = 2048
+pilot CF_UNSCALED_OFFSET = 4096
+pilot CF_ROUND_XY = 4
+pilot CF_USE_MY_METRICS = 512
+
+-- Path element kinds.
+pilot PE_MOVE = 0
+pilot PE_LINE = 1
+pilot PE_QUAD = 2
+pilot PE_CLOSE = 3
+
+pilot mut gr_ready = false
+-- FD_GLYF as numbers (kinds: 0 = empty, 1 = simple, 2 = composite) and where each glyph's
+-- record starts, by (face, glyph id).
+pilot mut gd: List<int> = [0]
+-- Glyph records in gd: kind (0 empty, 1 simple, 2 composite), x_min, y_max, lsb, advance,
+-- instruction offset and length in gi_bytes, then the outline from GD_REST on.
+pilot GD_REST = 7
+pilot mut gi_bytes: List<int> = [0]
+pilot mut gk_key: List<int> = [0]
+pilot mut gk_at: List<int> = [0]
+
+-- The scaled outline: 26.6 points, on-curve flags, contour end indices.
+pilot mut op_x: List<int> = [0]
+pilot mut op_y: List<int> = [0]
+pilot mut op_on: List<bool> = [false]
+pilot mut oc_end: List<int> = [0]
+pilot mut gr_scale = 0
+
+-- The path, in pixels, y down.
+pilot mut pe_k: List<int> = [0]
+pilot mut pe_x: List<num> = [0.0]
+pilot mut pe_y: List<num> = [0.0]
+pilot mut pe_cx: List<num> = [0.0]
+pilot mut pe_cy: List<num> = [0.0]
+
+-- Flattened lines (f32 values), in raster pixels.
+pilot mut ln_x0: List<num> = [0.0]
+pilot mut ln_y0: List<num> = [0.0]
+pilot mut ln_x1: List<num> = [0.0]
+pilot mut ln_y1: List<num> = [0.0]
+
+-- Area accumulation, one row of w + 2 cells per pixel row.
+pilot mut ac: List<num> = [0.0]
+
+pilot mut gr_w = 0
+pilot mut gr_h = 0
+pilot mut gr_x0 = 0
+pilot mut gr_y0 = 0
+pilot mut gr_cov: List<int> = [0]
+
+-- ---------------------------------------------------------------------------------------
+-- Loading FD_GLYF.
+
+task gk_slot(k: int) -> int {
+    pilot h = k ^ (k >> 7) ^ (k >> 17)
+    give back (h * 40503) & (GR_CAP - 1)
+}
+
+task gr_find(face: int, gid: int) -> int {
+    pilot k = face * 65536 + gid
+    pilot mut s = gk_slot(k)
+    while gk_key[s] >= 0 {
+        if gk_key[s] == k { give back gk_at[s] }
+        s = (s + 1) & (GR_CAP - 1)
+    }
+    give back -1
+}
+
+task gr_load() -> void {
+    if gr_ready { give back }
+    gr_ready = true
+    gk_key.clear()
+    gk_at.clear()
+    for each i in 0..GR_CAP {
+        gk_key.push(-1)
+        gk_at.push(0)
+    }
+    gd.clear()
+    gi_bytes.clear()
+    pilot t = FD_GLYF.split(" ")
+    pilot mut i = 0
+    while i + 7 < t.length() {
+        pilot face = t[i].to_int()
+        pilot gid = t[i + 1].to_int()
+        pilot kind = t[i + 2]
+        pilot k = face * 65536 + gid
+        pilot mut s = gk_slot(k)
+        while gk_key[s] >= 0 { s = (s + 1) & (GR_CAP - 1) }
+        gk_key[s] = k
+        gk_at[s] = gd.length()
+        if kind == "S" {
+            gd.push(1)
+        } else if kind == "C" {
+            gd.push(2)
+        } else {
+            gd.push(0)
+        }
+        -- x_min, y_max, lsb, advance, instructions (offset and length in gi_bytes).
+        for each j in 3..7 { gd.push(t[i + j].to_int()) }
+        pilot ins = t[i + 7]
+        gd.push(gi_bytes.length())
+        if ins == "-" {
+            gd.push(0)
+        } else {
+            pilot nb = ins.byte_length() / 2
+            for each j in 0..nb {
+                gi_bytes.push(hex_nibble(ins.byte_at(2 * j)) * 16 + hex_nibble(ins.byte_at(2 * j + 1)))
+            }
+            gd.push(nb)
+        }
+        i = i + 8
+        if kind == "S" {
+            pilot nc = t[i].to_int()
+            pilot np = t[i + 1 + nc].to_int()
+            pilot n = 2 + nc + 3 * np
+            for each j in 0..n { gd.push(t[i + j].to_int()) }
+            i = i + n
+        } else if kind == "C" {
+            pilot nk = t[i].to_int()
+            pilot n = 1 + 9 * nk
+            for each j in 0..n { gd.push(t[i + j].to_int()) }
+            i = i + n
+        }
+    }
+}
+
+task hex_nibble(c: int) -> int {
+    if c >= 97 { give back c - 87 }
+    give back c - 48
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Fixed point, as font-types does it.
+
+-- Arithmetic shift right (floor division by 2^n).
+task asr(x: int, n: int) -> int {
+    if x >= 0 { give back x >> n }
+    give back 0 - (((0 - x) - 1) >> n) - 1
+}
+
+task iabs(x: int) -> int {
+    if x < 0 { give back 0 - x }
+    give back x
+}
+
+-- Fixed * Fixed (16.16).
+task fixed_mul(a: int, b: int) -> int {
+    pilot ab = a * b
+    pilot mut r = ab + 32768
+    if ab < 0 { r = r - 1 }
+    give back asr(r, 16)
+}
+
+-- Fixed / Fixed (16.16).
+task fixed_div(a: int, b: int) -> int {
+    pilot neg = (a < 0) != (b < 0)
+    pilot au = iabs(a)
+    pilot bu = iabs(b)
+    pilot mut q = 2147483647
+    if bu != 0 { q = ((au << 16) + (bu >> 1)) / bu }
+    if neg { give back 0 - q }
+    give back q
+}
+
+-- Scale26Dot6 for a size in pixels per em (glyf compute_scale).
+task gr_compute_scale(ppem: num, upem: int) -> int {
+    pilot p = f32r(ppem) * 64.0
+    pilot mut bits = 0
+    if p >= 0.0 { bits = math::floor(p).to_int() } else { bits = 0 - math::floor(0.0 - p).to_int() }
+    give back fixed_div(bits, upem)
+}
+
+-- ---------------------------------------------------------------------------------------
+-- The scaled outline.
+
+task gr_outline(face: int, gid: int, ppem: num, upem: int) -> void {
+    gr_load()
+    op_x.clear()
+    op_y.clear()
+    op_on.clear()
+    oc_end.clear()
+    gr_scale = gr_compute_scale(ppem, upem)
+    gr_load_glyph(face, gid, 0)
+}
+
+task gr_load_glyph(face: int, gid: int, depth: int) -> void {
+    if depth > 8 { give back }
+    pilot at = gr_find(face, gid)
+    if at < 0 { give back }
+    pilot kind = gd[at]
+    if kind == 1 {
+        pilot base = op_x.length()
+        pilot nc = gd[at + GD_REST]
+        for each c in 0..nc { oc_end.push(base + gd[at + GD_REST + 1 + c]) }
+        pilot np = gd[at + GD_REST + 1 + nc]
+        pilot p0 = at + GD_REST + 2 + nc
+        for each p in 0..np {
+            op_x.push(fixed_mul(gd[p0 + 3 * p], gr_scale))
+            op_y.push(fixed_mul(gd[p0 + 3 * p + 1], gr_scale))
+            op_on.push(gd[p0 + 3 * p + 2] == 1)
+        }
+    } else if kind == 2 {
+        pilot point_base = op_x.length()
+        pilot nk = gd[at + GD_REST]
+        for each k in 0..nk {
+            pilot r = at + GD_REST + 1 + 9 * k
+            pilot cg = gd[r]
+            pilot flags = gd[r + 1]
+            pilot start = op_x.length()
+            gr_load_glyph(face, cg, depth + 1)
+            pilot end = op_x.length()
+            -- The transform, F2Dot14 bits * 4 = 16.16.
+            pilot xx = gd[r + 5] * 4
+            pilot yx = gd[r + 6] * 4
+            pilot xy = gd[r + 7] * 4
+            pilot yy = gd[r + 8] * 4
+            pilot have_xform = (flags & (CF_SCALE | CF_XY_SCALE | CF_TWO_BY_TWO)) != 0
+            if have_xform {
+                for each p in start..end {
+                    pilot x = op_x[p]
+                    pilot y = op_y[p]
+                    op_x[p] = fixed_mul(x, xx) + fixed_mul(y, xy)
+                    op_y[p] = fixed_mul(x, yx) + fixed_mul(y, yy)
+                }
+            }
+            pilot mut dx = 0
+            pilot mut dy = 0
+            if gd[r + 2] == 0 {
+                pilot mut x = gd[r + 3]
+                pilot mut y = gd[r + 4]
+                if have_xform and (flags & (CF_SCALED_OFFSET | CF_UNSCALED_OFFSET)) == CF_SCALED_OFFSET {
+                    x = fixed_mul(x, gr_hypot(xx, xy))
+                    y = fixed_mul(y, gr_hypot(yy, yx))
+                }
+                dx = fixed_mul(x, gr_scale)
+                dy = fixed_mul(y, gr_scale)
+            } else {
+                pilot b = point_base + gd[r + 3]
+                pilot c = start + gd[r + 4]
+                if b < op_x.length() and c < op_x.length() {
+                    dx = op_x[b] - op_x[c]
+                    dy = op_y[b] - op_y[c]
+                }
+            }
+            if dx != 0 or dy != 0 {
+                for each p in start..end {
+                    op_x[p] = op_x[p] + dx
+                    op_y[p] = op_y[p] + dy
+                }
+            }
+        }
+    }
+}
+
+-- ---------------------------------------------------------------------------------------
+-- The hinted outline (skrifa's FreeTypeScaler::hinted with the glyf interpreter).
+
+-- Interpreter on for the outline being loaded.
+pilot mut hs_on = false
+-- Phantom points, scaled (26.6): left side bearing, advance, top, bottom.
+pilot mut ph_x: List<int> = [0]
+pilot mut ph_y: List<int> = [0]
+-- Unscaled points of the simple glyph being hinted.
+pilot mut hu_x: List<int> = [0]
+pilot mut hu_y: List<int> = [0]
+
+task round26(v: int) -> int {
+    give back (v + 32) & -64
+}
+
+task gr_outline_hinted(face: int, gid: int, ppem: num, upem: int) -> void {
+    gr_load()
+    op_x.clear()
+    op_y.clear()
+    op_on.clear()
+    oc_end.clear()
+    pilot mut size = f32r(ppem)
+    if th_force_integer_ppem(face) {
+        -- F26Dot6::from_f64(ppem).round().to_f32()
+        pilot bits = math::floor(size * 64.0 + 0.5).to_int()
+        size = round26(bits).to_num() / 64.0
+    }
+    gr_scale = gr_compute_scale(size, upem)
+    pilot rounded_ppem = asr(fixed_mul(gr_scale, upem) + 32, 6)
+    th_configure(face, gr_scale, rounded_ppem)
+    hs_on = th_enabled()
+    if not hs_on {
+        -- prep turned hinting off: skrifa draws unhinted at the size asked for.
+        gr_outline(face, gid, ppem, upem)
+        give back
+    }
+    ph_x.clear()
+    ph_y.clear()
+    for each i in 0..4 {
+        ph_x.push(0)
+        ph_y.push(0)
+    }
+    gr_load_glyph_h(face, gid, 0)
+    -- ScaledOutline::new moves the outline by the first phantom point.
+    pilot shift = ph_x[0]
+    if shift != 0 {
+        for each i in 0..op_x.length() { op_x[i] = op_x[i] - shift }
+    }
+}
+
+task gr_load_program(at: int) -> void {
+    th_glyph.clear()
+    pilot off = gd[at + 5]
+    for each i in 0..gd[at + 6] { th_glyph.push(gi_bytes[off + i]) }
+}
+
+task gr_load_glyph_h(face: int, gid: int, depth: int) -> void {
+    if depth > 8 { give back }
+    pilot at = gr_find(face, gid)
+    if at < 0 { give back }
+    pilot kind = gd[at]
+    pilot s = gr_scale
+    -- Phantom points in font units (setup_phantom_points).
+    pilot u0 = gd[at + 1] - gd[at + 3]
+    pilot u1 = u0 + gd[at + 4]
+    pilot u2 = th_ascent(face)
+    pilot u3 = th_descent(face)
+    ph_x[0] = fixed_mul(u0, s)
+    ph_y[0] = 0
+    ph_x[1] = fixed_mul(u1, s)
+    ph_y[1] = 0
+    ph_x[2] = 0
+    ph_y[2] = fixed_mul(u2, s)
+    ph_x[3] = 0
+    ph_y[3] = fixed_mul(u3, s)
+    pilot ins_n = gd[at + 6]
+    if kind == 1 {
+        pilot base = op_x.length()
+        pilot nc = gd[at + GD_REST]
+        for each c in 0..nc { oc_end.push(base + gd[at + GD_REST + 1 + c]) }
+        pilot np = gd[at + GD_REST + 1 + nc]
+        pilot p0 = at + GD_REST + 2 + nc
+        hu_x.clear()
+        hu_y.clear()
+        for each p in 0..np {
+            pilot x = gd[p0 + 3 * p]
+            pilot y = gd[p0 + 3 * p + 1]
+            hu_x.push(x)
+            hu_y.push(y)
+            op_x.push(fixed_mul(x, s))
+            op_y.push(fixed_mul(y, s))
+            op_on.push(gd[p0 + 3 * p + 2] == 1)
+        }
+        if hs_on and ins_n > 0 {
+            tz_clear()
+            for each p in 0..np {
+                tz_ux.push(hu_x[p])
+                tz_uy.push(hu_y[p])
+                tz_ox.push(op_x[base + p])
+                tz_oy.push(op_y[base + p])
+                tz_x.push(op_x[base + p])
+                tz_y.push(op_y[base + p])
+                if op_on[base + p] { tz_on.push(1) } else { tz_on.push(0) }
+                tz_t.push(0)
+            }
+            tz_ux.push(u0)
+            tz_uy.push(0)
+            tz_ux.push(u1)
+            tz_uy.push(0)
+            tz_ux.push(0)
+            tz_uy.push(u2)
+            tz_ux.push(0)
+            tz_uy.push(u3)
+            gr_push_phantoms()
+            for each c in 0..nc { tz_ends.push(gd[at + GD_REST + 1 + c]) }
+            gr_load_program(at)
+            th_hint(false)
+            gr_take_hinted(base, np)
+        }
+    } else if kind == 2 {
+        pilot point_base = op_x.length()
+        pilot contour_base = oc_end.length()
+        pilot nk = gd[at + GD_REST]
+        for each k in 0..nk {
+            pilot r = at + GD_REST + 1 + 9 * k
+            pilot cg = gd[r]
+            pilot flags = gd[r + 1]
+            -- Loading a component overrides the phantom points: keep a copy.
+            pilot q0 = ph_x[0]
+            pilot q1 = ph_x[1]
+            pilot q2 = ph_y[2]
+            pilot q3 = ph_y[3]
+            pilot start = op_x.length()
+            gr_load_glyph_h(face, cg, depth + 1)
+            pilot end = op_x.length()
+            if (flags & CF_USE_MY_METRICS) == 0 {
+                ph_x[0] = q0
+                ph_y[0] = 0
+                ph_x[1] = q1
+                ph_y[1] = 0
+                ph_x[2] = 0
+                ph_y[2] = q2
+                ph_x[3] = 0
+                ph_y[3] = q3
+            }
+            pilot xx = gd[r + 5] * 4
+            pilot yx = gd[r + 6] * 4
+            pilot xy = gd[r + 7] * 4
+            pilot yy = gd[r + 8] * 4
+            pilot have_xform = (flags & (CF_SCALE | CF_XY_SCALE | CF_TWO_BY_TWO)) != 0
+            if have_xform {
+                for each p in start..end {
+                    pilot x = op_x[p]
+                    pilot y = op_y[p]
+                    op_x[p] = fixed_mul(x, xx) + fixed_mul(y, xy)
+                    op_y[p] = fixed_mul(x, yx) + fixed_mul(y, yy)
+                }
+            }
+            pilot mut dx = 0
+            pilot mut dy = 0
+            if gd[r + 2] == 0 {
+                pilot mut x = gd[r + 3]
+                pilot mut y = gd[r + 4]
+                if have_xform and (flags & (CF_SCALED_OFFSET | CF_UNSCALED_OFFSET)) == CF_SCALED_OFFSET {
+                    x = fixed_mul(x, gr_hypot(xx, xy))
+                    y = fixed_mul(y, gr_hypot(yy, yx))
+                }
+                dx = fixed_mul(x, s)
+                dy = fixed_mul(y, s)
+                -- Only y is rounded, like FreeType.
+                if (flags & CF_ROUND_XY) != 0 { dy = round26(dy) }
+            } else {
+                pilot b = point_base + gd[r + 3]
+                pilot c = start + gd[r + 4]
+                if b < op_x.length() and c < op_x.length() {
+                    dx = op_x[b] - op_x[c]
+                    dy = op_y[b] - op_y[c]
+                }
+            }
+            if dx != 0 or dy != 0 {
+                for each p in start..end {
+                    op_x[p] = op_x[p] + dx
+                    op_y[p] = op_y[p] + dy
+                }
+            }
+        }
+        if hs_on and ins_n > 0 {
+            -- A composite's unscaled and original points are copies of its current points.
+            pilot n = op_x.length() - point_base
+            tz_clear()
+            for each p in 0..n {
+                tz_ux.push(op_x[point_base + p])
+                tz_uy.push(op_y[point_base + p])
+                tz_ox.push(op_x[point_base + p])
+                tz_oy.push(op_y[point_base + p])
+                tz_x.push(op_x[point_base + p])
+                tz_y.push(op_y[point_base + p])
+                if op_on[point_base + p] { tz_on.push(1) } else { tz_on.push(0) }
+                tz_t.push(0)
+            }
+            for each i in 0..4 {
+                tz_ux.push(ph_x[i])
+                tz_uy.push(ph_y[i])
+            }
+            gr_push_phantoms()
+            for each c in contour_base..oc_end.length() { tz_ends.push(oc_end[c] - point_base) }
+            gr_load_program(at)
+            th_hint(true)
+            gr_take_hinted(point_base, n)
+        }
+    }
+}
+
+-- The four phantom points close the glyph zone: original = scaled, current = rounded.
+task gr_push_phantoms() -> void {
+    for each i in 0..4 {
+        tz_ox.push(ph_x[i])
+        tz_oy.push(ph_y[i])
+        tz_x.push(round26(ph_x[i]))
+        tz_y.push(round26(ph_y[i]))
+        tz_on.push(0)
+        tz_t.push(0)
+    }
+}
+
+task gr_take_hinted(base: int, n: int) -> void {
+    for each p in 0..n {
+        op_x[base + p] = tz_x[p]
+        op_y[base + p] = tz_y[p]
+        op_on[base + p] = tz_on[p] != 0
+    }
+}
+
+-- skrifa's cheap hypot for scaled component offsets.
+task gr_hypot(a: int, b: int) -> int {
+    pilot x = iabs(a)
+    pilot y = iabs(b)
+    if x > y { give back x + asr(3 * y, 3) }
+    give back y + asr(3 * x, 3)
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Outline to path (skrifa path.rs, PathStyle::FreeType), through epaint's VelloPen.
+
+-- Midpoint of two 26.6 values (wrapping_add / 2, truncating toward zero).
+task mid26(a: int, b: int) -> int {
+    pilot s = a + b
+    if s >= 0 { give back s / 2 }
+    give back 0 - ((0 - s) / 2)
+}
+
+task pe_push(k: int, cx: int, cy: int, x: int, y: int, x_offset: num) -> void {
+    pe_k.push(k)
+    pe_cx.push(cx.to_num() / 64.0 + x_offset)
+    pe_cy.push(0.0 - cy.to_num() / 64.0)
+    pe_x.push(x.to_num() / 64.0 + x_offset)
+    pe_y.push(0.0 - y.to_num() / 64.0)
+}
+
+task gr_path(x_offset: num) -> void {
+    pe_k.clear()
+    pe_x.clear()
+    pe_y.clear()
+    pe_cx.clear()
+    pe_cy.clear()
+    pilot mut start_ix = 0
+    for each c in 0..oc_end.length() {
+        pilot end_ix = oc_end[c]
+        if end_ix >= start_ix {
+            gr_contour(start_ix, end_ix, x_offset)
+        }
+        start_ix = end_ix + 1
+    }
+}
+
+task gr_contour(first: int, last: int, x_offset: num) -> void {
+    pilot mut omit_last = false
+    pilot mut sx = op_x[first]
+    pilot mut sy = op_y[first]
+    pilot mut from = first + 1
+    if not op_on[first] {
+        from = first
+        if op_on[last] {
+            omit_last = true
+            sx = op_x[last]
+            sy = op_y[last]
+        } else {
+            sx = mid26(op_x[last], op_x[first])
+            sy = mid26(op_y[last], op_y[first])
+        }
+    }
+    pe_push(PE_MOVE, 0, 0, sx, sy, x_offset)
+    pilot mut stop = last + 1
+    if omit_last { stop = last }
+    -- Pending quad control point, if any.
+    pilot mut pending = false
+    pilot mut qx = 0
+    pilot mut qy = 0
+    for each i in from..stop {
+        if pending {
+            if op_on[i] {
+                pe_push(PE_QUAD, qx, qy, op_x[i], op_y[i], x_offset)
+                pending = false
+            } else {
+                pe_push(PE_QUAD, qx, qy, mid26(qx, op_x[i]), mid26(qy, op_y[i]), x_offset)
+                qx = op_x[i]
+                qy = op_y[i]
+            }
+        } else if op_on[i] {
+            pe_push(PE_LINE, 0, 0, op_x[i], op_y[i], x_offset)
+        } else {
+            pending = true
+            qx = op_x[i]
+            qy = op_y[i]
+        }
+    }
+    if pending {
+        pe_push(PE_QUAD, qx, qy, sx, sy, x_offset)
+    }
+    pe_push(PE_CLOSE, 0, 0, 0, 0, 0.0)
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Flattening (vello_common flatten_simd::flatten, quadratic curves in f64).
+
+task ln_push(x0: num, y0: num, x1: num, y1: num) -> void {
+    ln_x0.push(f32r(x0))
+    ln_y0.push(f32r(y0))
+    ln_x1.push(f32r(x1))
+    ln_y1.push(f32r(y1))
+}
+
+-- kurbo Line::nearest(p).distance_sq.
+task nearest_sq(x0: num, y0: num, x1: num, y1: num, px: num, py: num) -> num {
+    pilot dx = x1 - x0
+    pilot dy = y1 - y0
+    pilot vx = px - x0
+    pilot vy = py - y0
+    pilot mut t = (dx * vx + dy * vy) / (dx * dx + dy * dy)
+    -- f64::max(0) / min(1): NaN becomes 0.
+    if not (t > 0.0) { t = 0.0 }
+    if t > 1.0 { t = 1.0 }
+    pilot ex = vx - t * dx
+    pilot ey = vy - t * dy
+    give back ex * ex + ey * ey
+}
+
+task api(x: num) -> num {
+    pilot d = 0.67
+    pilot d2 = d * d
+    give back x / (1.0 - d + math::sqrt(math::sqrt(d2 * d2 + 0.25 * x * x)))
+}
+
+task apii(x: num) -> num {
+    pilot b = 0.39
+    give back x * (1.0 - b + math::sqrt(b * b + 0.25 * x * x))
+}
+
+task is_finite(x: num) -> bool {
+    give back x == x and x - x == 0.0
+}
+
+-- f64::signum (-0.0 gives -1).
+task signum(x: num) -> num {
+    if x != x { give back x }
+    if x > 0.0 { give back 1.0 }
+    if x < 0.0 { give back -1.0 }
+    if 1.0 / x < 0.0 { give back -1.0 }
+    give back 1.0
+}
+
+-- Flattens the path translated by (tx, ty) into ln_*, culled against [0, w] x [0, h].
+task gr_flatten(tx: num, ty: num, w: int, h: int) -> void {
+    ln_x0.clear()
+    ln_y0.clear()
+    ln_x1.clear()
+    ln_y1.clear()
+    pilot right = w.to_num()
+    pilot bottom = h.to_num()
+    if pe_k.length() == 0 { give back }
+    pilot mut sx = pe_x[0] + tx
+    pilot mut sy = pe_y[0] + ty
+    pilot mut lx = sx
+    pilot mut ly = sy
+    -- The callback's current point.
+    pilot mut cx = sx
+    pilot mut cy = sy
+    for each e in 1..pe_k.length() {
+        pilot k = pe_k[e]
+        pilot x = pe_x[e] + tx
+        pilot y = pe_y[e] + ty
+        if k == PE_MOVE {
+            if lx != sx or ly != sy {
+                ln_push(cx, cy, sx, sy)
+            }
+            lx = x
+            ly = y
+            sx = x
+            sy = y
+            cx = x
+            cy = y
+        } else if k == PE_LINE {
+            ln_push(cx, cy, x, y)
+            cx = x
+            cy = y
+            lx = x
+            ly = y
+        } else if k == PE_QUAD {
+            pilot x1 = pe_cx[e] + tx
+            pilot y1 = pe_cy[e] + ty
+            if (lx > right and x1 > right and x > right) or (ly < 0.0 and y1 < 0.0 and y < 0.0) or (ly > bottom and y1 > bottom and y > bottom) {
+                cx = x
+                cy = y
+            } else if (lx < 0.0 and x1 < 0.0 and x < 0.0) or nearest_sq(lx, ly, x, y, x1, y1) <= 4.0 * TOL_2 {
+                ln_push(cx, cy, x, y)
+                cx = x
+                cy = y
+            } else {
+                gr_flatten_quad(lx, ly, x1, y1, x, y)
+                cx = x
+                cy = y
+            }
+            lx = x
+            ly = y
+        } else {
+            if lx != sx or ly != sy {
+                ln_push(cx, cy, sx, sy)
+                cx = sx
+                cy = sy
+                lx = sx
+                ly = sy
+            }
+        }
+    }
+    if lx != sx or ly != sy {
+        ln_push(cx, cy, sx, sy)
+    }
+}
+
+task gr_flatten_quad(x0: num, y0: num, x1: num, y1: num, x2: num, y2: num) -> void {
+    pilot d01x = x1 - x0
+    pilot d01y = y1 - y0
+    pilot d12x = x2 - x1
+    pilot d12y = y2 - y1
+    pilot ddx = d01x - d12x
+    pilot ddy = d01y - d12y
+    pilot cross = (x2 - x0) * ddy - (y2 - y0) * ddx
+    pilot rc = 1.0 / cross
+    pilot u0x = (d01x * ddx + d01y * ddy) * rc
+    pilot u2x = (d12x * ddx + d12y * ddy) * rc
+    pilot mut scale = cross / (math::sqrt(ddx * ddx + ddy * ddy) * (u2x - u0x))
+    if scale < 0.0 { scale = 0.0 - scale }
+    pilot a0 = api(u0x)
+    pilot a2 = api(u2x)
+    pilot mut val = 0.0
+    if is_finite(scale) {
+        pilot mut da = a2 - a0
+        if da < 0.0 { da = 0.0 - da }
+        pilot sqrt_scale = math::sqrt(scale)
+        if signum(u0x) == signum(u2x) {
+            val = da * sqrt_scale
+        } else {
+            pilot xmin = SQRT_TOL / sqrt_scale
+            val = SQRT_TOL * da / api(xmin)
+        }
+    }
+    pilot u0 = apii(a0)
+    pilot u2 = apii(a2)
+    pilot uscale = 1.0 / (u2 - u0)
+    pilot mut n = 1
+    pilot nv = math::ceil(0.5 / SQRT_TOL * val)
+    if nv > 1.0 { n = nv.to_int() }
+    pilot step = 1.0 / n.to_num()
+    pilot mut px = x0
+    pilot mut py = y0
+    for each i in 1..n {
+        pilot u = i.to_num() * step
+        pilot a = a0 + (a2 - a0) * u
+        pilot t = (apii(a) - u0) * uscale
+        pilot mt = 1.0 - t
+        pilot qx = x0 * (mt * mt) + (x1 * (mt * 2.0) + x2 * t) * t
+        pilot qy = y0 * (mt * mt) + (y1 * (mt * 2.0) + y2 * t) * t
+        ln_push(px, py, qx, qy)
+        px = qx
+        py = qy
+    }
+    ln_push(px, py, x2, y2)
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Area coverage.
+
+task acc_add(x: int, y: int, v: num) -> void {
+    if x < 0 or y < 0 or y >= gr_h { give back }
+    pilot mut cx = x
+    if cx > gr_w + 1 { cx = gr_w + 1 }
+    pilot i = y * (gr_w + 2) + cx
+    ac[i] = ac[i] + v
+}
+
+-- Adds one line's signed area to the accumulation rows (lines going down add).
+task acc_line(ax: num, ay: num, bx: num, by: num) -> void {
+    if ay == by { give back }
+    pilot mut dir = 1.0
+    pilot mut x0 = ax
+    pilot mut y0 = ay
+    pilot mut x1 = bx
+    pilot mut y1 = by
+    if ay > by {
+        dir = -1.0
+        x0 = bx
+        y0 = by
+        x1 = ax
+        y1 = ay
+    }
+    pilot dxdy = (x1 - x0) / (y1 - y0)
+    pilot mut x = x0
+    pilot mut ystart = math::floor(y0).to_int()
+    if y0 < 0.0 {
+        x = x - y0 * dxdy
+        ystart = 0
+    }
+    pilot mut yend = math::ceil(y1).to_int()
+    if yend > gr_h { yend = gr_h }
+    pilot mut y = ystart
+    while y < yend {
+        pilot fy = y.to_num()
+        pilot mut top = fy
+        if y0 > top { top = y0 }
+        pilot mut bot = fy + 1.0
+        if y1 < bot { bot = y1 }
+        pilot dy = bot - top
+        pilot xnext = x + dxdy * dy
+        pilot d = dy * dir
+        pilot mut lo = x
+        pilot mut hi = xnext
+        if xnext < x {
+            lo = xnext
+            hi = x
+        }
+        pilot lof = math::floor(lo)
+        pilot loi = lof.to_int()
+        pilot hic = math::ceil(hi)
+        pilot hii = hic.to_int()
+        if hii <= loi + 1 {
+            pilot xmf = 0.5 * (x + xnext) - lof
+            acc_add(loi, y, d - d * xmf)
+            acc_add(loi + 1, y, d * xmf)
+        } else {
+            pilot s = 1.0 / (hi - lo)
+            pilot x0f = lo - lof
+            pilot a0 = 0.5 * s * (1.0 - x0f) * (1.0 - x0f)
+            pilot x1f = hi - hic + 1.0
+            pilot am = 0.5 * s * x1f * x1f
+            acc_add(loi, y, d * a0)
+            if hii == loi + 2 {
+                acc_add(loi + 1, y, d * (1.0 - a0 - am))
+            } else {
+                pilot a1 = s * (1.5 - x0f)
+                acc_add(loi + 1, y, d * (a1 - a0))
+                for each xi in (loi + 2)..(hii - 1) {
+                    acc_add(xi, y, d * s)
+                }
+                pilot a2 = a1 + (hii - loi - 3).to_num() * s
+                acc_add(hii - 1, y, d * (1.0 - a2 - am))
+            }
+            acc_add(hii, y, d * am)
+        }
+        x = xnext
+        y = y + 1
+    }
+}
+
+-- ---------------------------------------------------------------------------------------
+-- The whole glyph.
+
+pilot mut bx_have = false
+pilot mut bx_x0 = 0.0
+pilot mut bx_y0 = 0.0
+pilot mut bx_x1 = 0.0
+pilot mut bx_y1 = 0.0
+
+-- Rect::union_pt in BezPath::control_box (the order of control and end points).
+task box_add(x: num, y: num) -> void {
+    if not bx_have {
+        bx_have = true
+        bx_x0 = x
+        bx_x1 = x
+        bx_y0 = y
+        bx_y1 = y
+        give back
+    }
+    if x < bx_x0 { bx_x0 = x }
+    if x > bx_x1 { bx_x1 = x }
+    if y < bx_y0 { bx_y0 = y }
+    if y > bx_y1 { bx_y1 = y }
+}
+
+-- Rasterizes glyph gid of a face with `upem` units per em at `ppem` pixels per em, shifted
+-- right by x_offset pixels (the subpixel bin), into gr_*.
+task gr_rasterize(face: int, gid: int, ppem: num, upem: int, x_offset: num) -> void {
+    gr_outline(face, gid, ppem, upem)
+    gr_fill(x_offset)
+}
+
+-- The same with the face's hinting on (epaint's default): faces without TrueType
+-- instructions are auto-hinted by skrifa, which is not ported, and come out unhinted.
+task gr_rasterize_hinted(face: int, gid: int, ppem: num, upem: int, x_offset: num) -> void {
+    if th_has_instructions(face) {
+        gr_outline_hinted(face, gid, ppem, upem)
+    } else {
+        gr_outline(face, gid, ppem, upem)
+    }
+    gr_fill(x_offset)
+}
+
+-- Fills the outline in op_* (shifted right by x_offset pixels) into gr_*.
+task gr_fill(x_offset: num) -> void {
+    gr_path(x_offset)
+    gr_cov.clear()
+    gr_w = 0
+    gr_h = 0
+    gr_x0 = 0
+    gr_y0 = 0
+    -- The control box, expanded to whole pixels.
+    bx_have = false
+    for each e in 0..pe_k.length() {
+        pilot k = pe_k[e]
+        if k == PE_QUAD { box_add(pe_cx[e], pe_cy[e]) }
+        if k != PE_CLOSE { box_add(pe_x[e], pe_y[e]) }
+    }
+    if not bx_have { give back }
+    pilot bx0 = bx_x0
+    pilot by0 = bx_y0
+    pilot bx1 = bx_x1
+    pilot by1 = bx_y1
+    pilot x0 = math::floor(bx0)
+    pilot y0 = math::floor(by0)
+    pilot w = (math::ceil(bx1) - x0).to_int()
+    pilot h = (math::ceil(by1) - y0).to_int()
+    if w <= 0 or h <= 0 { give back }
+    gr_w = w
+    gr_h = h
+    gr_x0 = x0.to_int()
+    gr_y0 = y0.to_int()
+    gr_flatten(0.0 - x0, 0.0 - y0, w, h)
+    ac.clear()
+    for each i in 0..(h * (w + 2)) { ac.push(0.0) }
+    for each l in 0..ln_x0.length() {
+        acc_line(ln_x0[l], ln_y0[l], ln_x1[l], ln_y1[l])
+    }
+    for each y in 0..h {
+        pilot mut sum = 0.0
+        pilot row = y * (w + 2)
+        for each x in 0..w {
+            sum = sum + ac[row + x]
+            pilot mut a = sum
+            if a < 0.0 { a = 0.0 - a }
+            pilot mut v = a * 255.0 + 0.5
+            if v > 255.0 { v = 255.0 }
+            gr_cov.push(math::floor(v).to_int())
+        }
+    }
+}

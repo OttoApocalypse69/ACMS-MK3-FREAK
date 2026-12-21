@@ -1,8 +1,12 @@
 -- acms::cmd_edit: the commands for the clipboard, the selection, transforms, the canvas
 -- size, tool settings and switching between open sprites (acms-app edit_commands.rs).
 --
--- The system clipboard is not ported: AppState.system_clipboard stays off, as in Rust's
--- tests, and copy and paste use the editor's own clipboard.
+-- With AppState.system_clipboard on (the window turns it on, like main.rs), copied images
+-- also go to the system clipboard as PNG, and pasting takes the image from it (clipboard.rs
+-- does this with arboard, acms::glx here). Tests keep it off, as in Rust's.
+use self::glx::{gw_clip_set_png, gw_clip_png}
+use self::png::{png_encode, png_decode}
+use self::image::{Image, img_none, img_equal, img_free}
 use self::heap::{hp_get, hp_set}
 use self::command::{PARAM_BOOL, PARAM_INT, PARAM_TEXT, ce_failed, cmd_new, cmd_param, cmd_optional_param, cmd_enabled_when, reg_register, params_has, params_int, params_bool, params_text, params_clone, params_with_bool}
 use self::geom::{Rect, rect, rect_empty}
@@ -12,7 +16,7 @@ use self::tool::{OPT_SHAPE_FILLED, OPT_FILL_CONTIGUOUS, OPT_TOLERANCE, OPT_GRADI
 use self::sprite::{MAX_SPRITE_SIZE, sprite_width, sprite_height, sprite_bounds, sprite_selection, sprite_has_selection}
 use self::editor::{ed_document, ed_options, ed_clipboard, ed_set_clipboard, ed_active_document, ed_document_count, ed_document_id_at}
 use self::document::{doc_sprite, doc_active_layer, doc_active_frame, tx_set_selection, tx_resize_canvas, tx_scale_sprite}
-use self::appstate::{AppState, DLG_SIZE, DLG_CONFIRM_DISCARD, SIZE_CANVAS, SIZE_SPRITE, SIZE_SCALE_SELECTION, dlg_open, dlg_clear, st_has_unsaved_changes, st_close_active_document, st_activate_document, anchor_offset, ao_dy, anchor_from_id}
+use self::appstate::{log_push, AppState, DLG_SIZE, DLG_CONFIRM_DISCARD, SIZE_CANVAS, SIZE_SPRITE, SIZE_SCALE_SELECTION, dlg_open, dlg_clear, st_has_unsaved_changes, st_close_active_document, st_activate_document, anchor_offset, ao_dy, anchor_from_id}
 use self::cmdkit::{EN_HAS_DOCUMENT, no_document, tx_open, tx_close}
 
 pilot A_FILE_CLOSE = 301
@@ -56,8 +60,23 @@ task copy_cmd(st: AppState) -> int {
     if d == 0 { give back no_document() }
     pilot clip = edit_copy(doc_sprite(d), doc_active_layer(d), doc_active_frame(d))
     if clip.image.px == 0 { give back ce_failed("There is nothing here to copy.") }
+    if st.system_clipboard {
+        if not gw_clip_set_png(png_encode(clip.image)) { log_push("Could not copy to the system clipboard: no X11 window owns it") }
+    }
     ed_set_clipboard(st.ed, clip)
     give back 0
+}
+
+-- clipboard.rs read_image: the image on the system clipboard (none when it holds none).
+task system_clipboard_image() -> Image {
+    pilot png = gw_clip_png()
+    if png.length() == 0 {
+        png.release()
+        give back img_none()
+    }
+    pilot img = png_decode(png)
+    png.release()
+    give back img
 }
 
 task clear_cmd(st: AppState, name: word) -> int {
@@ -72,12 +91,27 @@ task clear_cmd(st: AppState, name: word) -> int {
 task paste_cmd(st: AppState) -> int {
     pilot dd = ed_document(st.ed)
     if dd == 0 { give back no_document() }
-    pilot clip = ed_clipboard(st.ed)
+    pilot own = ed_clipboard(st.ed)
+    pilot mut clip = own
+    -- What this app copied itself still knows where it came from; anything else on the
+    -- system clipboard is newer and goes to the top-left corner.
+    pilot mut from_system = img_none()
+    if st.system_clipboard { from_system = system_clipboard_image() }
+    if from_system.px != 0 {
+        if own.image.px != 0 and img_equal(own.image, from_system) {
+            img_free(from_system)
+            from_system = img_none()
+        } else {
+            clip = Clip { image: from_system, x: 0, y: 0 }
+        }
+    }
     if clip.image.px == 0 { give back ce_failed("The clipboard holds no image.") }
     pilot layer = doc_active_layer(dd)
     pilot frame = doc_active_frame(dd)
     pilot d = tx_open(st)
-    give back tx_close(d, "Paste", edit_paste(d, layer, frame, clip))
+    pilot r = tx_close(d, "Paste", edit_paste(d, layer, frame, clip))
+    if from_system.px != 0 { img_free(from_system) }
+    give back r
 }
 
 task select_all(st: AppState) -> int {

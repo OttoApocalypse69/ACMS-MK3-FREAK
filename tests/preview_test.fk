@@ -1,0 +1,71 @@
+-- The Preview panel (preview.rs) against the Rust build: tools/rust-harness replays
+-- SCRIPT on SHOT_SCENE=doc and dumps the shapes at each checkpoint into
+-- tests/samples/screens/preview/p<N>/.
+--   p40: two frames with a dot each, the animation layout: the preview playing at 2x,
+--   p47: a frame later on the preview's own clock,
+--   p70: Tiled clicked: 3 x 3 copies, scroll bars in the panel (pixels too),
+--   p120: hovering the scale field: its tooltip.
+use std::test::{test_assert, test_assert_int}
+use self::atlas::{TF_TWO_COVERAGE, at_new}
+use self::font::{fn_forget_allocations}
+use self::editor::{ed_add_tool}
+use self::tools::{tool_custom}
+use self::shapes::{sh_count}
+use self::scripting::{script_say}
+use self::app::{app_ed, app_reg, app_flags, app_init, app_frame, app_file_new}
+use self::commands::{cmd_run0}
+use self::command::{cmd_new, reg_register}
+use self::shapecmp::{sc_compare, sc_paint, sc_bad, sc_rust_count}
+use self::inputscript::{script_load, script_queue, sc_errors, sc_run}
+
+pilot SCRIPT = "10 move 445 193; 12 press 0; 14 release 0; 20 run frame.new; 22 move 505 253; 24 press 0; 26 release 0; 30 run view.layout_animation; 60 move 1060 89; 62 press 0; 64 release 0; 80 move 1017 89"
+pilot DIR = "tests/samples/screens/preview/"
+
+pilot mut pass = 0
+
+task run_to(passes: int) -> void {
+    while pass < passes {
+        script_queue(pass)
+        for each i in 0..sc_run.length() { cmd_run0(app_reg, app_flags, sc_run[i]) }
+        app_frame(pass.to_num() / 60.0)
+        pass = pass + 1
+    }
+}
+
+task check_at(passes: int, what: word) -> void {
+    run_to(passes)
+    sc_compare(DIR + "p{passes}/")
+    test_assert_int(what + ": shape count", sh_count(), sc_rust_count)
+    test_assert(what + ": every shape matches Rust", sc_bad == 0)
+}
+
+task check_px(passes: int) -> void {
+    pilot same = sc_paint(DIR + "p{passes}/soft8.png")
+    say "p{passes} pixels like Rust: {same} of 1024000"
+    test_assert("p{passes}: at least 99.9% of the Rust frame", same * 1000 >= 1280 * 800 * 999)
+}
+
+task main() {
+    at_new(2048, 32, TF_TWO_COVERAGE)
+    fn_forget_allocations()
+    app_init()
+    ed_add_tool(app_ed, tool_custom("spray", "Spray", true))
+    -- The commands the harness app's scripts register (scripts/*.lua), so that the list
+    -- is the same; they run nothing here.
+    reg_register(app_reg, cmd_new("example.outline", "Outline", 0))
+    reg_register(app_reg, cmd_new("example.palette_swap", "Palette Swap…", 0))
+    reg_register(app_reg, cmd_new("example.mirror_sprite", "Mirror Sprite", 0))
+    reg_register(app_reg, cmd_new("example.export_tags", "Export Every Tag as a GIF…", 0))
+    reg_register(app_reg, cmd_new("tool.spray", "Tool: Spray", 0))
+    -- The harness app's scripts have said something in the script console by now, so
+    -- Clear Script Console is enabled there.
+    script_say(0, "loaded scripts")
+    app_file_new(64, 64)
+    script_load(SCRIPT)
+    test_assert_int("script reads", sc_errors, 0)
+    check_at(40, "preview playing")
+    check_at(47, "the next frame")
+    check_at(70, "tiled")
+    check_px(70)
+    check_at(120, "scale tooltip")
+}

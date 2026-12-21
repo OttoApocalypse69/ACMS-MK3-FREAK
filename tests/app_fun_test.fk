@@ -1,0 +1,85 @@
+-- app.rs tests, the hidden game: the Konami code opens it, nothing lists it, and a small
+-- open sprite is the bird. Driven through acms::appharness.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::input::{KEY_SPACE, KEY_E, KEY_P, KEY_B, KEY_ENTER, KEY_ESCAPE, MOD_SHIFT}
+use self::image::{img_get}
+use self::sprite::{sprite_clone, sprite_equal, sprite_free}
+use self::editor::{ed_active_tool, ed_document}
+use self::document::{doc_sprite}
+use self::command::{reg_get, cmd_is_hidden}
+use self::app::{app_reg, app_ed, app_flags}
+use self::flappy::{PH_READY, PH_PLAYING, fp_open, fp_phase, fp_best, fp_has_bird, fp_bird, flappy_best, konami_keys}
+use self::appharness::{ah_new, ah_with_sprite, ah_frame, ah_press, ah_type_text, ah_drag_pixels, ah_history}
+
+pilot CTRL = 10
+
+task konami() -> void {
+    pilot code = konami_keys()
+    for each i in 0..code.length() { ah_press(0, code[i]) }
+}
+
+task the_konami_code_opens_the_hidden_game() -> void {
+    ah_new()
+    konami()
+    test_assert("the game opened", fp_open)
+    test_assert("ready", fp_phase == PH_READY)
+    -- With no sprite open, the built-in bird flies.
+    test_assert("the built-in bird", not fp_has_bird)
+
+    -- Space starts it; while it is open, keys belong to the game, not to shortcuts.
+    ah_press(0, KEY_SPACE)
+    test_assert("playing", fp_open and fp_phase == PH_PLAYING)
+    ah_press(0, KEY_E)
+    test_assert_word("E is not the eraser now", ed_active_tool(app_ed), "pencil")
+    ah_press(CTRL + MOD_SHIFT, KEY_P)
+    test_assert("no palette", not app_flags.palette_open)
+
+    -- Escape closes it; the best score is kept for next time.
+    fp_best = 7
+    ah_press(0, KEY_ESCAPE)
+    test_assert("closed", not fp_open)
+    test_assert_int("best kept", flappy_best, 7)
+    konami()
+    test_assert_int("best shown again", fp_best, 7)
+}
+
+task the_hidden_game_is_not_listed_anywhere() -> void {
+    ah_new()
+    test_assert("hidden", cmd_is_hidden(reg_get(app_reg, "fun.flappy")))
+    -- The palette does not find it.
+    ah_press(CTRL + MOD_SHIFT, KEY_P)
+    ah_type_text("flappy")
+    ah_press(0, KEY_ENTER)
+    test_assert("not opened from the palette", not fp_open)
+    -- A near miss of the code does nothing.
+    ah_press(0, KEY_ESCAPE)
+    pilot code = konami_keys()
+    for each i in 0..9 { ah_press(0, code[i]) }
+    ah_press(0, KEY_B)
+    test_assert("a near miss", not fp_open)
+}
+
+task a_small_open_sprite_is_the_bird() -> void {
+    ah_with_sprite()
+    ah_drag_pixels(0, [2, 8], [2, 8])
+    konami()
+    test_assert("the sprite is the bird", fp_open and fp_has_bird)
+    test_assert_int("bird width", fp_bird.w, 16)
+    test_assert_int("bird height", fp_bird.h, 16)
+    test_assert("drawn on", img_get(fp_bird, 5, 5) != 0)
+    -- The game draws for a while without trouble, and drawing it changed nothing.
+    pilot before = sprite_clone(doc_sprite(ed_document(app_ed)))
+    for each i in 0..30 { ah_frame() }
+    ah_press(0, KEY_SPACE)
+    for each i in 0..30 { ah_frame() }
+    test_assert("the sprite is as it was", sprite_equal(doc_sprite(ed_document(app_ed)), before))
+    sprite_free(before)
+    test_assert_word("history", ah_history(), "Pencil")
+}
+
+task main() {
+    the_konami_code_opens_the_hidden_game()
+    the_hidden_game_is_not_listed_anywhere()
+    a_small_open_sprite_is_the_bird()
+    say "3 app.rs hidden game tests pass"
+}

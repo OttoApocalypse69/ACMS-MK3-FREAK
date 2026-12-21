@@ -1,0 +1,151 @@
+-- flappy.rs tests: the game's arithmetic and the Konami code.
+use std::test::{test_assert, test_assert_int}
+use self::fmath::{fadd, fsub, fmin}
+use self::image::{img_none}
+use self::input::{KEY_ARROW_UP, KEY_A, KEY_X}
+use self::flappy::{PH_READY, PH_PLAYING, PH_OVER, FP_HEIGHT, FP_GROUND, FP_GAP, FP_PIPE_WIDTH, FP_BIRD_X, FP_BIRD_SIZE, fp_new, fp_flap, fp_advance, fp_step_seconds, fp_bird_box, fp_phase, fp_y, fp_velocity, fp_score, fp_best, fp_pipe_x, fp_pipe_gap, fp_pipe_passed, konami_keys, konami_press, konami_reset}
+
+task run(seconds: num) -> void {
+    pilot mut left = seconds
+    while left > 0.0 {
+        fp_advance(fmin(left, 0.1))
+        left = fsub(left, 0.1)
+    }
+}
+
+task the_bird_waits_then_flies_falls_and_lands() -> void {
+    fp_new(7, false, img_none())
+    pilot start = fp_y
+    run(2.0)
+    -- Nothing happens before the first flap.
+    test_assert("still ready", fp_phase == PH_READY and fp_y == start)
+
+    fp_flap()
+    test_assert("playing", fp_phase == PH_PLAYING)
+    run(0.1)
+    test_assert("a flap lifts the bird", fp_y < start)
+    run(3.0)
+    -- Without flapping it falls onto the ground, and the game is over.
+    test_assert("over", fp_phase == PH_OVER)
+    test_assert("on the ground", fp_bird_box().y1 >= fsub(fsub(FP_HEIGHT, FP_GROUND), 6.0))
+
+    -- A press starts again, keeping the best score.
+    fp_best = 5
+    fp_flap()
+    test_assert("ready again", fp_phase == PH_READY)
+    test_assert_int("score", fp_score, 0)
+    test_assert_int("best", fp_best, 5)
+    test_assert_int("no pipes", fp_pipe_x.length(), 0)
+}
+
+task the_ceiling_stops_the_bird_without_ending_the_game() -> void {
+    fp_new(7, false, img_none())
+    fp_flap()
+    for each i in 0..40 {
+        fp_flap()
+        run(0.05)
+    }
+    -- Pressed against the ceiling, give or take the last flap's drift.
+    test_assert("at the ceiling: {fp_y}", fp_y < 2.0)
+    test_assert("not over", fp_phase != PH_OVER)
+}
+
+-- Plays well: flaps when the falling bird nears the bottom of the next opening.
+task autopilot(seconds: num) -> void {
+    pilot mut left = seconds
+    pilot step = fp_step_seconds()
+    while left > 0.0 and fp_phase == PH_PLAYING {
+        pilot mut floor = FP_HEIGHT / 2.0
+        pilot mut found = false
+        for each i in 0..fp_pipe_x.length() {
+            if not found and fadd(fp_pipe_x[i], FP_PIPE_WIDTH) > FP_BIRD_X {
+                floor = fadd(fp_pipe_gap[i], FP_GAP)
+                found = true
+            }
+        }
+        if fadd(fp_y, FP_BIRD_SIZE) > fsub(floor, 8.0) and fp_velocity > 0.0 { fp_flap() }
+        fp_advance(step)
+        left = fsub(left, step)
+    }
+}
+
+task passing_pipes_scores() -> void {
+    fp_new(12345, false, img_none())
+    fp_flap()
+    autopilot(30.0)
+    test_assert("the autopilot crashed with {fp_score}", fp_phase == PH_PLAYING)
+    test_assert("only {fp_score} points", fp_score >= 15)
+    test_assert("old pipes dropped", fp_pipe_x.length() <= 4)
+    for each i in 0..fp_pipe_gap.length() { test_assert("gap at least 20", fp_pipe_gap[i] >= 20.0) }
+}
+
+task hitting_a_pipe_ends_the_game_and_keeps_the_best() -> void {
+    fp_new(3, false, img_none())
+    fp_flap()
+    fp_pipe_x.clear()
+    fp_pipe_gap.clear()
+    fp_pipe_passed.clear()
+    fp_pipe_x.push(fadd(FP_BIRD_X, 20.0))
+    fp_pipe_gap.push(0.0)
+    fp_pipe_passed.push(false)
+    -- The opening is at the top, the bird in the middle: it flies into the pipe.
+    fp_y = 120.0
+    fp_score = 3
+    pilot mut steps = 0
+    while fp_phase == PH_PLAYING and steps < 1000 {
+        fp_velocity = 0.0
+        fp_advance(fp_step_seconds())
+        steps = steps + 1
+    }
+    test_assert("over", fp_phase == PH_OVER)
+    test_assert_int("best kept", fp_best, 3)
+}
+
+task gaps_of(seed: int) -> word {
+    fp_new(seed, false, img_none())
+    fp_flap()
+    autopilot(10.0)
+    pilot mut out = ""
+    for each i in 0..fp_pipe_gap.length() { out = out + " {fp_pipe_gap[i]}" }
+    give back out
+}
+
+task the_same_seed_plays_the_same_game() -> void {
+    test_assert("same seed, same pipes", gaps_of(99) == gaps_of(99))
+    test_assert("another seed, other pipes", gaps_of(99) != gaps_of(100))
+    -- A long pause is not a long fall.
+    fp_new(1, false, img_none())
+    fp_flap()
+    fp_advance(60.0)
+    test_assert("still playing", fp_phase == PH_PLAYING)
+}
+
+task the_konami_code_is_recognised() -> void {
+    konami_reset()
+    pilot code = konami_keys()
+    for each i in 0..9 { test_assert("not yet at {i}", not konami_press(code[i])) }
+    test_assert("A ends it", konami_press(KEY_A))
+    -- A mistake starts over; an extra up at the start does not spoil it.
+    test_assert("up alone", not konami_press(KEY_ARROW_UP))
+    test_assert("X", not konami_press(KEY_X))
+    konami_reset()
+    konami_press(KEY_ARROW_UP)
+    pilot mut count = 0
+    pilot mut last = false
+    for each i in 0..code.length() {
+        last = konami_press(code[i])
+        if last { count = count + 1 }
+    }
+    test_assert_int("once", count, 1)
+    test_assert("on the last key", last)
+}
+
+task main() {
+    the_bird_waits_then_flies_falls_and_lands()
+    the_ceiling_stops_the_bird_without_ending_the_game()
+    passing_pipes_scores()
+    hitting_a_pipe_ends_the_game_and_keeps_the_best()
+    the_same_seed_plays_the_same_game()
+    the_konami_code_is_recognised()
+    say "6 flappy.rs tests pass"
+}

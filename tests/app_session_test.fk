@@ -1,0 +1,68 @@
+-- app.rs tests, the session batch: a normal close saves the session and clears the recovery
+-- folder; a crash is noticed at the next start. Driven through acms::appharness.
+use std::test::{test_assert, test_assert_int}
+use self::testkit::{testkit_temp_path}
+use self::appstate::{DLG_NONE, DLG_RECOVER, st_has_unsaved_changes}
+use self::recovery::{recovery_autosave}
+use self::dock::{dock_find_tab}
+use self::layouts::{P_TIMELINE}
+use self::app::{app_flags, app_exit, app_file_new}
+use self::appharness::{ah_new_with_files, ah_frame, ah_command, ah_drag_pixels, ah_pixel}
+
+task temp_dir(name: word) -> word {
+    pilot dir = testkit_temp_path(name)
+    fs::result_release(fs::mkdir_checked(dir))
+    give back dir
+}
+
+-- Everything in the recovery folder: copies, notes and locks.
+task kept(dir: word) -> int {
+    pilot t = fs::list_dir_checked(dir + "/recovery")
+    pilot mut n = 0
+    if fs::result_ok(t) { n = fs::result_count(t) }
+    fs::result_release(t)
+    give back n
+}
+
+task closing_normally_saves_the_session_and_clears_the_recovery_folder() -> void {
+    pilot dir = temp_dir("app-exit")
+    ah_new_with_files(dir)
+    app_file_new(16, 16)
+    ah_frame()
+    ah_frame()
+    ah_drag_pixels(0, [1, 4], [3, 3])
+    ah_command("view.layout_drawing")
+    recovery_autosave(app_flags, true)
+    -- The copy, its note, and the lock that says the app is running.
+    test_assert_int("kept while running", kept(dir), 3)
+
+    app_exit()
+    test_assert_int("nothing kept after", kept(dir), 0)
+    ah_new_with_files(dir)
+    test_assert("no dialog next time", app_flags.dlg_kind == DLG_NONE)
+    test_assert("the drawing layout came back", dock_find_tab(P_TIMELINE) < 0)
+}
+
+task a_crash_is_noticed_at_the_next_start() -> void {
+    pilot dir = temp_dir("app-crash")
+    ah_new_with_files(dir)
+    app_file_new(16, 16)
+    ah_frame()
+    ah_frame()
+    ah_drag_pixels(0, [1, 4], [3, 3])
+    recovery_autosave(app_flags, true)
+    -- The app goes away without closing: the next one starts over it.
+    ah_new_with_files(dir)
+    test_assert("asked to recover", app_flags.dlg_kind == DLG_RECOVER)
+    ah_frame()
+    ah_command("file.recover")
+    ah_frame()
+    test_assert("the drawing is back", ah_pixel(2, 3) != 0)
+    test_assert("and unsaved", st_has_unsaved_changes(app_flags))
+}
+
+task main() {
+    closing_normally_saves_the_session_and_clears_the_recovery_folder()
+    a_crash_is_noticed_at_the_next_start()
+    say "2 app.rs session tests pass"
+}
