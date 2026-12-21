@@ -1,0 +1,379 @@
+-- freakscript::lex: FreakScript source to tokens.
+--
+-- Tokens live in parallel columns (kind, text, int, num, line, newline
+-- before), so a script costs a few ints per token. Interpolated words are
+-- split while lexing: "a{b}c" becomes SHEAD("a") <tokens of b> STAIL("c"),
+-- with SMID between two interpolations. Tokens are appended, so a module
+-- loaded later lexes onto the end of the same columns.
+
+fixed pilot TK_EOF = 0
+fixed pilot TK_INT = 1
+fixed pilot TK_NUM = 2
+fixed pilot TK_STR = 3
+fixed pilot TK_NAME = 4
+fixed pilot TK_PUNCT = 5
+fixed pilot TK_SHEAD = 6
+fixed pilot TK_SMID = 7
+fixed pilot TK_STAIL = 8
+fixed pilot TK_ANNOT = 9
+
+pilot mut tk_kind: List<int> = []
+pilot mut tk_text: List<word> = []
+pilot mut tk_int: List<int> = []
+pilot mut tk_num: List<num> = []
+pilot mut tk_line: List<int> = []
+pilot mut tk_nl: List<int> = []
+
+-- source bytes and the lexer's state
+pilot mut lx_src: List<int> = []
+pilot mut lx_pos = 0
+pilot mut lx_line = 1
+pilot mut lx_nl = 0
+pilot mut lx_err: word = ""
+pilot mut lx_err_line = 0
+-- open interpolations: the brace depth at which each one resumes its word
+pilot mut lx_interp: List<int> = []
+pilot mut lx_depth = 0
+
+task lex_count() -> int { give back tk_kind.length() }
+task lex_kind(i: int) -> int { give back tk_kind[i] }
+task lex_text(i: int) -> word { give back tk_text[i] }
+task lex_int(i: int) -> int { give back tk_int[i] }
+task lex_num(i: int) -> num { give back tk_num[i] }
+task lex_line(i: int) -> int { give back tk_line[i] }
+task lex_nl(i: int) -> bool { give back tk_nl[i] == 1 }
+task lex_error() -> word { give back lx_err }
+task lex_error_line() -> int { give back lx_err_line }
+
+task lex_reset() -> void {
+    tk_kind.clear()
+    tk_text.clear()
+    tk_int.clear()
+    tk_num.clear()
+    tk_line.clear()
+    tk_nl.clear()
+}
+
+task lx_push(kind: int, text: word, iv: int, nv: num) -> void {
+    tk_kind.push(kind)
+    tk_text.push(text)
+    tk_int.push(iv)
+    tk_num.push(nv)
+    tk_line.push(lx_line)
+    tk_nl.push(lx_nl)
+    lx_nl = 0
+}
+
+task lx_fail(why: word) -> void {
+    if lx_err == "" {
+        lx_err = why
+        lx_err_line = lx_line
+    }
+}
+
+task lx_at(i: int) -> int {
+    if i < 0 or i >= lx_src.length() { give back 0 - 1 }
+    give back lx_src[i]
+}
+
+task lx_ident_start(b: int) -> bool {
+    give back (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or b == 95 or b >= 128
+}
+
+task lx_ident_part(b: int) -> bool {
+    give back lx_ident_start(b) or (b >= 48 and b <= 57)
+}
+
+task lx_digit(b: int) -> bool { give back b >= 48 and b <= 57 }
+
+task lx_hex(b: int) -> int {
+    if b >= 48 and b <= 57 { give back b - 48 }
+    if b >= 97 and b <= 102 { give back b - 87 }
+    if b >= 65 and b <= 70 { give back b - 55 }
+    give back 0 - 1
+}
+
+task lx_slice(a: int, b: int) -> word {
+    pilot mut buf = ByteBuffer::with_capacity(b - a + 1)
+    for each i in a..b { buf.write_byte(lx_src[i]) }
+    pilot w = buf.to_word()
+    buf.release()
+    give back w
+}
+
+task lx_utf8(buf: ByteBuffer, cp: int) -> void {
+    if cp < 128 {
+        buf.write_byte(cp)
+    } else if cp < 2048 {
+        buf.write_byte(192 + cp / 64)
+        buf.write_byte(128 + cp % 64)
+    } else if cp < 65536 {
+        buf.write_byte(224 + cp / 4096)
+        buf.write_byte(128 + (cp / 64) % 64)
+        buf.write_byte(128 + cp % 64)
+    } else {
+        buf.write_byte(240 + cp / 262144)
+        buf.write_byte(128 + (cp / 4096) % 64)
+        buf.write_byte(128 + (cp / 64) % 64)
+        buf.write_byte(128 + cp % 64)
+    }
+}
+
+-- Scans word text from lx_pos up to the closing quote or an interpolation
+-- brace. Leaves lx_pos after the quote (returns 1) or after the brace
+-- (returns 2); 0 on an unterminated word.
+pilot mut lx_word_text: word = ""
+task lx_word_part() -> int {
+    pilot mut buf = ByteBuffer::with_capacity(32)
+    pilot n = lx_src.length()
+    pilot mut ending = 0
+    repeat while lx_pos < n and ending == 0 {
+        pilot c = lx_src[lx_pos]
+        if c == 34 {
+            lx_pos += 1
+            ending = 1
+        } else if c == 123 {
+            lx_pos += 1
+            ending = 2
+        } else if c == 92 {
+            pilot e = lx_at(lx_pos + 1)
+            lx_pos += 2
+            if e == 110 { buf.write_byte(10) }
+            else if e == 116 { buf.write_byte(9) }
+            else if e == 114 { buf.write_byte(13) }
+            else if e == 48 { buf.write_byte(0) }
+            else if e == 92 { buf.write_byte(92) }
+            else if e == 34 { buf.write_byte(34) }
+            else if e == 39 { buf.write_byte(39) }
+            else if e == 123 { buf.write_byte(123) }
+            else if e == 125 { buf.write_byte(125) }
+            else if e == 117 and lx_at(lx_pos) == 123 {
+                lx_pos += 1
+                pilot mut cp = 0
+                repeat while lx_pos < n and lx_hex(lx_src[lx_pos]) >= 0 {
+                    cp = cp * 16 + lx_hex(lx_src[lx_pos])
+                    lx_pos += 1
+                }
+                if lx_at(lx_pos) == 125 { lx_pos += 1 } else { lx_fail("a \\u\{...\} escape needs its closing brace") }
+                lx_utf8(buf, cp)
+            } else {
+                lx_fail("unknown escape in a word")
+            }
+        } else {
+            if c == 10 { lx_line += 1 }
+            buf.write_byte(c)
+            lx_pos += 1
+        }
+    }
+    lx_word_text = buf.to_word()
+    buf.release()
+    give back ending
+}
+
+task lx_punct3(a: int, b: int, c: int) -> word {
+    if a == 46 and b == 46 and c == 61 { give back "..=" }
+    if a == 46 and b == 46 and c == 46 { give back "..." }
+    give back ""
+}
+
+task lx_punct2(a: int, b: int) -> word {
+    if b == 61 {
+        if a == 61 { give back "==" }
+        if a == 33 { give back "!=" }
+        if a == 60 { give back "<=" }
+        if a == 62 { give back ">=" }
+        if a == 43 { give back "+=" }
+        if a == 45 { give back "-=" }
+        if a == 42 { give back "*=" }
+        if a == 47 { give back "/=" }
+        if a == 37 { give back "%=" }
+    }
+    if a == 45 and b == 62 { give back "->" }
+    if a == 61 and b == 62 { give back "=>" }
+    if a == 124 and b == 62 { give back "|>" }
+    if a == 124 and b == 124 { give back "||" }
+    if a == 58 and b == 58 { give back "::" }
+    if a == 46 and b == 46 { give back ".." }
+    if a == 42 and b == 42 { give back "**" }
+    if a == 60 and b == 60 { give back "<<" }
+    if a == 62 and b == 62 { give back ">>" }
+    give back ""
+}
+
+task lx_punct1(a: int) -> bool {
+    -- ( ) [ ] { } , : ; . + - * / % < > = | & ^ ~ ? !
+    give back a == 40 or a == 41 or a == 91 or a == 93 or a == 123 or a == 125 or a == 44 or a == 58 or a == 59 or a == 46 or a == 43 or a == 45 or a == 42 or a == 47 or a == 37 or a == 60 or a == 62 or a == 61 or a == 124 or a == 38 or a == 94 or a == 126 or a == 63 or a == 33
+}
+
+task lx_number() -> void {
+    pilot n = lx_src.length()
+    pilot start = lx_pos
+    pilot c0 = lx_src[lx_pos]
+    pilot c1 = lx_at(lx_pos + 1)
+    if c0 == 48 and (c1 == 120 or c1 == 98 or c1 == 111) {
+        pilot mut base = 8
+        if c1 == 120 { base = 16 }
+        if c1 == 98 { base = 2 }
+        lx_pos += 2
+        pilot mut v = 0
+        pilot mut any = false
+        pilot mut over = false
+        repeat while lx_pos < n and (lx_hex(lx_src[lx_pos]) >= 0 or lx_src[lx_pos] == 95) {
+            pilot d = lx_hex(lx_src[lx_pos])
+            if d >= 0 {
+                if d >= base { lx_fail("digit out of range for this base") }
+                if v > (9223372036854775807 - d) / base { over = true } else { v = v * base + d }
+                any = true
+            }
+            lx_pos += 1
+        }
+        if not any { lx_fail("a number prefix needs digits") }
+        if over { lx_fail("this integer is too big for int") }
+        lx_push(TK_INT, lx_slice(start, lx_pos), v, 0.0)
+        give back
+    }
+    pilot mut is_num = false
+    repeat while lx_pos < n and (lx_digit(lx_src[lx_pos]) or lx_src[lx_pos] == 95) { lx_pos += 1 }
+    if lx_at(lx_pos) == 46 and lx_digit(lx_at(lx_pos + 1)) {
+        is_num = true
+        lx_pos += 1
+        repeat while lx_pos < n and (lx_digit(lx_src[lx_pos]) or lx_src[lx_pos] == 95) { lx_pos += 1 }
+    }
+    pilot e = lx_at(lx_pos)
+    if e == 101 or e == 69 {
+        pilot s = lx_at(lx_pos + 1)
+        if lx_digit(s) or ((s == 43 or s == 45) and lx_digit(lx_at(lx_pos + 2))) {
+            is_num = true
+            lx_pos += 2
+            repeat while lx_pos < n and lx_digit(lx_src[lx_pos]) { lx_pos += 1 }
+        }
+    }
+    -- digits without the underscores
+    pilot mut buf = ByteBuffer::with_capacity(lx_pos - start + 1)
+    for each i in start..lx_pos {
+        if lx_src[i] != 95 { buf.write_byte(lx_src[i]) }
+    }
+    pilot text = buf.to_word()
+    buf.release()
+    if is_num {
+        lx_push(TK_NUM, text, 0, text.parse_num())
+    } else {
+        -- overflow check by digit count and comparison
+        pilot mut v = 0
+        pilot mut over = false
+        for each i in 0..text.byte_length() {
+            pilot d = text.byte_at(i) - 48
+            if v > (9223372036854775807 - d) / 10 { over = true } else { v = v * 10 + d }
+        }
+        if over { lx_fail("this integer is too big for int; write it as a num") }
+        lx_push(TK_INT, text, v, 0.0)
+    }
+}
+
+-- Lexes source onto the end of the token columns. Returns the index of the
+-- first new token, or -1 on a lex error (lex_error() says why).
+task lex_source(source: word) -> int {
+    pilot first = tk_kind.length()
+    lx_src.clear()
+    pilot sn = source.byte_length()
+    for each i in 0..sn { lx_src.push(source.byte_at(i)) }
+    lx_pos = 0
+    lx_line = 1
+    lx_nl = 1
+    lx_err = ""
+    lx_err_line = 0
+    lx_interp.clear()
+    lx_depth = 0
+    pilot n = lx_src.length()
+    -- shebang
+    if n > 1 and lx_src[0] == 35 and lx_src[1] == 33 {
+        repeat while lx_pos < n and lx_src[lx_pos] != 10 { lx_pos += 1 }
+    }
+    repeat while lx_pos < n and lx_err == "" {
+        pilot c = lx_src[lx_pos]
+        if c == 10 {
+            lx_line += 1
+            lx_nl = 1
+            lx_pos += 1
+        } else if c == 32 or c == 9 or c == 13 {
+            lx_pos += 1
+        } else if c == 45 and lx_at(lx_pos + 1) == 45 {
+            repeat while lx_pos < n and lx_src[lx_pos] != 10 { lx_pos += 1 }
+        } else if lx_digit(c) {
+            lx_number()
+        } else if lx_ident_start(c) {
+            pilot start = lx_pos
+            repeat while lx_pos < n and lx_ident_part(lx_src[lx_pos]) { lx_pos += 1 }
+            lx_push(TK_NAME, lx_slice(start, lx_pos), 0, 0.0)
+        } else if c == 64 and lx_ident_start(lx_at(lx_pos + 1)) {
+            pilot start = lx_pos + 1
+            lx_pos += 1
+            repeat while lx_pos < n and lx_ident_part(lx_src[lx_pos]) { lx_pos += 1 }
+            lx_push(TK_ANNOT, lx_slice(start, lx_pos), 0, 0.0)
+            -- skip an annotation argument list
+            if lx_at(lx_pos) == 40 {
+                pilot mut d = 0
+                pilot mut go = true
+                repeat while lx_pos < n and go {
+                    pilot b = lx_src[lx_pos]
+                    if b == 40 { d += 1 }
+                    if b == 41 {
+                        d -= 1
+                        if d == 0 { go = false }
+                    }
+                    if b == 10 { lx_line += 1 }
+                    lx_pos += 1
+                }
+            }
+        } else if c == 34 {
+            pilot line0 = lx_line
+            lx_pos += 1
+            pilot end = lx_word_part()
+            if end == 0 {
+                lx_line = line0
+                lx_fail("this word never ends: a closing quote is missing")
+            } else if end == 1 {
+                lx_push(TK_STR, lx_word_text, 0, 0.0)
+            } else {
+                lx_push(TK_SHEAD, lx_word_text, 0, 0.0)
+                lx_interp.push(lx_depth)
+                lx_depth = 0
+            }
+        } else if c == 125 and lx_interp.length() > 0 and lx_depth == 0 {
+            lx_pos += 1
+            pilot end = lx_word_part()
+            if end == 0 {
+                lx_fail("this word never ends: a closing quote is missing")
+            } else if end == 1 {
+                lx_depth = lx_interp.pop()
+                lx_push(TK_STAIL, lx_word_text, 0, 0.0)
+            } else {
+                lx_push(TK_SMID, lx_word_text, 0, 0.0)
+            }
+        } else {
+            pilot p3 = lx_punct3(c, lx_at(lx_pos + 1), lx_at(lx_pos + 2))
+            if p3 != "" {
+                lx_push(TK_PUNCT, p3, 0, 0.0)
+                lx_pos += 3
+            } else {
+                pilot p2 = lx_punct2(c, lx_at(lx_pos + 1))
+                if p2 != "" {
+                    lx_push(TK_PUNCT, p2, 0, 0.0)
+                    lx_pos += 2
+                } else if lx_punct1(c) {
+                    if c == 123 { lx_depth += 1 }
+                    if c == 125 { lx_depth -= 1 }
+                    lx_push(TK_PUNCT, lx_slice(lx_pos, lx_pos + 1), 0, 0.0)
+                    lx_pos += 1
+                } else {
+                    lx_fail("unexpected character '{lx_slice(lx_pos, lx_pos + 1)}'")
+                }
+            }
+        }
+    }
+    if lx_err == "" and lx_interp.length() > 0 { lx_fail("an interpolation inside a word was never closed") }
+    lx_nl = 1
+    lx_push(TK_EOF, "", 0, 0.0)
+    if lx_err != "" { give back 0 - 1 }
+    give back first
+}

@@ -1,0 +1,18 @@
+use std::test::{test_assert}
+use self::core::{fks_reset, fks_host_task, fks_load, fks_run, fks_resume, fks_host_name, fks_arg_int, fks_return_int, fks_error, fks_capture_output, fks_output}
+
+task main() {
+    fks_reset()
+    fks_capture_output(true)
+    fks_host_task("acms", "twice", 1)
+    test_assert("loads", fks_load("smoke.fks", "pilot x = acms::twice(21)\nsay \"x = \{x\}\"\n"))
+    pilot mut st = fks_run()
+    repeat while st == 1 {
+        if fks_host_name() == "acms::twice" { fks_return_int(fks_arg_int(0) * 2) }
+        st = fks_resume()
+    }
+    say fks_error()
+    say fks_output()
+    test_assert("ran", st == 0)
+    test_assert("said", fks_output() == "x = 42\n")
+}

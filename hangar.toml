@@ -7,6 +7,9 @@ readme = "README.md"
 license_file = "LICENSE-MIT"
 
 [modules]
+# FreakScript (github.com/FREAK-lang-dev/freakscript), vendored: see src/fks/README.md.
+lex = "src/fks/lex.fk"
+core = "src/fks/core.fk"
 heap = "src/core/heap.fk"
 color = "src/core/color.fk"
 geom = "src/core/geom.fk"
@@ -182,3 +185,4 @@ app_fun = "tests/app_fun_test.fk"
 app_scale = "tests/app_scale_test.fk"
 layers_panel = "tests/layers_panel_test.fk"
 uri = "tests/uri_test.fk"
+fks_smoke = "tests/fks_smoke_test.fk"
