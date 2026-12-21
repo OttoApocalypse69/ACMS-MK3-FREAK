@@ -415,6 +415,13 @@ pilot mut vm_error: word = ""
 pilot mut vm_error_line = 0
 pilot mut vm_error_file: word = ""
 pilot mut steps_left = 0
+-- The host's time limit per run (0 = none), when the run going on is stopped, and the
+-- steps since the clock was last looked at.
+pilot mut time_limit_ms = 0
+-- What a run that went past the time limit is cursed with.
+pilot OUT_OF_TIME = "Out of time: the script ran past the host's time limit."
+pilot mut deadline_ms = 0
+pilot mut clock_tick = 0
 pilot mut budget_steps = 0
 pilot mut budget_depth = 10000
 pilot mut budget_cells = 0
@@ -427,11 +434,26 @@ pilot mut cd_file: List<int> = []
 -- file names of loaded scripts (by index)
 pilot mut sf_name: List<word> = []
 
+task library_code(at: int) -> bool {
+    if at < 0 or at >= cd_file.length() { give back false }
+    pilot f = cd_file[at]
+    if f < 0 or f >= sf_name.length() { give back false }
+    give back sf_name[f].starts_with("<")
+}
+
 task curse(msg: word) -> void {
     if vm_status == FKS_CURSED { give back }
     vm_status = FKS_CURSED
     vm_error = msg
     pilot mut at = pc - 1
+    if at < 0 { at = 0 }
+    -- A curse raised in a library unit (a file named "<...>": the prelude, or a host's own
+    -- script half) is named after the line that called into it.
+    pilot mut k = fp
+    repeat while k >= 0 and library_code(at) {
+        at = fr_pc[k] - 1
+        k -= 1
+    }
     if at < 0 { at = 0 }
     if at < cd_line.length() {
         vm_error_line = cd_line[at]
@@ -4854,6 +4876,16 @@ task vm_loop() -> int {
                 break
             }
         }
+        if deadline_ms > 0 {
+            clock_tick += 1
+            if clock_tick >= 4096 {
+                clock_tick = 0
+                if time::now_ms() > deadline_ms {
+                    curse(OUT_OF_TIME)
+                    break
+                }
+            }
+        }
         pilot op = cd[pc]
         pc += 1
         when op {
@@ -7812,6 +7844,8 @@ task fks_reset_state() -> void {
     budget_steps = 0
     budget_depth = 10000
     budget_cells = 0
+    time_limit_ms = 0
+    deadline_ms = 0
     cd.clear()
     cd_line.clear()
     cd_file.clear()
@@ -7951,6 +7985,34 @@ task fks_set_budget(steps: int, memory_cells: int, depth: int) -> void {
     if depth > 0 { budget_depth = depth } else { budget_depth = 10000 }
 }
 
+task start_clock() -> void {
+    clock_tick = 0
+    if time_limit_ms > 0 { deadline_ms = time::now_ms() + time_limit_ms } else { deadline_ms = 0 }
+}
+
+-- how long one run (fks_run or fks_call, with its host calls) may take, in milliseconds;
+-- 0 = no limit. Going past it is a curse.
+task fks_set_time_limit(ms: int) -> void {
+    ensure_ready()
+    time_limit_ms = ms
+}
+
+-- starts the time of the run going on again, as after the user answered a dialog
+task fks_restart_clock() -> void { start_clock() }
+
+-- gives the run going on more time, as for time the host spent waiting on the user
+task fks_add_time(ms: int) -> void {
+    if deadline_ms > 0 { deadline_ms += ms }
+}
+
+-- whether the run going on is past its time (hosts look at host calls)
+task fks_out_of_time() -> bool {
+    give back deadline_ms > 0 and time::now_ms() > deadline_ms
+}
+
+-- the curse text of a run stopped for its time
+task fks_out_of_time_text() -> word { give back OUT_OF_TIME }
+
 task fks_grant(capability: word) -> void {
     ensure_ready()
     if not granted(capability) { cap_granted.push(capability) }
@@ -8044,6 +8106,7 @@ task fks_run() -> int {
     pilot entry = api_entry
     api_entry = 0 - 1
     if budget_steps > 0 { steps_left = budget_steps }
+    start_clock()
     stack_room(64)
     push_frame(0 - 1, 0, 0, FR_NORMAL, entry)
     give back finish_run(vm_loop())
@@ -8122,6 +8185,7 @@ task fks_call(task_name: word, argc: int) -> int {
     pa_i.clear()
     pa_f.clear()
     if budget_steps > 0 { steps_left = budget_steps }
+    start_clock()
     vm_status = ST_RUN
     pilot t = vs_t[0]
     if t == T_FUNC {

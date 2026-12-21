@@ -10,7 +10,8 @@ the dependency.
 
 | Change | Why |
 |---|---|
-| (none yet) | |
+| A curse raised in a library unit (a file named `<...>`) is named after the line that called into it (`library_code`, `curse`). | The ACMS API is half FreakScript (`<acms>`): a refused request is cursed there, and the user needs the line of their own script, as Lua's error levels give. |
+| A time limit per run: `fks_set_time_limit`, `fks_restart_clock`, `fks_add_time`, `fks_out_of_time` (checked every 4096 steps in `vm_loop`). | ACMS stops a script after 10 seconds, not counting time spent in dialogs; a step budget can't say seconds. |
 
 To update: copy `src/lex.fk` and `src/core.fk` from the upstream repository over these two
 files, put the changes above back where upstream does not have them yet, and run the

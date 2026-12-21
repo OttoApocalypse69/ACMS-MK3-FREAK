@@ -1,18 +1,46 @@
+-- The vendored FreakScript as ACMS uses it: host tasks, the line a curse is named after when
+-- it is raised in a library unit, and the time limit (src/fks/README.md).
 use std::test::{test_assert}
-use self::core::{fks_reset, fks_host_task, fks_load, fks_run, fks_resume, fks_host_name, fks_arg_int, fks_return_int, fks_error, fks_capture_output, fks_output}
+use self::core::{fks_reset, fks_host_task, fks_load, fks_run, fks_resume, fks_host_name, fks_arg_int, fks_return_int, fks_error, fks_error_line, fks_error_file, fks_capture_output, fks_output, fks_set_time_limit, fks_out_of_time_text}
 
-task main() {
-    fks_reset()
-    fks_capture_output(true)
-    fks_host_task("acms", "twice", 1)
-    test_assert("loads", fks_load("smoke.fks", "pilot x = acms::twice(21)\nsay \"x = \{x\}\"\n"))
+task run_answering() -> int {
     pilot mut st = fks_run()
     repeat while st == 1 {
         if fks_host_name() == "acms::twice" { fks_return_int(fks_arg_int(0) * 2) }
         st = fks_resume()
     }
-    say fks_error()
-    say fks_output()
-    test_assert("ran", st == 0)
+    give back st
+}
+
+task host_tasks_answer() -> void {
+    fks_reset()
+    fks_capture_output(true)
+    fks_host_task("acms", "twice", 1)
+    test_assert("loads", fks_load("smoke.fks", "pilot x = acms::twice(21)\nsay \"x = \{x\}\"\n"))
+    test_assert("ran", run_answering() == 0)
     test_assert("said", fks_output() == "x = 42\n")
+}
+
+task a_curse_in_a_library_unit_names_the_caller() -> void {
+    fks_reset()
+    test_assert("library loads", fks_load("<lib>", "task check_positive(n) \{\n    if n <= 0 \{ curse \"not positive\" \}\n\}\n"))
+    test_assert("library runs", fks_run() == 0)
+    test_assert("script loads", fks_load("user.fks", "say 1\n\ncheck_positive(0)\n"))
+    test_assert("cursed", fks_run() == 2)
+    say "{fks_error_file()}:{fks_error_line()}: {fks_error()}"
+    test_assert("named after the caller", fks_error_file() == "user.fks" and fks_error_line() == 3)
+}
+
+task a_run_past_the_time_limit_is_stopped() -> void {
+    fks_reset()
+    fks_set_time_limit(50)
+    test_assert("loads", fks_load("spin.fks", "pilot mut n = 0\nwhile true \{ n += 1 \}\n"))
+    test_assert("cursed", fks_run() == 2)
+    test_assert("for its time", fks_error() == fks_out_of_time_text())
+}
+
+task main() {
+    host_tasks_answer()
+    a_curse_in_a_library_unit_names_the_caller()
+    a_run_past_the_time_limit_is_stopped()
 }
