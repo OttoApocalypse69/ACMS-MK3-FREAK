@@ -1,0 +1,746 @@
+-- Port of the tests of acms-app scripting.rs, for FreakScript: scripts in the app, with its
+-- real commands. The scripts are in tests/samples/scripts/app.txt, where braces need no
+-- escaping, and the examples in scripts/API-freakscript.md are run as they stand there.
+use std::string::{string_contains}
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::heap::{hp_new, hp_free}
+use self::geom::{rect}
+use self::selection::{mask_from_rect}
+use self::command::{cmd_id, cmd_name, cmd_runs_without_params, params_new, params_with_int, params_with_text, reg_get, reg_len, reg_at}
+use self::sprite::{sprite_clone, sprite_equal, sprite_free, sprite_pixel, sprite_layer_count}
+use self::document::{doc_active_layer, doc_begin, doc_end, doc_undo, doc_in_group, doc_history_len, doc_history_name, tx_link_cels, tx_set_selection}
+use self::tool::{BUTTON_PRIMARY, BUTTON_SECONDARY, pointer_event}
+use self::editor::{ed_active_tool, ed_document_mut, ed_document_count, ed_tool_count, ed_tool_id, ed_tool_name, ed_primary, ed_set_primary, ed_set_secondary, ed_pointer_down, ed_pointer_move, ed_pointer_up}
+use self::iofile::{io_read_file}
+use self::gif::{gif_read, gr_count, gr_free}
+use self::core::{fks_set_time_limit}
+use self::scripthost::{FIELD_COLOR, sh_dlg_title, sh_dlg_label, sh_dlg_kind, sh_dlg_int}
+use self::scripting::{LK_INPUT, LK_OUTPUT, LK_ERROR, scr_lines, scr_kinds}
+use self::appstate::{AppState, DLG_NONE, DLG_MESSAGE, DLG_SCRIPT, FR_SAVE_AS, dlg_clear}
+use self::scriptrun::{sr_picks_given, sr_pick, script_may_run, scripts_reload, scripts_maintain, scripts_pump, scripts_answer}
+use self::cmdfixture::{FX_RED, fx_reg, fixture_new, fixture_with_sprite, run, run_with, is_enabled, doc_of, sprite_of, draw_line, pixel, int_param}
+
+pilot BLUE = 0x0000FFFF
+pilot TEMP = "/tmp/acms-scripting-test"
+
+pilot mut sources: word = ""
+
+-- The script of this name.
+task script(name: word) -> word {
+    if sources == "" { sources = fs::read("tests/samples/scripts/app.txt") }
+    pilot parts = sources.split("=== ")
+    for each i in 0..parts.length() {
+        pilot part: word = parts[i]
+        if part.starts_with(name + "\n") {
+            pilot n = name.byte_length() + 1
+            give back part.substring(n, part.byte_length() - n)
+        }
+    }
+    test_assert("no script called " + name, false)
+    give back ""
+}
+
+------------------------------------------------------------------------------------------
+-- Folders.
+
+task empty_folder(path: word) -> void {
+    pilot listing = fs::list_dir_checked(path)
+    if fs::result_ok(listing) {
+        for each i in 0..fs::result_count(listing) { fs::result_release(fs::remove_checked(path + "/" + fs::result_entry(listing, i))) }
+    }
+    fs::result_release(listing)
+}
+
+-- An empty folder of this name.
+task folder(name: word) -> word {
+    if not fs::exists(TEMP) { fs::result_release(fs::mkdir_checked(TEMP)) }
+    pilot path = TEMP + "/" + name
+    if fs::exists(path) { empty_folder(path) } else { fs::result_release(fs::mkdir_checked(path)) }
+    give back path
+}
+
+task files_in_folder(path: word) -> int {
+    pilot listing = fs::list_dir_checked(path)
+    pilot n = fs::result_count(listing)
+    fs::result_release(listing)
+    give back n
+}
+
+------------------------------------------------------------------------------------------
+-- The app.
+
+-- A 16 x 16 sprite open and the bundled scripts loaded.
+task scripted() -> AppState {
+    pilot st = fixture_with_sprite()
+    scripts_reload(fx_reg, st)
+    give back st
+}
+
+-- The same, with scripts of the user's own.
+task with_scripts(dir: word) -> AppState {
+    pilot st = fixture_with_sprite()
+    st.p_scripts = dir
+    scripts_reload(fx_reg, st)
+    give back st
+}
+
+task steps(st: AppState) -> word {
+    pilot d = doc_of(st)
+    pilot mut text = ""
+    for each i in 0..doc_history_len(d) {
+        if i > 0 { text = text + "|" }
+        text = text + doc_history_name(d, i)
+    }
+    give back text
+}
+
+task undo(st: AppState) -> void {
+    test_assert("undone", doc_undo(ed_document_mut(st.ed)))
+}
+
+-- The console's lines of one kind, "|" between them.
+task lines_of(kind: int) -> word {
+    pilot mut text = ""
+    pilot mut any = false
+    for each i in 0..scr_lines.length() {
+        if scr_kinds[i] == kind {
+            if any { text = text + "|" }
+            any = true
+            text = text + scr_lines[i]
+        }
+    }
+    give back text
+}
+
+task errors() -> word { give back lines_of(LK_ERROR) }
+
+task last_printed() -> word {
+    pilot mut text = ""
+    for each i in 0..scr_lines.length() {
+        if scr_kinds[i] == LK_OUTPUT { text = scr_lines[i] }
+    }
+    give back text
+}
+
+task no_errors(what: word) -> void { test_assert_word(what + ": no errors", errors(), "") }
+
+task eval(st: AppState, code: word) -> void {
+    run_with(st, "script.run", params_with_text(params_new(), "code", code))
+}
+
+task pixel_on(st: AppState, layer: int, frame: int, x: int, y: int) -> int {
+    give back sprite_pixel(sprite_of(st), layer, frame, x, y)
+}
+
+-- The user presses OK in the script dialog that is open.
+task answer(st: AppState) -> void {
+    test_assert("a script dialog is open", st.dlg_kind == DLG_SCRIPT)
+    dlg_clear(st)
+    scripts_answer(fx_reg, st, true)
+}
+
+-- Makes the sprite two frames long, the second a linked copy of the first, and adds a
+-- second layer with a line of its own.
+task animate(st: AppState) -> void {
+    draw_line(st, 4)
+    run(st, "frame.duplicate")
+    pilot d = ed_document_mut(st.ed)
+    pilot targets = hp_new(1, 1)
+    doc_begin(d)
+    test_assert("linked", doc_end(d, "Link", tx_link_cels(d, 1, 0, targets)) >= 0)
+    hp_free(targets)
+    run_with(st, "frame.goto", int_param("frame", 0))
+    run(st, "layer.new")
+    draw_line(st, 8)
+    run_with(st, "layer.select", int_param("layer", 1))
+}
+
+task command_name(id: word) -> word {
+    pilot c = reg_get(fx_reg, id)
+    if c == 0 { give back "<none>" }
+    give back cmd_name(c)
+}
+
+------------------------------------------------------------------------------------------
+
+task opening_without_end() -> void {
+    pilot st = scripted()
+    eval(st, script("open_many"))
+    test_assert_int("16 sprites", ed_document_count(st.ed), 16)
+    test_assert("told why: " + errors(), string_contains(errors(), "may not open more"))
+}
+
+task refused_commands() -> void {
+    pilot st = fixture_new()
+    pilot mut refused: List<word> = []
+    for each i in 0..reg_len(fx_reg) {
+        pilot id = cmd_id(reg_at(fx_reg, i))
+        if not script_may_run(id) { refused.push(id) }
+    }
+    pilot expected: List<word> = ["app.preferences", "app.quit", "edit.copy", "edit.cut", "edit.paste", "file.clear_recent", "file.close", "file.recover", "file.save", "fun.flappy", "keymap.bind", "keymap.clear", "keymap.edit", "keymap.reset", "keymap.unbind", "prefs.set", "script.clear_console", "script.reload", "script.run", "view.clear_log", "view.command_palette", "view.layout_animation", "view.layout_drawing", "view.reset_layout", "view.toggle_theme"]
+    for each i in 0..expected.length() { test_assert("refused: " + expected[i], refused.contains(expected[i])) }
+    -- A new command is refused until someone decides scripts may have it.
+    test_assert_int("and no others", refused.length(), expected.length())
+}
+
+task examples_are_commands() -> void {
+    pilot st = scripted()
+    no_errors("loading")
+    pilot ids: List<word> = ["example.outline", "example.palette_swap", "example.mirror_sprite", "example.export_tags", "tool.spray"]
+    pilot names: List<word> = ["Outline", "Palette Swap…", "Mirror Sprite", "Export Every Tag as a GIF…", "Tool: Spray"]
+    for each i in 0..ids.length() {
+        test_assert_word(ids[i], command_name(ids[i]), names[i])
+        -- What the palette and the menus need of a command.
+        test_assert(ids[i] + " runs without parameters", cmd_runs_without_params(reg_get(fx_reg, ids[i])))
+        test_assert(ids[i] + " is enabled", is_enabled(st, ids[i]))
+    }
+    pilot last = ed_tool_count(st.ed) - 1
+    test_assert_word("the tool", ed_tool_id(st.ed, last) + " " + ed_tool_name(st.ed, last), "spray Spray")
+    test_assert_word("the console says so", scr_lines[0], "Loaded 5 of 5 scripts.")
+}
+
+task outline() -> void {
+    pilot st = scripted()
+    draw_line(st, 4)
+    ed_set_primary(st.ed, BLUE)
+    pilot before = sprite_clone(sprite_of(st))
+    run(st, "example.outline")
+    no_errors("outline")
+    test_assert_int("no dialog", st.dlg_kind, DLG_NONE)
+    for each x in 2..11 {
+        test_assert_int("the line", pixel(st, x, 4), FX_RED)
+        test_assert_int("above it", pixel(st, x, 3), BLUE)
+        test_assert_int("below it", pixel(st, x, 5), BLUE)
+    }
+    test_assert("its ends", pixel(st, 1, 4) == BLUE and pixel(st, 11, 4) == BLUE)
+    -- Corners are not part of a one-pixel outline, and nothing else was touched.
+    test_assert("nothing else", pixel(st, 1, 3) == 0 and pixel(st, 11, 5) == 0 and pixel(st, 5, 6) == 0)
+    test_assert_word("one step", steps(st), "Pencil|Outline")
+    pilot after = sprite_clone(sprite_of(st))
+    undo(st)
+    test_assert("undone in one go", sprite_equal(sprite_of(st), before))
+    run(st, "edit.redo")
+    test_assert("redone", sprite_equal(sprite_of(st), after))
+    sprite_free(before)
+    sprite_free(after)
+}
+
+task filter_in_selection() -> void {
+    pilot st = scripted()
+    draw_line(st, 4)
+    ed_set_primary(st.ed, BLUE)
+    pilot d = ed_document_mut(st.ed)
+    doc_begin(d)
+    doc_end(d, "Select", tx_set_selection(d, mask_from_rect(16, 16, rect(0, 0, 6, 4))))
+    run(st, "example.outline")
+    no_errors("outline in a selection")
+    test_assert("inside", pixel(st, 2, 3) == BLUE and pixel(st, 5, 3) == BLUE)
+    test_assert("outside", pixel(st, 6, 3) == 0 and pixel(st, 3, 5) == 0 and pixel(st, 1, 4) == 0)
+}
+
+task palette_swap() -> void {
+    pilot st = scripted()
+    animate(st)
+    pilot before = sprite_clone(sprite_of(st))
+    pilot count = doc_history_len(doc_of(st))
+    run(st, "example.palette_swap")
+    test_assert("a dialog: " + errors(), st.dlg_kind == DLG_SCRIPT)
+    test_assert_word("its title", sh_dlg_title, "Palette Swap")
+    test_assert_word("its fields", sh_dlg_label[0] + "|" + sh_dlg_label[1] + "|" + sh_dlg_label[2] + "|" + sh_dlg_label[3], "Replace|With|Swap both ways|Frames")
+    -- The dialog starts from the two colours in use.
+    test_assert("the first colour", sh_dlg_kind[0] == FIELD_COLOR and sh_dlg_int[0] == FX_RED)
+    -- Nothing happens before the dialog is answered.
+    test_assert("nothing yet", sprite_equal(sprite_of(st), before))
+
+    -- With linked cels, swapping both ways would undo itself if a picture were changed once
+    -- per frame it is linked to.
+    sh_dlg_int[1] = BLUE
+    sh_dlg_int[2] = 1
+    answer(st)
+    no_errors("palette swap")
+    test_assert_int("the dialog is gone", st.dlg_kind, DLG_NONE)
+    test_assert("both frames", pixel_on(st, 1, 0, 5, 4) == BLUE and pixel_on(st, 1, 1, 5, 4) == BLUE)
+    test_assert("the other layer", pixel_on(st, 2, 0, 5, 8) == BLUE)
+    test_assert_int("one step", doc_history_len(doc_of(st)), count + 1)
+    test_assert_word("its name", doc_history_name(doc_of(st), count), "Palette Swap")
+    test_assert_word("what it says", last_printed(), "Palette Swap: 27 pixels changed")
+    undo(st)
+    test_assert("undone", sprite_equal(sprite_of(st), before))
+    sprite_free(before)
+}
+
+task cancelled_dialog() -> void {
+    pilot st = scripted()
+    draw_line(st, 4)
+    pilot before = sprite_clone(sprite_of(st))
+    run(st, "example.palette_swap")
+    test_assert_int("a dialog", st.dlg_kind, DLG_SCRIPT)
+    dlg_clear(st)
+    scripts_answer(fx_reg, st, false)
+    test_assert("nothing changed", sprite_equal(sprite_of(st), before))
+    test_assert_word("no step", steps(st), "Pencil")
+    no_errors("cancelled")
+    test_assert_int("no dialog", st.dlg_kind, DLG_NONE)
+    sprite_free(before)
+}
+
+task palette_swap_one_frame() -> void {
+    pilot st = scripted()
+    draw_line(st, 4)
+    run(st, "frame.new")
+    draw_line(st, 6)
+    run(st, "example.palette_swap")
+    sh_dlg_int[1] = BLUE
+    sh_dlg_int[3] = 1
+    answer(st)
+    no_errors("one frame")
+    test_assert_int("this frame", pixel_on(st, 1, 1, 5, 6), BLUE)
+    test_assert_int("not the other", pixel_on(st, 1, 0, 5, 4), FX_RED)
+}
+
+task mirror() -> void {
+    pilot st = scripted()
+    animate(st)
+    -- Something that is not symmetric, on a layer that is locked: it stays.
+    run(st, "layer.new")
+    draw_line(st, 12)
+    run(st, "layer.set_locked")
+    pilot before = sprite_clone(sprite_of(st))
+    pilot count = doc_history_len(doc_of(st))
+    run(st, "example.mirror_sprite")
+    no_errors("mirror")
+    -- The line ran from x = 2 to 10 of 16; mirrored it runs from 5 to 13.
+    for each f in 0..2 {
+        test_assert("frame {f}", pixel_on(st, 1, f, 4, 4) == 0 and pixel_on(st, 1, f, 5, 4) == FX_RED and pixel_on(st, 1, f, 13, 4) == FX_RED and pixel_on(st, 1, f, 14, 4) == 0)
+    }
+    test_assert("the second layer", pixel_on(st, 2, 0, 13, 8) == FX_RED and pixel_on(st, 2, 0, 2, 8) == 0)
+    test_assert_int("the locked layer", pixel_on(st, 3, 0, 2, 12), FX_RED)
+    test_assert_int("one step", doc_history_len(doc_of(st)), count + 1)
+    test_assert_word("its name", doc_history_name(doc_of(st), count), "Mirror Sprite")
+    undo(st)
+    test_assert("undone", sprite_equal(sprite_of(st), before))
+    -- Mirroring twice is where it started.
+    run(st, "example.mirror_sprite")
+    run(st, "example.mirror_sprite")
+    test_assert("twice", sprite_equal(sprite_of(st), before))
+    sprite_free(before)
+}
+
+task new_tag(st: AppState, name: word, first: int, last: int) -> void {
+    run_with(st, "tag.new", params_with_int(params_with_int(params_with_text(params_new(), "name", name), "from", first), "to", last))
+}
+
+task gif_frames(path: word) -> int {
+    pilot bytes = io_read_file(path)
+    pilot frames = gif_read(bytes)
+    bytes.release()
+    pilot n = gr_count(frames)
+    gr_free(frames)
+    give back n
+}
+
+task export_tags() -> void {
+    pilot dir = folder("export-tags")
+    pilot st = scripted()
+    draw_line(st, 4)
+    repeat 3 times { run(st, "frame.duplicate") }
+    new_tag(st, "walk", 0, 2)
+    new_tag(st, "a/b: c", 3, 3)
+    new_tag(st, "walk", 1, 2)
+    pilot before = sprite_clone(sprite_of(st))
+    pilot history = steps(st)
+
+    -- The user is asked for the folder, and may decline.
+    sr_picks_given = true
+    run(st, "example.export_tags")
+    no_errors("declined")
+    test_assert_int("nothing written", files_in_folder(dir), 0)
+
+    sr_pick = dir
+    run(st, "example.export_tags")
+    no_errors("exported")
+    test_assert_int("no message", st.dlg_kind, DLG_NONE)
+    test_assert_int("walk", gif_frames(dir + "/walk.gif"), 3)
+    test_assert_int("a name a file can have", gif_frames(dir + "/a_b_ c.gif"), 1)
+    test_assert_int("the second walk", gif_frames(dir + "/walk_3.gif"), 2)
+    test_assert_int("three files", files_in_folder(dir), 3)
+    test_assert_word("what it says", last_printed(), "Exported 3 GIFs to " + dir)
+    -- Exporting changes nothing in the sprite.
+    test_assert("the sprite", sprite_equal(sprite_of(st), before))
+    test_assert_word("the history", steps(st), history)
+    sprite_free(before)
+}
+
+task stops_with_a_message() -> void {
+    pilot st = scripted()
+    run(st, "example.export_tags")
+    test_assert_int("a message", st.dlg_kind, DLG_MESSAGE)
+    test_assert_word("its title", st.dlg_title, "Export Every Tag as a GIF")
+    test_assert_word("its text", st.dlg_text, "This sprite has no tags.")
+    test_assert_word("in the console too", errors(), "This sprite has no tags.")
+
+    -- Without a sprite the examples say so instead of failing somewhere inside.
+    dlg_clear(st)
+    run(st, "file.close")
+    pilot ids: List<word> = ["example.outline", "example.palette_swap", "example.mirror_sprite"]
+    for each i in 0..ids.length() {
+        run(st, ids[i])
+        test_assert(ids[i] + ": " + st.dlg_text, st.dlg_kind == DLG_MESSAGE and string_contains(st.dlg_text, "sprite"))
+        dlg_clear(st)
+    }
+}
+
+-- A stroke along (x, y) pairs, the scripts being told after each event.
+task spray_at(st: AppState, button: int, path: List<int>) -> void {
+    ed_pointer_down(st.ed, pointer_event(path[0], path[1], button))
+    scripts_pump(fx_reg, st)
+    pilot mut k = 2
+    while k + 1 < path.length() {
+        ed_pointer_move(st.ed, pointer_event(path[k], path[k + 1], button))
+        scripts_pump(fx_reg, st)
+        k = k + 2
+    }
+    ed_pointer_up(st.ed, pointer_event(path[path.length() - 2], path[path.length() - 1], button))
+    scripts_pump(fx_reg, st)
+}
+
+-- How many pixels of the first layer are painted, and whether all of them are `color`.
+pilot mut all_of_color = true
+task painted(st: AppState, color: int) -> int {
+    all_of_color = true
+    pilot mut n = 0
+    for each y in 0..16 {
+        for each x in 0..16 {
+            if pixel(st, x, y) != 0 {
+                n = n + 1
+                if pixel(st, x, y) != color { all_of_color = false }
+            }
+        }
+    }
+    give back n
+}
+
+task spray() -> void {
+    pilot st = scripted()
+    run(st, "tool.spray")
+    test_assert_word("active", ed_active_tool(st.ed), "spray")
+    ed_set_primary(st.ed, FX_RED)
+    ed_set_secondary(st.ed, BLUE)
+    pilot before = sprite_clone(sprite_of(st))
+    spray_at(st, BUTTON_PRIMARY, [8, 8, 8, 8, 8, 8, 8, 8])
+    no_errors("spray")
+    -- Five events of six dots each, of which the release sprays none, some landing on the
+    -- same pixel.
+    pilot dots = painted(st, FX_RED)
+    test_assert("{dots} dots", dots >= 2 and dots <= 24)
+    test_assert("all red", all_of_color)
+    for each y in 0..16 {
+        for each x in 0..16 {
+            if pixel(st, x, y) != 0 { test_assert("a dot at {x}, {y}", (x - 8) * (x - 8) + (y - 8) * (y - 8) <= 25) }
+        }
+    }
+    test_assert_word("one step", steps(st), "Spray")
+    undo(st)
+    test_assert("undone", sprite_equal(sprite_of(st), before))
+    -- The other button sprays the other colour.
+    spray_at(st, BUTTON_SECONDARY, [3, 3, 4, 3])
+    test_assert("blue dots", painted(st, BLUE) > 0 and all_of_color)
+    test_assert_word("one step again", steps(st), "Spray")
+    sprite_free(before)
+}
+
+task cancelled_spray() -> void {
+    pilot st = scripted()
+    run(st, "tool.spray")
+    ed_set_primary(st.ed, FX_RED)
+    pilot before = sprite_clone(sprite_of(st))
+    ed_pointer_down(st.ed, pointer_event(8, 8, BUTTON_PRIMARY))
+    scripts_pump(fx_reg, st)
+    test_assert("spraying", painted(st, FX_RED) > 0)
+    -- Switching tools abandons the stroke, like Escape does.
+    run(st, "tool.pencil")
+    test_assert("taken back", sprite_equal(sprite_of(st), before))
+    test_assert("no group left", not doc_in_group(doc_of(st)))
+    test_assert_word("no step", steps(st), "")
+
+    -- On a locked layer the tool is told no, once, and draws nothing.
+    run(st, "tool.spray")
+    run(st, "layer.set_locked")
+    pilot locked = sprite_clone(sprite_of(st))
+    spray_at(st, BUTTON_PRIMARY, [8, 8, 9, 8, 10, 8])
+    test_assert("locked", sprite_equal(sprite_of(st), locked))
+    test_assert_word("told once", errors(), "spray.fks:20: the layer is locked")
+    test_assert("a message", st.dlg_kind == DLG_MESSAGE and st.dlg_title == "Spray")
+    test_assert("no group", not doc_in_group(doc_of(st)))
+    sprite_free(before)
+    sprite_free(locked)
+}
+
+task console() -> void {
+    pilot st = scripted()
+    scr_lines.clear()
+    scr_kinds.clear()
+    eval(st, "app::active_sprite()?.width() * 2")
+    eval(st, "nothing()")
+    eval(st, "say \"a\\nb\"")
+    test_assert_word("the line", scr_lines[0], "> app::active_sprite()?.width() * 2")
+    test_assert("a typed line", scr_kinds[0] == LK_INPUT)
+    test_assert_word("the value", scr_lines[1], "32")
+    test_assert("an output line", scr_kinds[1] == LK_OUTPUT)
+    test_assert_word("the next line", scr_lines[2], "> nothing()")
+    test_assert("its error: " + scr_lines[3], scr_kinds[3] == LK_ERROR and string_contains(scr_lines[3], "nothing"))
+    pilot n = scr_lines.length()
+    test_assert_word("two lines", scr_lines[n - 2] + "|" + scr_lines[n - 1], "a|b")
+    -- A mistake in the console is not worth a dialog.
+    test_assert_int("no dialog", st.dlg_kind, DLG_NONE)
+    test_assert("can clear", is_enabled(st, "script.clear_console"))
+    run(st, "script.clear_console")
+    test_assert_int("cleared", scr_lines.length(), 0)
+    test_assert("nothing to clear", not is_enabled(st, "script.clear_console"))
+    -- It keeps the last 1000 lines.
+    eval(st, "for each i in 0..1500 \{ say i }")
+    test_assert_int("so many lines", scr_lines.length(), 1000)
+    test_assert_word("the last ones", scr_lines[0] + " " + scr_lines[999], "500 1499")
+}
+
+task app_commands() -> void {
+    pilot st = scripted()
+    draw_line(st, 4)
+    pilot before = sprite_clone(sprite_of(st))
+    eval(st, script("both"))
+    no_errors("commands")
+    test_assert_int("the colour", ed_primary(st.ed), BLUE)
+    test_assert_int("a layer", sprite_layer_count(sprite_of(st)), 2)
+    test_assert_int("a pixel", pixel_on(st, 2, 0, 0, 0), BLUE)
+    -- A new layer, a pixel and a selection: one step.
+    test_assert_word("one step", steps(st), "Pencil|Both")
+    undo(st)
+    test_assert("undone", sprite_equal(sprite_of(st), before))
+
+    -- What a command refuses is named at the line that asked.
+    eval(st, "app::command(\"no.such\")")
+    test_assert_word("unknown", errors(), "console:1: unknown command `no.such`")
+    run(st, "script.clear_console")
+    eval(st, script("bad_size"))
+    test_assert("bad parameter: " + errors(), string_contains(errors(), "`size` must be a whole number"))
+    run(st, "script.clear_console")
+    eval(st, "app::command(\"file.close\")")
+    test_assert_word("not for scripts", errors(), "console:1: scripts cannot run the command `file.close`")
+    -- Undo from a script works like the user's.
+    run(st, "edit.redo")
+    eval(st, "app::command(\"edit.undo\")")
+    test_assert("undone by a script", sprite_equal(sprite_of(st), before))
+    sprite_free(before)
+}
+
+task files_not_given() -> void {
+    pilot dir = folder("no-access")
+    pilot st = scripted()
+    eval(st, script("save_stolen"))
+    test_assert("how to: " + errors(), string_contains(errors(), "app::choose_folder"))
+    test_assert_int("nothing written", files_in_folder(dir), 0)
+    -- Without a path the command asks the user, as it always does.
+    eval(st, "app::command(\"file.save_as\")")
+    test_assert_int("asks", st.fr_kind, FR_SAVE_AS)
+    -- Once the user has picked the folder, the same call goes through.
+    pilot told = errors()
+    sr_picks_given = true
+    sr_pick = dir
+    eval(st, script("save_picked"))
+    test_assert_word("no more errors", errors(), told)
+    test_assert("saved", fs::exists(dir + "/mine.acms"))
+}
+
+task users_scripts() -> void {
+    pilot dir = folder("user-scripts")
+    fs::write(dir + "/dot.fks", script("dot"))
+    fs::write(dir + "/broken.fks", script("broken"))
+    fs::write(dir + "/notes.txt", "not a script")
+    fs::write(dir + "/old.lua", "print('hello')")
+    pilot st = with_scripts(dir)
+    test_assert_word("one is broken", errors(), "broken.fks:2: oops")
+    test_assert_word("the others", scr_lines[1], "Loaded 6 of 7 scripts. Your own go in " + dir)
+    test_assert_word("about Lua", scr_lines[2], "Lua scripts are not run yet: 1 there left out.")
+    test_assert("nothing of the broken one", reg_get(fx_reg, "my.half") == 0)
+    -- The examples are still there, next to the user's own.
+    test_assert("the examples", reg_get(fx_reg, "example.outline") != 0)
+    run(st, "my.dot")
+    test_assert_int("a dot", pixel(st, 1, 1), FX_RED)
+
+    -- The file changes; nothing happens until the scripts are reloaded.
+    fs::write(dir + "/dot.fks", script("blue_dot"))
+    fs::result_release(fs::remove_checked(dir + "/broken.fks"))
+    run(st, "script.clear_console")
+    run(st, "my.dot")
+    test_assert_int("still the old one", pixel(st, 2, 2), 0)
+    run(st, "script.reload")
+    scripts_maintain(fx_reg, st)
+    no_errors("reloaded")
+    test_assert_word("the new name", command_name("my.dot"), "Blue Dot")
+    run(st, "my.dot")
+    test_assert_int("a blue dot", pixel(st, 2, 2), BLUE)
+    run(st, "tool.mine")
+    test_assert_word("its tool", ed_active_tool(st.ed), "mine")
+
+    -- A script that is gone takes its command and its tool with it.
+    fs::result_release(fs::remove_checked(dir + "/dot.fks"))
+    run(st, "script.reload")
+    scripts_maintain(fx_reg, st)
+    test_assert("no command", reg_get(fx_reg, "my.dot") == 0 and reg_get(fx_reg, "tool.mine") == 0)
+    test_assert_word("the pencil", ed_active_tool(st.ed), "pencil")
+    test_assert("the examples stay", reg_get(fx_reg, "example.outline") != 0)
+    -- Reloading leaves the sprite and its history alone.
+    test_assert_word("history", steps(st), "Dot|Dot")
+}
+
+task replaced_example() -> void {
+    pilot dir = folder("override")
+    fs::write(dir + "/outline.fks", script("my_outline"))
+    pilot st = with_scripts(dir)
+    no_errors("override")
+    test_assert_word("mine", command_name("example.outline"), "My Outline")
+}
+
+task taken_ids() -> void {
+    pilot dir = folder("clash")
+    -- The id of a command of the app is refused while the script loads: the script fails,
+    -- and nothing it registered stays. A tool's id is only found taken once the tools join
+    -- the editor.
+    fs::write(dir + "/clash.fks", script("clash"))
+    fs::write(dir + "/tools.fks", script("clash_tools"))
+    pilot st = with_scripts(dir)
+    pilot told = "clash.fks:2: register_command: `file.new` is a command of the application|Not added: there is a tool `pencil` already"
+    test_assert_word("both refused", errors(), told)
+    test_assert("nothing of the first", reg_get(fx_reg, "my.gone") == 0)
+    test_assert_word("the app's own", command_name("file.new"), "New Sprite…")
+    pilot mut pencils = 0
+    for each i in 0..ed_tool_count(st.ed) {
+        if ed_tool_id(st.ed, i) == "pencil" { pencils = pencils + 1 }
+    }
+    test_assert_int("one pencil", pencils, 1)
+    test_assert("the rest of the second", reg_get(fx_reg, "my.fine") != 0)
+    -- Said once, not in every frame.
+    scripts_maintain(fx_reg, st)
+    scripts_maintain(fx_reg, st)
+    test_assert_word("said once", errors(), told)
+}
+
+task registered_in_the_console() -> void {
+    pilot st = scripted()
+    eval(st, script("live"))
+    test_assert("not yet", reg_get(fx_reg, "my.live") == 0)
+    scripts_maintain(fx_reg, st)
+    test_assert_word("now", command_name("my.live"), "Live")
+    run(st, "my.live")
+    test_assert_word("it runs", last_printed(), "ran")
+    -- The examples kept their places.
+    test_assert("the examples", reg_get(fx_reg, "example.outline") != 0 and reg_get(fx_reg, "tool.spray") != 0)
+}
+
+task reload_in_a_stroke() -> void {
+    pilot st = scripted()
+    run(st, "tool.spray")
+    pilot before = sprite_clone(sprite_of(st))
+    ed_pointer_down(st.ed, pointer_event(8, 8, BUTTON_PRIMARY))
+    scripts_pump(fx_reg, st)
+    test_assert("in a stroke", doc_in_group(doc_of(st)))
+    run(st, "script.reload")
+    scripts_maintain(fx_reg, st)
+    test_assert("out of it", not doc_in_group(doc_of(st)))
+    test_assert("taken back", sprite_equal(sprite_of(st), before))
+    -- The tool was registered again by the reload, and the pencil took over meanwhile.
+    test_assert("the tool", reg_get(fx_reg, "tool.spray") != 0)
+    test_assert_word("the pencil", ed_active_tool(st.ed), "pencil")
+    draw_line(st, 2)
+    test_assert_word("steps", steps(st), "Pencil")
+    sprite_free(before)
+}
+
+task never_ending() -> void {
+    pilot st = scripted()
+    fks_set_time_limit(50)
+    eval(st, script("stuck"))
+    test_assert("stopped: " + errors(), string_contains(errors(), "took too long"))
+    -- What it had done is taken back, and the app goes on.
+    test_assert_int("taken back", pixel(st, 0, 0), 0)
+    test_assert("no group", not doc_in_group(doc_of(st)))
+    draw_line(st, 2)
+    test_assert_word("steps", steps(st), "Pencil")
+}
+
+-- The examples in the API description, in order.
+task documented_examples() -> List<word> {
+    pilot parts = fs::read("scripts/API-freakscript.md").split("```")
+    pilot mut out: List<word> = []
+    for each i in 0..parts.length() {
+        pilot part: word = parts[i]
+        if part.starts_with("fks\n") { out.push(part.substring(4, part.byte_length() - 4)) }
+    }
+    give back out
+}
+
+task documented() -> void {
+    pilot dir = folder("api-examples")
+    pilot st = scripted()
+    sr_picks_given = true
+    sr_pick = dir
+    pilot blocks = documented_examples()
+    test_assert("{blocks.length()} examples found", blocks.length() >= 9)
+    -- The first one is three lines typed into the console, one after the other.
+    pilot typed = blocks[0].split("\n")
+    for each i in 0..typed.length() {
+        if typed[i] != "" { eval(st, typed[i]) }
+    }
+    test_assert_word("their output", lines_of(LK_OUTPUT), "Loaded 5 of 5 scripts.|16|0 Layer 1 image")
+    for each i in 1..blocks.length() {
+        eval(st, blocks[i])
+        -- The example that shows a dialog gets its answer.
+        if st.dlg_kind == DLG_SCRIPT { answer(st) }
+        no_errors("in example {i}:\n" + blocks[i])
+        test_assert_int("no dialog", st.dlg_kind, DLG_NONE)
+    }
+    -- The dialog example printed what was answered.
+    test_assert("the answers: " + lines_of(LK_OUTPUT), string_contains(lines_of(LK_OUTPUT), "8 #ff8000 grid false This frame"))
+    test_assert("exported", fs::exists(dir + "/sprite.png"))
+
+    -- What the examples registered works too.
+    scripts_maintain(fx_reg, st)
+    run(st, "tool.pencil")
+    draw_line(st, 0)
+    run(st, "my.clear_corner")
+    test_assert_int("no message", st.dlg_kind, DLG_NONE)
+    run(st, "my.invert")
+    pilot top = doc_active_layer(doc_of(st))
+    test_assert_int("inverted", pixel_on(st, top, 0, 5, 0), 0x00FFFFFF)
+    run(st, "tool.my_dots")
+    ed_set_primary(st.ed, BLUE)
+    spray_at(st, BUTTON_PRIMARY, [3, 9, 4, 9])
+    test_assert_int("a dot", pixel_on(st, top, 0, 4, 9), BLUE)
+    no_errors("the registered ones")
+}
+
+task main() {
+    opening_without_end()
+    refused_commands()
+    examples_are_commands()
+    outline()
+    filter_in_selection()
+    palette_swap()
+    cancelled_dialog()
+    palette_swap_one_frame()
+    mirror()
+    export_tags()
+    stops_with_a_message()
+    spray()
+    cancelled_spray()
+    console()
+    app_commands()
+    files_not_given()
+    users_scripts()
+    replaced_example()
+    taken_ids()
+    registered_in_the_console()
+    reload_in_a_stroke()
+    never_ending()
+    documented()
+}

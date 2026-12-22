@@ -1,0 +1,43 @@
+=== both
+app::transaction("Both", || {
+    app::command("layer.new")
+    app::command_with("color.set_primary", { "color": "#0000ff" })
+    app::active_cel().unwrap().set_pixel(0, 0, app::fg_color())
+    app::command("select.all")
+})
+=== open_many
+for each i in 0..100 { app::command_with("file.new", { "width": 8, "height": 8 }) }
+=== bad_size
+app::command_with("brush.set_size", { "size": "big" })
+=== save_stolen
+app::command_with("file.save_as", { "path": "/tmp/acms-scripting-test/no-access/stolen.acms" })
+=== save_picked
+pilot folder = app::choose_folder("Save where?").unwrap()
+app::command_with("file.save_as", { "path": app::join_path(folder, "mine.acms") })
+=== dot
+register_command("my.dot", "Dot", || {
+    app::transaction("Dot", || app::active_cel().unwrap().set_pixel(1, 1, "#ff0000"))
+})
+=== blue_dot
+register_command("my.dot", "Blue Dot", || {
+    app::transaction("Dot", || app::active_cel().unwrap().set_pixel(2, 2, "#0000ff"))
+})
+register_tool("mine", "Mine", {})
+=== broken
+register_command("my.half", "", || nobody)
+curse "oops"
+=== my_outline
+register_filter("example.outline", "My Outline", |image| nobody)
+=== clash
+register_command("my.gone", "", || nobody)
+register_command("file.new", "Mine", || nobody)
+=== clash_tools
+register_tool("pencil", "Mine", {})
+register_command("my.fine", "", || nobody)
+=== live
+register_command("my.live", "Live", || say "ran")
+=== stuck
+app::transaction("Stuck", || {
+    app::active_cel().unwrap().set_pixel(0, 0, "#ff0000")
+    while true { }
+})
