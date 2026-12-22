@@ -8,9 +8,7 @@
 -- frame is finished (glFinish). The 120 fps budget is 8.33 ms for the whole frame.
 use self::atlas::{TF_TWO_COVERAGE, at_new}
 use self::font::{fn_forget_allocations}
-use self::editor::{ed_add_tool}
-use self::tools::{tool_custom}
-use self::app::{app_ed, app_init, app_frame_at, app_file_new}
+use self::app::{app_init, app_load_scripts, app_frame_at, app_file_new}
 use self::gl::{gl_renderer, glFinish}
 use self::glx::{gw_open, gw_close, gw_swap, gw_error}
 use self::gpaint::{gp_tessellate, gp_upload_textures, gp_fill, gp_draw, gp_draws}
@@ -93,7 +91,7 @@ task main() {
     at_new(2048, 32, TF_TWO_COVERAGE)
     fn_forget_allocations()
     app_init()
-    ed_add_tool(app_ed, tool_custom("spray", "Spray", true))
+    app_load_scripts()
     app_file_new(64, 64)
     if not gw_open(64, 64, "probe") {
         say "no window: " + gw_error
@@ -113,7 +111,7 @@ task profile() -> void {
     at_new(2048, 32, TF_TWO_COVERAGE)
     fn_forget_allocations()
     app_init()
-    ed_add_tool(app_ed, tool_custom("spray", "Spray", true))
+    app_load_scripts()
     app_file_new(64, 64)
     for each f in 0..20 {
         app_frame_at(1280.0, 800.0, f.to_num() / 120.0)

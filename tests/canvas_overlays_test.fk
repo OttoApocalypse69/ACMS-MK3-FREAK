@@ -11,13 +11,10 @@
 use std::test::{test_assert, test_assert_int}
 use self::atlas::{TF_TWO_COVERAGE, at_new}
 use self::font::{fn_forget_allocations}
-use self::editor::{ed_add_tool}
-use self::tools::{tool_custom}
 use self::shapes::{sh_count}
 use self::scripting::{script_say}
-use self::app::{app_ed, app_reg, app_flags, app_init, app_frame, app_file_new}
+use self::app::{app_reg, app_flags, app_init, app_load_scripts, app_frame, app_file_new}
 use self::commands::{cmd_run0}
-use self::command::{cmd_new, reg_register}
 use self::shapecmp::{sc_compare, sc_paint, sc_bad, sc_rust_count}
 use self::inputscript::{script_load, script_queue, sc_errors, sc_run}
 
@@ -52,14 +49,7 @@ task main() {
     at_new(2048, 32, TF_TWO_COVERAGE)
     fn_forget_allocations()
     app_init()
-    ed_add_tool(app_ed, tool_custom("spray", "Spray", true))
-    -- The commands the harness app's scripts register (scripts/*.lua), so that the list
-    -- is the same; they run nothing here.
-    reg_register(app_reg, cmd_new("example.outline", "Outline", 0))
-    reg_register(app_reg, cmd_new("example.palette_swap", "Palette Swap…", 0))
-    reg_register(app_reg, cmd_new("example.mirror_sprite", "Mirror Sprite", 0))
-    reg_register(app_reg, cmd_new("example.export_tags", "Export Every Tag as a GIF…", 0))
-    reg_register(app_reg, cmd_new("tool.spray", "Tool: Spray", 0))
+    app_load_scripts()
     -- The harness app's scripts have said something in the script console by now, so
     -- Clear Script Console is enabled there.
     script_say(0, "loaded scripts")

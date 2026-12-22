@@ -6,25 +6,17 @@
 use std::test::{test_assert, test_assert_int}
 use self::atlas::{TF_TWO_COVERAGE, at_new}
 use self::font::{fn_forget_allocations}
-use self::editor::{ed_add_tool}
-use self::tools::{tool_custom}
-use self::app::{app_ed, app_init, app_frame}
+use self::app::{app_init, app_load_scripts, app_frame}
 use self::shapes::{sh_count}
 use self::shapecmp::{sc_compare, sc_paint, sc_bad, sc_rust_count}
 
 pilot START = "tests/samples/screens/start/"
 
--- The harness's app loaded scripts/spray.lua, which registers the Spray tool (kotodama is
--- milestone 4: a custom tool stands in for it).
-task add_spray() -> void {
-    ed_add_tool(app_ed, tool_custom("spray", "Spray", true))
-}
-
 task the_start_screen_chrome_matches_rust() -> void {
     at_new(2048, 32, TF_TWO_COVERAGE)
     fn_forget_allocations()
     app_init()
-    add_spray()
+    app_load_scripts()
     -- Panels size themselves from the pass before, like the Rust run's 120 passes.
     for each i in 0..12 { app_frame(i.to_num() / 60.0) }
     sc_compare(START)

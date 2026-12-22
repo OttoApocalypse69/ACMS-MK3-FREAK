@@ -6,12 +6,10 @@
 use std::test::{test_assert, test_assert_int}
 use self::atlas::{TF_TWO_COVERAGE, at_new}
 use self::font::{fn_forget_allocations}
-use self::editor::{ed_add_tool}
-use self::tools::{tool_custom}
 use self::image::{img_get}
 use self::iofile::{io_read_file}
 use self::png::{png_decode}
-use self::app::{app_ed, app_init, app_frame, app_file_new}
+use self::app::{app_init, app_load_scripts, app_frame, app_file_new}
 use self::gl::{gl_renderer}
 use self::glx::{gw_open, gw_close, gw_swap, gw_error}
 use self::gpaint::{gp_tessellate, gp_upload_textures, gp_paint, gp_read, gp_pixel, gp_draws}
@@ -34,7 +32,7 @@ task the_new_sprite_screen_draws_on_the_gpu() -> void {
     at_new(2048, 32, TF_TWO_COVERAGE)
     fn_forget_allocations()
     app_init()
-    ed_add_tool(app_ed, tool_custom("spray", "Spray", true))
+    app_load_scripts()
     app_file_new(64, 64)
     for each i in 0..12 { app_frame(i.to_num() / 60.0) }
 

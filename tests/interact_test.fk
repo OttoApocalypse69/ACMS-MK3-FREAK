@@ -56,10 +56,8 @@
 use std::test::{test_assert, test_assert_int}
 use self::atlas::{TF_TWO_COVERAGE, at_new}
 use self::font::{fn_forget_allocations}
-use self::editor::{ed_add_tool}
-use self::tools::{tool_custom}
 use self::shapes::{sh_count}
-use self::app::{app_ed, app_init, app_frame, app_file_new}
+use self::app::{app_init, app_load_scripts, app_frame, app_file_new}
 use self::shapecmp::{sc_compare, sc_paint, sc_bad, sc_rust_count}
 use self::inputscript::{script_load, script_queue, sc_errors}
 use self::textures::{tx_imgs}
@@ -91,7 +89,7 @@ task main() {
     at_new(2048, 32, TF_TWO_COVERAGE)
     fn_forget_allocations()
     app_init()
-    ed_add_tool(app_ed, tool_custom("spray", "Spray", true))
+    app_load_scripts()
     app_file_new(64, 64)
     script_load(SCRIPT)
     test_assert_int("script reads", sc_errors, 0)
