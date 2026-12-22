@@ -1,0 +1,605 @@
+-- acms::cmd_app: the app's command registry and how a command is run (acms-app commands.rs),
+-- with the commands of commands.rs itself: files, colours, the brush, the view.
+--
+--     pilot reg = commands_new()                 -- register_builtin
+--     cmd_try_run(reg, st, "file.new", params)   -- 0 or a CE_* code, telling nobody
+--     cmd_is_enabled(reg, st, "frame.delete")
+--
+-- Panels, menus and dialogs run commands with acms::commands' cmd_run, which also carries
+-- out what a script command asks for and shows the user what went wrong.
+--
+-- Rust keeps a closure per command; here a command holds an action code (A_*) and an
+-- enabled code (EN_*), and the run and enabled tasks below send each code to the module
+-- that owns it: cmd_anim, cmd_layer, cmd_edit, cmd_pixel, cmd_tile, settings, scripting,
+-- recovery, or this one.
+use self::heap::{hp_get, hp_len}
+use self::command::{PARAM_BOOL, PARAM_INT, PARAM_FLOAT, PARAM_TEXT, PARAM_COLOR, ce_failed, ce_message, ce_disabled, cmd_new, cmd_hidden, cmd_param, cmd_optional_param, cmd_enabled_when, cmd_action, cmd_enabled_code, reg_new, reg_register, reg_get, reg_check, params_free, params_has, params_int, params_bool, params_text, params_color, params_float, params_is_empty, params_clone, params_with_bool}
+use self::fmath::{f32r}
+use self::sprite::{sprite_new, sprite_width, sprite_height, sprite_error_text}
+use self::stroke::{BRUSH_ROUND, BRUSH_SQUARE, brush_set_shape, brush_set_size}
+use self::editor::{ed_new, ed_document, ed_document_mut, ed_set_primary, ed_set_secondary, ed_primary, ed_secondary, ed_swap_colors, ed_brush, ed_set_brush, ed_tool_count, ed_tool_id, ed_tool_name, ed_set_active_tool}
+use self::document::{doc_new, doc_sprite, doc_active_frame, doc_can_undo, doc_can_redo, doc_undo, doc_redo, doc_jump_to, doc_revision, doc_history_cursor}
+use self::iofile::{io_status, io_message, io_notes, io_notes_clear}
+use self::acms::{acms_load, acms_save}
+use self::png::{png_export_to_path}
+use self::aseprite::{is_aseprite_path, import_aseprite_from_path}
+use self::cmg::{is_cmg_path, import_cmg_from_path, export_cmg_to_path, cmg_approximated, cmg_translucent, cmg_too_long, CMG_TOOL_READ_LIMIT}
+use self::netpbm::{is_netpbm_path, import_netpbm_from_path, export_netpbm_to_path, netpbm_kind_from_path, nb_on_white, nb_changed, NETPBM_PBM}
+use self::export::{export_timelapse_to_path, TIMELAPSE_SCALE, TIMELAPSE_STEP_MS, TIMELAPSE_HOLD_MS, TIMELAPSE_MAX_FRAMES}
+use self::appstate::{AppState, DLG_NEW_SPRITE, DLG_EXPORT_PNG, DLG_CONFIRM_DISCARD, DLG_TIMELAPSE, FR_OPEN, FR_SAVE_AS, FR_EXPORT_PNG, FR_IMPORT_ASEPRITE, FR_IMPORT_CMG, FR_IMPORT_NETPBM, FR_EXPORT_NETPBM, FR_EXPORT, dlg_open, dlg_clear, dlg_message, fr_request, log_push, log_len, log_clear, st_open_document, st_activate_document, st_document_at, st_any_unsaved_changes, view_zoom_by, view_fit}
+use self::cmdkit::{EN_HAS_DOCUMENT, EN_HAS_FRAMES, kit_enabled, sentence, no_document, as_u32_or_zero}
+use self::cmd_anim::{anim_owns, anim_run, anim_register}
+use self::cmd_layer::{layer_owns, layer_run, layer_register, layer_enabled}
+use self::cmd_edit::{edit_owns, edit_run, edit_register, edit_enabled}
+use self::cmd_pixel::{pixel_owns, pixel_run, pixel_register, pixel_enabled}
+use self::cmd_tile::{tile_owns, tile_run, tile_register, tile_enabled}
+use self::scripting::{script_owns, script_run, script_register, script_enabled}
+use self::flappy::{flappy_toggle}
+use self::recovery::{recovery_owns, recovery_run, recovery_register, recovery_enabled}
+use self::settings::{LAYOUT_DEFAULT, settings_owns, settings_run, settings_register, settings_enabled, settings_set_layout, settings_save_preferences, settings_note_recent}
+
+-- Size offered by the New Sprite dialog.
+pilot DEFAULT_SPRITE_SIZE = 32
+
+pilot A_FILE_NEW = 601
+pilot A_FILE_OPEN = 602
+pilot A_FILE_SAVE = 603
+pilot A_FILE_SAVE_AS = 604
+pilot A_FILE_EXPORT_PNG = 605
+pilot A_EDIT_UNDO = 606
+pilot A_EDIT_REDO = 607
+pilot A_EDIT_HISTORY_JUMP = 608
+pilot A_IMPORT_ASEPRITE = 609
+pilot A_IMPORT_NETPBM = 610
+pilot A_EXPORT_NETPBM = 611
+pilot A_IMPORT_CMG = 612
+pilot A_EXPORT_CMG = 613
+pilot A_EXPORT_TIMELAPSE = 614
+pilot A_COLOR_SET_PRIMARY = 615
+pilot A_COLOR_SET_SECONDARY = 616
+pilot A_COLOR_SWAP = 617
+pilot A_BRUSH_SET_SIZE = 618
+pilot A_BRUSH_SET_SHAPE = 619
+pilot A_VIEW_ZOOM_IN = 620
+pilot A_VIEW_ZOOM_OUT = 621
+pilot A_VIEW_ZOOM_FIT = 622
+pilot A_VIEW_PAN = 623
+pilot A_VIEW_TOGGLE_GRID = 624
+pilot A_VIEW_COMMAND_PALETTE = 625
+pilot A_VIEW_TOGGLE_THEME = 626
+pilot A_VIEW_RESET_LAYOUT = 627
+pilot A_VIEW_CLEAR_LOG = 628
+pilot A_APP_QUIT = 629
+pilot A_FUN_FLAPPY = 630
+-- tool.<id>: 700 + the tool's place among the editor's tools.
+pilot A_TOOL_FIRST = 700
+
+pilot EN_CAN_UNDO = 601
+pilot EN_CAN_REDO = 602
+pilot EN_HAS_HISTORY = 603
+pilot EN_HAS_LOG = 604
+
+-- The tools a fresh editor has, in order, for the tool.<id> commands.
+pilot mut cm_tool_ids: List<word> = []
+
+-- ---------------------------------------------------------------------------------------
+-- Running commands.
+
+-- The enabled check behind a code.
+task cmd_enabled_for(st: AppState, code: int) -> bool {
+    if code == 0 { give back true }
+    if code == EN_HAS_DOCUMENT or code == EN_HAS_FRAMES { give back kit_enabled(st, code) }
+    if code == EN_CAN_UNDO {
+        pilot d = ed_document(st.ed)
+        give back d != 0 and doc_can_undo(d)
+    }
+    if code == EN_CAN_REDO {
+        pilot d = ed_document(st.ed)
+        give back d != 0 and doc_can_redo(d)
+    }
+    if code == EN_HAS_HISTORY {
+        pilot d = ed_document(st.ed)
+        give back d != 0 and doc_history_cursor(d) > 0
+    }
+    if code == EN_HAS_LOG { give back log_len() > 0 }
+    if code >= 200 and code < 300 { give back layer_enabled(st, code) }
+    if code >= 300 and code < 400 { give back edit_enabled(st, code) }
+    if code >= 400 and code < 500 { give back pixel_enabled(st, code) }
+    if code >= 500 and code < 600 { give back tile_enabled(st, code) }
+    if code >= 800 and code < 900 { give back settings_enabled(st, code) }
+    if code >= 900 and code < 950 { give back script_enabled(st, code) }
+    if code >= 950 and code < 1000 { give back recovery_enabled(st, code) }
+    give back false
+}
+
+-- Command::is_enabled for the command with this id; false if there is none.
+task cmd_is_enabled(reg: int, st: AppState, id: word) -> bool {
+    pilot c = reg_get(reg, id)
+    if c == 0 { give back false }
+    give back cmd_enabled_for(st, cmd_enabled_code(c))
+}
+
+-- CommandRegistry::run: unknown id, then parameters, then the enabled check, then the run.
+-- 0, or the negative CE_* code (ce_message tells what went wrong).
+task cmd_try_run(reg: int, st: AppState, id: word, params: int) -> int {
+    pilot checked = reg_check(reg, id, params)
+    if checked < 0 { give back checked }
+    pilot c = reg_get(reg, id)
+    if not cmd_enabled_for(st, cmd_enabled_code(c)) {
+        params_free(checked)
+        give back ce_disabled(id)
+    }
+    pilot r = cmd_dispatch(st, cmd_action(c), checked)
+    params_free(checked)
+    if r < 0 { give back r }
+    give back 0
+}
+
+task trim_ellipsis(name: word) -> word {
+    pilot mut out = name
+    while out.length() >= 3 and out.substring(out.length() - 3, 3) == "…" {
+        out = out.substring(0, out.length() - 3)
+    }
+    give back out
+}
+
+task cmd_dispatch(st: AppState, action: int, p: int) -> int {
+    if anim_owns(action) { give back anim_run(st, action, p) }
+    if layer_owns(action) { give back layer_run(st, action, p) }
+    if edit_owns(action) { give back edit_run(st, action, p) }
+    if pixel_owns(action) { give back pixel_run(st, action, p) }
+    if tile_owns(action) { give back tile_run(st, action, p) }
+    if settings_owns(action) { give back settings_run(st, action, p) }
+    if script_owns(action) { give back script_run(st, action, p) }
+    if recovery_owns(action) { give back recovery_run(st, action, p) }
+    give back base_run(st, action, p)
+}
+
+-- ---------------------------------------------------------------------------------------
+-- The commands of commands.rs itself.
+
+-- must_confirm_discard: if any open sprite has unsaved changes, asks before `id` throws
+-- them away and gives back true: the command should stop, and runs again with `discard`.
+task must_confirm_discard(st: AppState, id: word, p: int) -> bool {
+    if not st_any_unsaved_changes(st) or params_bool(p, "discard", false) { give back false }
+    dlg_clear(st)
+    st.dlg_kind = DLG_CONFIRM_DISCARD
+    st.dlg_then = id
+    st.dlg_params = params_with_bool(params_clone(p), "discard", true)
+    give back true
+}
+
+task file_new(st: AppState, p: int) -> int {
+    if not params_has(p, "width") or not params_has(p, "height") {
+        dlg_open(st, DLG_NEW_SPRITE, DEFAULT_SPRITE_SIZE, DEFAULT_SPRITE_SIZE)
+        give back 0
+    }
+    -- Sizes that do not even fit in a u32 are reported like any other bad size.
+    pilot w = as_u32_or_zero(params_int(p, "width", 0))
+    pilot h = as_u32_or_zero(params_int(p, "height", 0))
+    pilot s = sprite_new(w, h)
+    if s < 0 { give back ce_failed(sentence(sprite_error_text(0 - s))) }
+    st_open_document(st, doc_new(s), "", false)
+    give back 0
+}
+
+-- open_imported: opens a sprite read from another program's file as a new, untitled
+-- sprite, and says what did not come across as it was.
+task open_imported(st: AppState, path: word, imported: int) -> int {
+    if imported < 0 {
+        pilot why = io_message(imported)
+        give back ce_failed("Could not import {path}: {why}")
+    }
+    log_push("Imported {path}")
+    pilot mut text = ""
+    for each i in 0..io_notes.length() {
+        log_push(io_notes[i])
+        if i > 0 { text = text + "\n" }
+        text = text + io_notes[i]
+    }
+    st_open_document(st, doc_new(imported), "", false)
+    if io_notes.length() > 0 { dlg_message(st, "Imported with Changes", text) }
+    give back 0
+}
+
+task file_open(st: AppState, p: int) -> int {
+    if not params_has(p, "path") {
+        fr_request(st, FR_OPEN)
+        give back 0
+    }
+    pilot path = params_text(p, "path", "")
+    -- A file that is already open is shown, not opened a second time.
+    pilot open = st_document_at(st, path)
+    if open != 0 {
+        st_activate_document(st, open)
+        give back 0
+    }
+    -- Files of other programs are imported: the sprite is new, and has no file of its own.
+    if is_aseprite_path(path) {
+        io_notes_clear()
+        give back open_imported(st, path, import_aseprite_from_path(path))
+    }
+    if is_cmg_path(path) {
+        io_notes_clear()
+        give back open_imported(st, path, import_cmg_from_path(path))
+    }
+    if is_netpbm_path(path) {
+        io_notes_clear()
+        give back open_imported(st, path, import_netpbm_from_path(path))
+    }
+    pilot s = acms_load(path)
+    if s < 0 {
+        pilot why = io_message(s)
+        give back ce_failed("Could not open {path}: {why}")
+    }
+    log_push("Opened {path}")
+    settings_note_recent(st, path)
+    st_open_document(st, doc_new(s), path, true)
+    give back 0
+}
+
+task save_to(st: AppState, path: word) -> int {
+    pilot d = ed_document(st.ed)
+    if d == 0 { give back no_document() }
+    pilot r = acms_save(doc_sprite(d), path)
+    if r < 0 {
+        pilot why = io_message(r)
+        give back ce_failed("Could not save {path}: {why}")
+    }
+    st.saved_revision = doc_revision(d)
+    st.file_path = path
+    st.has_path = true
+    log_push("Saved {path}")
+    settings_note_recent(st, path)
+    give back 0
+}
+
+task file_export_png(st: AppState, p: int) -> int {
+    if not params_has(p, "path") {
+        if params_has(p, "scale") {
+            fr_request(st, FR_EXPORT_PNG)
+            st.fr_scale = as_u32_or_zero(params_int(p, "scale", 1))
+        } else {
+            dlg_open(st, DLG_EXPORT_PNG, 1, 0)
+        }
+        give back 0
+    }
+    pilot d = ed_document(st.ed)
+    if d == 0 { give back no_document() }
+    pilot path = params_text(p, "path", "")
+    pilot scale = as_u32_or_zero(params_int(p, "scale", 1))
+    pilot r = png_export_to_path(doc_sprite(d), doc_active_frame(d), scale, path)
+    if r < 0 {
+        pilot why = io_message(r)
+        give back ce_failed("Could not export {path}: {why}")
+    }
+    log_push("Exported {path}")
+    give back 0
+}
+
+-- Several lines as one text, and in the log; opens a message when there are any.
+task report_notes(st: AppState, title: word, notes: List<word>) -> void {
+    if notes.length() == 0 { give back }
+    pilot mut text = ""
+    for each i in 0..notes.length() {
+        log_push(notes[i])
+        if i > 0 { text = text + "\n" }
+        text = text + notes[i]
+    }
+    dlg_message(st, title, text)
+}
+
+-- Writes the frame shown as a PBM, PGM, PPM or PAM image, by the file name.
+task file_export_netpbm(st: AppState, p: int) -> int {
+    if not params_has(p, "path") {
+        fr_request(st, FR_EXPORT_NETPBM)
+        give back 0
+    }
+    pilot d = ed_document(st.ed)
+    if d == 0 { give back no_document() }
+    pilot path = params_text(p, "path", "")
+    pilot r = export_netpbm_to_path(doc_sprite(d), doc_active_frame(d), path)
+    if r < 0 {
+        pilot why = sentence(io_message(r))
+        give back ce_failed("Could not export {path}: {why}")
+    }
+    log_push("Exported {path}")
+    pilot mut notes: List<word> = []
+    pilot on_white = nb_on_white
+    pilot changed = nb_changed
+    if on_white > 0 { notes.push("{on_white} pixels were transparent or partly so; this kind of file has no transparency, so they are on white. PAM keeps transparency.") }
+    if changed > 0 {
+        pilot mut what = "grey"
+        if netpbm_kind_from_path(path) == NETPBM_PBM { what = "black or white" }
+        notes.push("{changed} pixels had colours and are {what} now.")
+    }
+    report_notes(st, "Exported with Changes", notes)
+    give back 0
+}
+
+-- Writes the frame shown as a CMG character image.
+task file_export_cmg(st: AppState, p: int) -> int {
+    if not params_has(p, "path") {
+        fr_request(st, FR_EXPORT)
+        st.fr_command = "file.export_cmg"
+        st.fr_params = params_clone(p)
+        st.fr_type_name = "CMG character image"
+        st.fr_type_ext = "cmg"
+        give back 0
+    }
+    pilot d = ed_document(st.ed)
+    if d == 0 { give back no_document() }
+    pilot path = params_text(p, "path", "")
+    pilot r = export_cmg_to_path(doc_sprite(d), doc_active_frame(d), path)
+    if r < 0 {
+        pilot why = io_message(r)
+        give back ce_failed("Could not export {path}: {why}")
+    }
+    log_push("Exported {path}")
+    -- CMG has 94 colours and no transparency in between: say what that changed.
+    pilot mut notes: List<word> = []
+    pilot approximated = cmg_approximated
+    pilot translucent = cmg_translucent
+    if approximated > 0 { notes.push("{approximated} pixels have colours CMG does not have; they are the nearest of its 94 colours.") }
+    if translucent > 0 { notes.push("{translucent} pixels were partly transparent; CMG has no such thing, so the mostly opaque ones are solid and the rest are empty.") }
+    if cmg_too_long { notes.push("The file is longer than the {CMG_TOOL_READ_LIMIT} bytes CMG_raylib reads, so it will show only the top of the picture.") }
+    report_notes(st, "Exported with Changes", notes)
+    give back 0
+}
+
+-- Replays the undo history of the active sprite into a GIF.
+task file_export_timelapse(st: AppState, p: int) -> int {
+    if not params_has(p, "path") {
+        if params_is_empty(p) {
+            dlg_open(st, DLG_TIMELAPSE, TIMELAPSE_SCALE, TIMELAPSE_STEP_MS)
+        } else {
+            fr_request(st, FR_EXPORT)
+            st.fr_command = "file.export_timelapse"
+            st.fr_params = params_clone(p)
+            st.fr_type_name = "GIF animation"
+            st.fr_type_ext = "gif"
+        }
+        give back 0
+    }
+    pilot path = params_text(p, "path", "")
+    pilot mut scale = TIMELAPSE_SCALE
+    if params_has(p, "scale") { scale = as_u32_or_zero(params_int(p, "scale", 0)) }
+    pilot mut step = TIMELAPSE_STEP_MS
+    if params_has(p, "step_ms") { step = as_u32_or_zero(params_int(p, "step_ms", 0)) }
+    if step < 10 { step = 10 }
+    if step > 10000 { step = 10000 }
+    pilot d = ed_document_mut(st.ed)
+    if d == 0 { give back no_document() }
+    pilot steps = export_timelapse_to_path(d, scale, step, TIMELAPSE_HOLD_MS, TIMELAPSE_MAX_FRAMES, path)
+    if steps < 0 {
+        pilot why = sentence(io_message(steps))
+        give back ce_failed("Could not export {path}: {why}")
+    }
+    log_push("Exported {path} ({steps} pictures)")
+    give back 0
+}
+
+task base_run(st: AppState, action: int, p: int) -> int {
+    if action == A_FILE_NEW { give back file_new(st, p) }
+    if action == A_FILE_OPEN { give back file_open(st, p) }
+    if action == A_FILE_SAVE {
+        if st.has_path { give back save_to(st, st.file_path) }
+        fr_request(st, FR_SAVE_AS)
+        give back 0
+    }
+    if action == A_FILE_SAVE_AS {
+        if params_has(p, "path") { give back save_to(st, params_text(p, "path", "")) }
+        fr_request(st, FR_SAVE_AS)
+        give back 0
+    }
+    if action == A_FILE_EXPORT_PNG { give back file_export_png(st, p) }
+    if action == A_EDIT_UNDO {
+        pilot d = ed_document_mut(st.ed)
+        if d == 0 { give back no_document() }
+        doc_undo(d)
+        give back 0
+    }
+    if action == A_EDIT_REDO {
+        pilot d = ed_document_mut(st.ed)
+        if d == 0 { give back no_document() }
+        doc_redo(d)
+        give back 0
+    }
+    if action == A_EDIT_HISTORY_JUMP {
+        pilot d = ed_document_mut(st.ed)
+        if d == 0 { give back no_document() }
+        pilot mut steps = params_int(p, "steps", 0)
+        if steps < 0 { steps = 0 }
+        doc_jump_to(d, steps)
+        give back 0
+    }
+    if action == A_IMPORT_ASEPRITE {
+        if not params_has(p, "path") {
+            fr_request(st, FR_IMPORT_ASEPRITE)
+            give back 0
+        }
+        pilot path = params_text(p, "path", "")
+        io_notes_clear()
+        give back open_imported(st, path, import_aseprite_from_path(path))
+    }
+    if action == A_IMPORT_NETPBM {
+        if not params_has(p, "path") {
+            fr_request(st, FR_IMPORT_NETPBM)
+            give back 0
+        }
+        pilot path = params_text(p, "path", "")
+        io_notes_clear()
+        give back open_imported(st, path, import_netpbm_from_path(path))
+    }
+    if action == A_EXPORT_NETPBM { give back file_export_netpbm(st, p) }
+    if action == A_IMPORT_CMG {
+        if not params_has(p, "path") {
+            fr_request(st, FR_IMPORT_CMG)
+            give back 0
+        }
+        pilot path = params_text(p, "path", "")
+        io_notes_clear()
+        give back open_imported(st, path, import_cmg_from_path(path))
+    }
+    if action == A_EXPORT_CMG { give back file_export_cmg(st, p) }
+    if action == A_EXPORT_TIMELAPSE { give back file_export_timelapse(st, p) }
+    if action == A_COLOR_SET_PRIMARY {
+        ed_set_primary(st.ed, params_color(p, "color", ed_primary(st.ed)))
+        give back 0
+    }
+    if action == A_COLOR_SET_SECONDARY {
+        ed_set_secondary(st.ed, params_color(p, "color", ed_secondary(st.ed)))
+        give back 0
+    }
+    if action == A_COLOR_SWAP {
+        ed_swap_colors(st.ed)
+        give back 0
+    }
+    if action == A_BRUSH_SET_SIZE {
+        pilot mut size = params_int(p, "size", 1)
+        if size < 1 { size = 1 }
+        if size > 4294967295 { size = 4294967295 }
+        ed_set_brush(st.ed, brush_set_size(ed_brush(st.ed), size))
+        give back 0
+    }
+    if action == A_BRUSH_SET_SHAPE {
+        pilot shape_id = params_text(p, "shape", "")
+        if shape_id == "round" {
+            ed_set_brush(st.ed, brush_set_shape(ed_brush(st.ed), BRUSH_ROUND))
+            give back 0
+        }
+        if shape_id == "square" {
+            ed_set_brush(st.ed, brush_set_shape(ed_brush(st.ed), BRUSH_SQUARE))
+            give back 0
+        }
+        give back ce_failed("The brush shape must be \"round\" or \"square\", not Some(\"{shape_id}\").")
+    }
+    if action == A_VIEW_ZOOM_IN or action == A_VIEW_ZOOM_OUT {
+        pilot mut steps = 1
+        if action == A_VIEW_ZOOM_OUT { steps = -1 }
+        view_zoom_by(st, steps, f32_of(params_float(p, "anchor_x", 0.0)), f32_of(params_float(p, "anchor_y", 0.0)))
+        give back 0
+    }
+    if action == A_VIEW_ZOOM_FIT {
+        pilot d = ed_document(st.ed)
+        if d == 0 { give back no_document() }
+        view_fit(st, sprite_width(doc_sprite(d)), sprite_height(doc_sprite(d)))
+        give back 0
+    }
+    if action == A_VIEW_PAN {
+        st.pan_x = f32_add(st.pan_x, f32_of(params_float(p, "dx", 0.0)))
+        st.pan_y = f32_add(st.pan_y, f32_of(params_float(p, "dy", 0.0)))
+        give back 0
+    }
+    if action == A_VIEW_TOGGLE_GRID {
+        st.show_grid = not st.show_grid
+        give back 0
+    }
+    if action == A_VIEW_COMMAND_PALETTE {
+        -- PaletteState::open: a fresh search.
+        st.palette_open = true
+        st.palette_query = ""
+        st.palette_selected = 0
+        st.palette_focus = true
+        give back 0
+    }
+    if action == A_VIEW_TOGGLE_THEME {
+        st.theme = 1 - st.theme
+        settings_save_preferences(st)
+        give back 0
+    }
+    if action == A_VIEW_RESET_LAYOUT {
+        settings_set_layout(st, LAYOUT_DEFAULT)
+        give back 0
+    }
+    if action == A_VIEW_CLEAR_LOG {
+        log_clear()
+        give back 0
+    }
+    if action == A_FUN_FLAPPY {
+        flappy_toggle(st)
+        give back 0
+    }
+    if action == A_APP_QUIT {
+        if not must_confirm_discard(st, "app.quit", p) { st.quit_requested = true }
+        give back 0
+    }
+    if action >= A_TOOL_FIRST and action < A_TOOL_FIRST + cm_tool_ids.length() {
+        ed_set_active_tool(st.ed, cm_tool_ids[action - A_TOOL_FIRST])
+        give back 0
+    }
+    give back 0
+}
+
+task f32_of(x: num) -> num {
+    give back f32r(x)
+}
+
+task f32_add(a: num, b: num) -> num {
+    give back f32r(a + b)
+}
+
+-- ---------------------------------------------------------------------------------------
+-- Registering.
+
+-- commands.rs register_builtin: a registry with every built-in command.
+task commands_new() -> int {
+    pilot r = reg_new()
+    -- File.
+    reg_register(r, cmd_optional_param(cmd_optional_param(cmd_new("file.new", "New Sprite…", A_FILE_NEW), "width", PARAM_INT), "height", PARAM_INT))
+    reg_register(r, cmd_optional_param(cmd_new("file.open", "Open…", A_FILE_OPEN), "path", PARAM_TEXT))
+    reg_register(r, cmd_enabled_when(cmd_new("file.save", "Save", A_FILE_SAVE), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_optional_param(cmd_new("file.save_as", "Save As…", A_FILE_SAVE_AS), "path", PARAM_TEXT), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_optional_param(cmd_optional_param(cmd_new("file.export_png", "Export PNG…", A_FILE_EXPORT_PNG), "path", PARAM_TEXT), "scale", PARAM_INT), EN_HAS_DOCUMENT))
+    -- Edit.
+    reg_register(r, cmd_enabled_when(cmd_new("edit.undo", "Undo", A_EDIT_UNDO), EN_CAN_UNDO))
+    reg_register(r, cmd_enabled_when(cmd_new("edit.redo", "Redo", A_EDIT_REDO), EN_CAN_REDO))
+    reg_register(r, cmd_enabled_when(cmd_param(cmd_new("edit.history_jump", "Jump to History Step", A_EDIT_HISTORY_JUMP), "steps", PARAM_INT), EN_HAS_DOCUMENT))
+    layer_register(r)
+    edit_register(r)
+    pixel_register(r)
+    anim_register(r)
+    tile_register(r)
+    -- Tools: one command per registered tool, so each can have its own shortcut.
+    cm_tool_ids.clear()
+    pilot editor = ed_new()
+    for each i in 0..ed_tool_count(editor) {
+        pilot id = ed_tool_id(editor, i)
+        pilot name = ed_tool_name(editor, i)
+        cm_tool_ids.push(id)
+        reg_register(r, cmd_new("tool.{id}", "Tool: {name}", A_TOOL_FIRST + i))
+    }
+    script_register(r)
+    reg_register(r, cmd_hidden(cmd_new("fun.flappy", "Flappy Pencil", A_FUN_FLAPPY)))
+    settings_register(r)
+    recovery_register(r)
+    reg_register(r, cmd_optional_param(cmd_new("file.import_aseprite", "Import Aseprite File…", A_IMPORT_ASEPRITE), "path", PARAM_TEXT))
+    reg_register(r, cmd_optional_param(cmd_new("file.import_netpbm", "Import PBM / PGM / PPM / PAM Image…", A_IMPORT_NETPBM), "path", PARAM_TEXT))
+    reg_register(r, cmd_enabled_when(cmd_optional_param(cmd_new("file.export_netpbm", "Export PBM / PGM / PPM / PAM Image…", A_EXPORT_NETPBM), "path", PARAM_TEXT), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_optional_param(cmd_new("file.import_cmg", "Import CMG Image…", A_IMPORT_CMG), "path", PARAM_TEXT))
+    reg_register(r, cmd_enabled_when(cmd_optional_param(cmd_new("file.export_cmg", "Export CMG Image…", A_EXPORT_CMG), "path", PARAM_TEXT), EN_HAS_DOCUMENT))
+    pilot tl = cmd_new("file.export_timelapse", "Export Timelapse…", A_EXPORT_TIMELAPSE)
+    cmd_optional_param(tl, "path", PARAM_TEXT)
+    cmd_optional_param(tl, "scale", PARAM_INT)
+    cmd_optional_param(tl, "step_ms", PARAM_INT)
+    reg_register(r, cmd_enabled_when(tl, EN_HAS_HISTORY))
+    -- Colour and brush.
+    reg_register(r, cmd_param(cmd_new("color.set_primary", "Set Primary Colour", A_COLOR_SET_PRIMARY), "color", PARAM_COLOR))
+    reg_register(r, cmd_param(cmd_new("color.set_secondary", "Set Secondary Colour", A_COLOR_SET_SECONDARY), "color", PARAM_COLOR))
+    reg_register(r, cmd_new("color.swap", "Swap Primary and Secondary Colour", A_COLOR_SWAP))
+    reg_register(r, cmd_param(cmd_new("brush.set_size", "Set Brush Size", A_BRUSH_SET_SIZE), "size", PARAM_INT))
+    reg_register(r, cmd_param(cmd_new("brush.set_shape", "Set Brush Shape", A_BRUSH_SET_SHAPE), "shape", PARAM_TEXT))
+    -- View.
+    reg_register(r, cmd_enabled_when(cmd_optional_param(cmd_optional_param(cmd_new("view.zoom_in", "Zoom In", A_VIEW_ZOOM_IN), "anchor_x", PARAM_FLOAT), "anchor_y", PARAM_FLOAT), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_optional_param(cmd_optional_param(cmd_new("view.zoom_out", "Zoom Out", A_VIEW_ZOOM_OUT), "anchor_x", PARAM_FLOAT), "anchor_y", PARAM_FLOAT), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_enabled_when(cmd_new("view.zoom_fit", "Zoom to Fit", A_VIEW_ZOOM_FIT), EN_HAS_DOCUMENT))
+    reg_register(r, cmd_param(cmd_param(cmd_new("view.pan", "Pan the Canvas", A_VIEW_PAN), "dx", PARAM_FLOAT), "dy", PARAM_FLOAT))
+    reg_register(r, cmd_new("view.toggle_grid", "Toggle Pixel Grid", A_VIEW_TOGGLE_GRID))
+    reg_register(r, cmd_new("view.command_palette", "Command Palette", A_VIEW_COMMAND_PALETTE))
+    reg_register(r, cmd_new("view.toggle_theme", "Toggle Light / Dark Theme", A_VIEW_TOGGLE_THEME))
+    reg_register(r, cmd_new("view.reset_layout", "Reset Panel Layout", A_VIEW_RESET_LAYOUT))
+    reg_register(r, cmd_enabled_when(cmd_new("view.clear_log", "Clear Log", A_VIEW_CLEAR_LOG), EN_HAS_LOG))
+    -- App.
+    reg_register(r, cmd_optional_param(cmd_new("app.quit", "Quit", A_APP_QUIT), "discard", PARAM_BOOL))
+    give back r
+}

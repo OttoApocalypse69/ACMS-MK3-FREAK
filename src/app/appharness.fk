@@ -21,7 +21,7 @@ use self::heap::{hp_free}
 use self::layer::{walk_len, walk_layer, layer_id}
 use self::layers::{lr_id}
 use self::commands::{cmd_run0}
-use self::app::{app_reg, app_flags, app_ed, app_canvas, app_init, app_use_files, app_frame_at, app_file_new}
+use self::app::{app_reg, app_flags, app_ed, app_canvas, app_init, app_load_scripts, app_use_files, app_frame_at, app_file_new}
 
 pilot mut ah_ready = false
 -- RawInput::time is left out, so egui steps it by predicted_dt (1/60 s) each frame.
@@ -35,6 +35,7 @@ task ah_new() -> void {
         ah_ready = true
     }
     app_init()
+    app_load_scripts()
     km_defaults()
     -- A new Context has no pointer: let go of where the last test left it.
     raw_pointer_gone()

@@ -25,7 +25,8 @@ use self::slider::{sl_int, sl_show}
 use self::combo_box::{combo_begin, combo_ui, combo_end, combo_resp}
 use self::appstate::{AppState}
 use self::command::{reg_get, cmd_name, params_new, params_free, params_with_int, params_with_bool, params_with_text}
-use self::commands::{cmd_run, cmd_run0, cmd_is_enabled}
+use self::cmd_app::{cmd_is_enabled}
+use self::commands::{cmd_run, cmd_run0}
 use self::popup::{on_hover_text}
 use self::keymap::{with_shortcut}
 use self::timeline::{trim_ellipsis}

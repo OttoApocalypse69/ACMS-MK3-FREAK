@@ -1,0 +1,42 @@
+-- acms::filepick: the desktop's own dialogs for picking files and folders (what the rfd crate
+-- does for the original). FREAK has no such dialog of its own, so the one of the desktop is
+-- run as a program: zenity (GNOME and most others) or kdialog (KDE).
+--
+--     pilot folder = pick_folder("Export to")       -- "" if the user cancelled
+--     if fd_missing { ... }                         -- there is no dialog program here
+--
+-- The dialog blocks until the user has picked or cancelled, as in the original.
+
+-- No dialog program was found by the last call.
+pilot mut fd_missing = false
+
+-- The status of a finished command (freak_runtime.h FREAK_COMMAND_*).
+pilot COMMAND_EXITED = 2
+pilot COMMAND_SPAWN_FAILED = 3
+-- Longest path and message taken from a dialog program, in bytes.
+pilot MAX_PICKED = 65536
+
+-- Runs a dialog program: the path it printed, or "" (the user cancelled, or fd_missing).
+task ask_program(program: word, args: List<word>) -> word {
+    pilot command = process::command_new(program)
+    for each i in 0..args.length() { process::command_arg(command, args[i]) }
+    -- No time limit: the user may take as long as they like.
+    pilot state = process::command_run(command, 0, MAX_PICKED, MAX_PICKED)
+    fd_missing = state == COMMAND_SPAWN_FAILED
+    pilot mut path = ""
+    if state == COMMAND_EXITED and process::command_exit_code(command) == 0 {
+        path = process::command_stdout(command)
+        -- The line break after it is not part of the path.
+        pilot n = path.byte_length()
+        if n > 0 and path.byte_at(n - 1) == 10 { path = path.substring(0, n - 1) }
+    }
+    process::command_release(command)
+    give back path
+}
+
+-- Asks for a folder.
+task pick_folder(title: word) -> word {
+    pilot path = ask_program("zenity", ["--file-selection", "--directory", "--title=" + title])
+    if not fd_missing { give back path }
+    give back ask_program("kdialog", ["--title", title, "--getexistingdirectory", "."])
+}

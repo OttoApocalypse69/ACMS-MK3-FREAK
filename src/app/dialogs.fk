@@ -21,7 +21,7 @@ use self::context::{id_word}
 use self::popup::{modal_begin, modal_end, mo_should_close, on_hover_text}
 use self::recovery::{rc_found, leftover_has_target, leftover_title, leftover_target}
 use self::grid::{grid_begin, grid_begin_with, grid_end}
-use self::drag_value::{dv_new, dv_int, dv_suffix, dv_prefix, dv_speed, dv_range, dv_show}
+use self::drag_value::{dv_new, dv_int, dv_suffix, dv_prefix, dv_speed, dv_range, dv_decimals, dv_show}
 use self::sprite::{MAX_SPRITE_SIZE, MAX_FRAME_MS, sprite_width, sprite_height, sprite_frame_count, sprite_tags, tag_name, dir_name, dir_id}
 use self::palette::{MAX_RAMP_STEPS}
 use self::png::{MAX_EXPORT_SCALE}
@@ -30,8 +30,10 @@ use self::document::{doc_sprite, doc_history_cursor}
 use self::editor::{ed_document, ed_primary, ed_secondary}
 use self::command::{reg_get, reg_len, reg_at, cmd_name, cmd_id, cmd_runs_without_params, cmd_is_hidden, params_new, params_free, params_with_int, params_with_text, params_with_bool, params_with_float, params_with_color}
 use self::settings::{UI_SCALE_LOW, UI_SCALE_HIGH, HISTORY_MB_LOW, HISTORY_MB_HIGH, AUTOSAVE_MINUTES_HIGH}
-use self::appstate::{AppState, DLG_NONE, DLG_NEW_SPRITE, DLG_EXPORT_PNG, DLG_CONFIRM_DISCARD, DLG_MESSAGE, DLG_SIZE, DLG_RAMP, DLG_TAG, DLG_FRAME_DURATION, DLG_PREFERENCES, DLG_TIMELAPSE, DLG_SLICE, DLG_EXPORT, DLG_KEYMAP, DLG_RECOVER, SIZE_CANVAS, SIZE_SPRITE, SIZE_SCALE_SELECTION, SIZE_NEW_TILEMAP, EXPORT_GIF, EXPORT_SHEET, EXPORT_SEQUENCE, ANCHORS, dlg_clear, st_document_title}
+use self::appstate::{AppState, DLG_NONE, DLG_NEW_SPRITE, DLG_EXPORT_PNG, DLG_CONFIRM_DISCARD, DLG_MESSAGE, DLG_SIZE, DLG_RAMP, DLG_TAG, DLG_FRAME_DURATION, DLG_PREFERENCES, DLG_TIMELAPSE, DLG_SLICE, DLG_EXPORT, DLG_KEYMAP, DLG_RECOVER, DLG_SCRIPT, SIZE_CANVAS, SIZE_SPRITE, SIZE_SCALE_SELECTION, SIZE_NEW_TILEMAP, EXPORT_GIF, EXPORT_SHEET, EXPORT_SEQUENCE, ANCHORS, dlg_clear, st_document_title}
 use self::commands::{cmd_run}
+use self::scripthost::{FIELD_NUMBER, FIELD_COLOR, FIELD_TEXT, FIELD_CHECK, sh_dialog_option, sh_dlg_title, sh_dlg_id, sh_dlg_label, sh_dlg_kind, sh_dlg_num, sh_dlg_text, sh_dlg_int, sh_dlg_min, sh_dlg_max, sh_dlg_decimals, sh_dlg_first, sh_dlg_count, sh_dlg_options}
+use self::scriptrun::{scripts_answer}
 
 -- Outcome.
 pilot OC_OPEN = 0
@@ -42,6 +44,9 @@ pilot OC_STAY = 3
 -- Outcome::RunAndStay: the command runs, then the dialog is open again (unless the command
 -- opened one of its own).
 pilot OC_RUN_STAY = 4
+-- Outcome::Script: a script waits for its dialog; the user confirmed or cancelled it.
+pilot OC_SCRIPT_YES = 5
+pilot OC_SCRIPT_NO = 6
 
 pilot mut dg_outcome = 0
 -- Outcome::Run: the command and its params (owned here until it runs).
@@ -83,6 +88,7 @@ task dialogs_show(root: Ui, reg: int, st: AppState) -> void {
     if kind == DLG_EXPORT { export_dialog(u, st) }
     if kind == DLG_KEYMAP { keymap_editor(u, reg, st) }
     if kind == DLG_RECOVER { recover_dialog(u, st) }
+    if kind == DLG_SCRIPT { script_dialog(u) }
     modal_end(root)
     -- Clicking outside the dialog or pressing Escape is the same as Cancel.
     pilot dismissed = mo_should_close
@@ -103,6 +109,12 @@ task dialogs_show(root: Ui, reg: int, st: AppState) -> void {
             st.dlg_p = false
             st.dlg_then = ""
         }
+        give back
+    }
+    -- A script is told that its dialog was cancelled, so that it can go on without it.
+    if kind == DLG_SCRIPT and (dismissed or dg_outcome != OC_OPEN) {
+        dialog_drop(st)
+        scripts_answer(reg, st, dg_outcome == OC_SCRIPT_YES)
         give back
     }
     if dg_outcome == OC_OPEN {
@@ -362,6 +374,43 @@ task tag_dialog(u: Ui, st: AppState) -> void {
 }
 
 -- Dialog::FrameDuration { ms: dlg_a }.
+-- Dialog::Script: the fields a script asked for (acms::scripthost sh_dlg_*), which the script
+-- reads once the dialog is confirmed.
+task script_dialog(u: Ui) -> void {
+    ui_heading(u, sh_dlg_title)
+    pilot g = grid_begin(u, "script_dialog", 2)
+    for each k in 0..sh_dlg_id.length() {
+        ui_label(g, sh_dlg_label[k])
+        pilot kind = sh_dlg_kind[k]
+        if kind == FIELD_NUMBER {
+            pilot places = sh_dlg_decimals[k]
+            pilot mut speed = 0.01
+            if places == 0 { speed = 0.2 }
+            pilot d = dv_speed(dv_decimals(dv_range(dv_new(sh_dlg_num[k]), sh_dlg_min[k], sh_dlg_max[k]), places), speed)
+            dv_show(g, d)
+            sh_dlg_num[k] = d.value
+        } else if kind == FIELD_COLOR {
+            if color_edit_button_srgba_unmultiplied(g, sh_dlg_int[k]).changed { sh_dlg_int[k] = ce_color }
+        } else if kind == FIELD_TEXT {
+            pilot field = te_singleline(sh_dlg_text[k])
+            te_show(g, field)
+            sh_dlg_text[k] = field.text
+        } else if kind == FIELD_CHECK {
+            if checkbox(g, sh_dlg_int[k] != 0, "").clicked { sh_dlg_int[k] = 1 - sh_dlg_int[k] }
+        } else if combo_begin(g, id_word("script_dropdown " + sh_dlg_id[k]), wt(sh_dialog_option(k)), g.style.combo_width) {
+            pilot cu = combo_ui()
+            for each i in 0..sh_dlg_count[k] {
+                if selectable_label(cu, sh_dlg_int[k] == i, sh_dlg_options[sh_dlg_first[k] + i]).clicked { sh_dlg_int[k] = i }
+            }
+            combo_end(g)
+        }
+        ui_end_row(g)
+    }
+    grid_end(u, g)
+    buttons(u, "OK")
+    if bt_confirmed { dg_outcome = OC_SCRIPT_YES } else if bt_cancelled { dg_outcome = OC_SCRIPT_NO }
+}
+
 task frame_duration(u: Ui, st: AppState) -> void {
     ui_heading(u, "Frame Duration")
     pilot g = grid_begin(u, "frame_duration", 2)

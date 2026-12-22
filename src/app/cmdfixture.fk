@@ -17,7 +17,10 @@ use self::tool::{BUTTON_PRIMARY, pointer_event}
 use self::editor::{ed_document, ed_set_primary, ed_pointer_down, ed_pointer_move, ed_pointer_up}
 use self::appstate::{AppState, DLG_NONE, DLG_MESSAGE, DLG_CONFIRM_DISCARD, app_state_new}
 use self::cmdkit::{tx_open, tx_close}
-use self::commands::{commands_new, cmd_run, cmd_run0, cmd_try_run, cmd_is_enabled}
+use self::scripting::{script_state_reset}
+use self::scriptrun::{scripts_forget}
+use self::cmd_app::{commands_new, cmd_try_run, cmd_is_enabled}
+use self::commands::{cmd_run, cmd_run0}
 
 pilot FX_RED = 0xFF0000FF
 -- The layer a new sprite starts with.
@@ -28,6 +31,8 @@ pilot mut fx_reg = 0
 task fixture_new() -> AppState {
     pilot st = app_state_new()
     fx_reg = commands_new()
+    script_state_reset()
+    scripts_forget()
     give back st
 }
 

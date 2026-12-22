@@ -1,12 +1,12 @@
 -- acms::app: the app's frame (acms-app app.rs AcmsApp::frame) and the state it shows.
 --
 --     app_init()                    -- the editor, the default layout, the panels' state
+--     app_load_scripts()            -- or app_use_files, which also reads the user's files
 --     app_file_new(64, 64)          -- file.new with a size
 --     app_frame(time)               -- one egui pass: menu bar, status bar, the dock
 --
 -- The state is the AppState (app_flags, with its editor app_ed), the command registry
--- (app_reg), the panels' own state and the theme. Not ported yet: the keymap, dialogs, the
--- command palette, scripting, recovery, playback, drag and drop.
+-- (app_reg), the panels' own state and the theme.
 use self::editor::{ed_new, ed_document, ed_document_count, ed_active_document, ed_add_document, ed_set_active_document}
 use self::document::{doc_new, doc_sprite, doc_active_frame}
 use self::sprite::{sprite_new, sprite_width, sprite_height, sprite_frame_count}
@@ -37,7 +37,10 @@ use self::input::{ie_kind, ie_a, ie_b, ie_c, EV_KEY, EV_CUT, EV_COPY, EV_PASTE, 
 use self::layouts::{P_CANVAS, P_TOOLS, P_TOOL_OPTIONS, P_COLOUR, P_PALETTE, P_LAYERS, P_TIMELINE, P_TILESET, P_HISTORY, P_PREVIEW, P_SCRIPT_CONSOLE, P_LOG, layout_default}
 use self::dock::{dock_tab_info, dock_tab_body_override, acms_dock_style, dock_begin, dock_next, dock_tab, dock_tab_ui, dock_leaf_end, dock_end}
 use self::appstate::{AppState, DLG_NONE, KC_BIND, KC_UNBIND, KC_CLEAR, KC_RESET, kc_kind, kc_command, kc_keys, kc_clear, log_push, app_state_new, st_any_unsaved_changes, st_tick_playback, st_open_document, st_document_title, st_title_of}
-use self::commands::{commands_new, cmd_run, cmd_run0}
+use self::cmd_app::{commands_new}
+use self::commands::{cmd_run, cmd_run0}
+use self::scripting::{script_state_reset}
+use self::scriptrun::{scripts_reload, scripts_maintain, scripts_pump, scripts_forget}
 use self::flappy::{fp_open, fp_close, flappy_best, flappy_show, konami_press, konami_reset}
 use self::recovery::{recovery_reset, recovery_check_at_start, recovery_clean_exit, recovery_tick}
 use self::command::{reg_get, params_new, params_with_int, params_with_text, params_free}
@@ -81,6 +84,13 @@ task app_init() -> void {
     app_canvas = canvas_view_new()
     app_layers = layers_ui_new()
     layout_default()
+    script_state_reset()
+    scripts_forget()
+}
+
+-- The scripts that come with the app, and the user's own if there is a folder for them.
+task app_load_scripts() -> void {
+    scripts_reload(app_reg, app_flags)
 }
 
 -- AcmsApp::new with files to remember things in: the preferences, the session and then the
@@ -88,6 +98,8 @@ task app_init() -> void {
 task app_use_files(dir: word) -> void {
     if dir == "" { settings_paths_user(app_flags) } else { settings_paths_in_dir(app_flags, dir) }
     settings_load(app_flags)
+    -- Before the keymap, which may bind keys to their commands.
+    app_load_scripts()
     recovery_check_at_start(app_flags)
     app_theme = app_flags.theme
     app_load_keymap(app_flags.p_keymap)
@@ -354,6 +366,7 @@ task app_pass_at(w: num, h: num, time: num) -> void {
     ctx_begin_pass(w, h, time)
     tl_reset()
     sm_reset()
+    scripts_maintain(app_reg, app_flags)
     app_apply_keymap_changes()
     settings_apply_pending(app_flags)
     -- The interface size is egui's zoom factor (in force from the next pass).
@@ -427,6 +440,9 @@ task app_pass_at(w: num, h: num, time: num) -> void {
     }
     dock_end(du)
     central_end(root, cp)
+    -- What a script tool saw on the canvas this frame goes to its script now; what it draws
+    -- is shown next frame.
+    if scripts_pump(app_reg, app_flags) { ctx_request_repaint_after(0.0) }
     pilot picked = palette_show(root, app_reg, app_flags)
     if picked != "" { cmd_run0(app_reg, app_flags, picked) }
     dialogs_show(root, app_reg, app_flags)

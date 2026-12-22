@@ -1,0 +1,440 @@
+-- acms::scriptrun: runs scripts in the app (acms-app scripting.rs): where they are loaded from,
+-- how their commands and tools join the app's own, and what they may ask the app to do.
+--
+--     scripts_reload(reg, st)      -- loads every script: at the start, and to load them again
+--     scripts_maintain(reg, st)    -- once per frame, before anything is drawn
+--     scripts_pump(reg, st)        -- does what commands and the canvas asked of scripts
+--     scripts_answer(reg, st, ok)  -- the user closed the dialog of a script
+--
+-- Scripts are FreakScript files (.fks), run by acms::fksengine.
+use self::heap::{hp_get, hp_len, hp_clear}
+use self::command::{ce_message, cmd_new, cmd_name, cmd_id, reg_new, reg_free, reg_len, reg_at, reg_get, reg_register, reg_remove, wd_compare}
+use self::tools::{TOOL_CUSTOM, PHASE_CANCEL, INBOX_STRIDE, tool_custom, tool_kind, tool_id, tool_inbox}
+use self::tool::{BUTTON_PRIMARY}
+use self::editor::{ed_document_count, ed_tool_count, ed_tool_at, ed_active_tool, ed_add_tool, ed_remove_tool}
+use self::iofile::{io_read_file, io_status, io_message}
+use self::aseprite::{ase_utf8_ok}
+use self::appstate::{AppState, DLG_SCRIPT, dlg_clear, dlg_message, log_push, st_sync_active_document}
+use self::cmdkit::{sentence}
+use self::settings::{make_dirs}
+use self::scripthost::{real_path, sh_reset, sh_params, sh_output, sh_clear_output, sh_cmd_id, sh_cmd_name, sh_tool_id, sh_tool_name, sh_reserved, sh_tool_title, sh_forget_command}
+use self::fksunits::{FKS_EXAMPLES, fks_example_name, fks_example_source}
+use self::fksengine::{FE_FAILED, FE_COMMAND, FE_FOLDER, FE_DIALOG, fe_error, fe_command, fe_title, fe_start, fe_load, fe_run_command, fe_eval, fe_command_done, fe_folder_done, fe_dialog_done, fe_tool_event, fe_tool_cancel}
+use self::scripting::{A_SCRIPT_COMMAND_FIRST, A_SCRIPT_TOOL_FIRST, LK_OUTPUT, LK_ERROR, REQ_COMMAND, scr_req_kind, scr_req_text, scr_reload_requested, scr_cmd_id, scr_tool_id, script_say, script_add, script_trim}
+use self::filepick::{pick_folder, fd_missing}
+use self::cmd_app::{cmd_try_run, trim_ellipsis}
+
+-- Most requests scripts_pump carries out in one go; the rest wait for the next frame.
+pilot MAX_REQUESTS_PER_PUMP = 16
+
+-- The families of commands a script may run: what edits the sprite, the tools and the view
+-- of it. Anything else is refused unless listed in SCRIPT_COMMANDS.
+pilot SCRIPT_FAMILIES: List<word> = ["brush.", "cel.", "color.", "doc.", "frame.", "ink.", "layer.", "onion.", "palette.", "pattern.", "playback.", "preview.", "select.", "selection.", "slice.", "sprite.", "symmetry.", "tag.", "tile.", "timeline.", "tool."]
+
+-- Commands outside those families that a script may run. Files are only reached through a
+-- path, which must be inside a folder the user picked for the script.
+pilot SCRIPT_COMMANDS: List<word> = ["edit.undo", "edit.redo", "edit.clear", "edit.history_jump", "file.new", "file.open", "file.save_as", "file.import_aseprite", "file.import_cmg", "file.import_netpbm", "file.export_png", "file.export_gif", "file.export_sequence", "file.export_sheet", "file.export_cmg", "file.export_netpbm", "file.export_tileset", "file.export_tilemap", "file.export_tilemap_csv", "file.export_timelapse", "view.pan", "view.toggle_grid", "view.toggle_tiled", "view.zoom_in", "view.zoom_out", "view.zoom_fit"]
+
+-- Most sprites that may be open for a script to open another, and the commands that open one.
+pilot MAX_DOCUMENTS_FOR_SCRIPTS = 16
+pilot OPENING: List<word> = ["file.new", "file.open", "file.import_aseprite", "file.import_cmg", "file.import_netpbm"]
+
+-- The engine started and can run scripts.
+pilot mut sr_ready = false
+
+-- What the engine had registered when the app last took it in: ids and names, commands then
+-- tools. (Compared with the engine's lists rather than with what was added, so that a tool
+-- refused for its id is reported once and not in every frame.)
+pilot mut sr_seen: List<word> = []
+
+-- Tests: the folder a script is given when it asks for one, in place of the desktop's dialog;
+-- "" is a user who cancels.
+pilot mut sr_picks_given = false
+pilot mut sr_pick = ""
+
+-- Whether a script may run a command of the app. Refused are the ones that reach past the
+-- sprite: saving over the file without a path, the clipboard, preferences and shortcuts,
+-- other scripts, recovery, closing and quitting.
+task script_may_run(id: word) -> bool {
+    if SCRIPT_COMMANDS.contains(id) { give back true }
+    for each i in 0..SCRIPT_FAMILIES.length() {
+        if id.starts_with(SCRIPT_FAMILIES[i]) { give back true }
+    }
+    give back false
+}
+
+-- Host::run_command: runs what the script asked for (fe_command); "" or why it was not done.
+task run_for_script(reg: int, st: AppState) -> word {
+    pilot id = fe_command
+    -- A script's own commands are run by the script itself; asking the app for one (or for
+    -- any command not meant for scripts) would let it run without end or limit.
+    if reg_get(reg, id) != 0 and (scr_cmd_id.contains(id) or not script_may_run(id)) {
+        give back "scripts cannot run the command `{id}`"
+    }
+    -- Every sprite has its own pictures and history: a script opening sprites without end
+    -- would fill the memory.
+    pilot open = ed_document_count(st.ed)
+    if OPENING.contains(id) and open >= MAX_DOCUMENTS_FOR_SCRIPTS {
+        give back "{open} sprites are open; a script may not open more"
+    }
+    pilot r = cmd_try_run(reg, st, id, sh_params)
+    pilot mut why = ""
+    if r < 0 { why = ce_message(r) }
+    st_sync_active_document(st)
+    give back why
+}
+
+task ask_for_folder(title: word) -> word {
+    if sr_picks_given { give back sr_pick }
+    pilot folder = pick_folder(title)
+    if fd_missing { script_say(LK_ERROR, "There is no program here to pick a folder with: install zenity or kdialog.") }
+    give back folder
+}
+
+-- Does what a run asks of the app until it ends or waits for a dialog (Rust's with_engine and
+-- its AppHost); `first` is how the run came back from the engine.
+task see_through(reg: int, st: AppState, first: int) -> int {
+    pilot mut status = first
+    while status == FE_COMMAND or status == FE_FOLDER {
+        if status == FE_COMMAND {
+            pilot why = run_for_script(reg, st)
+            status = fe_command_done(st.ed, why)
+        } else {
+            pilot asked = time::monotonic_ns()
+            pilot folder = ask_for_folder(fe_title)
+            status = fe_folder_done(st.ed, folder, (time::monotonic_ns() - asked) / 1000000)
+        }
+    }
+    for each i in 0..sh_output.length() { script_add(LK_OUTPUT, sh_output[i]) }
+    script_trim()
+    sh_clear_output()
+    st_sync_active_document(st)
+    give back status
+}
+
+-- Shows how a run ended: the dialog it wants, or the error it stopped with.
+task finish(st: AppState, title: word, status: int) -> void {
+    if status == FE_DIALOG {
+        dlg_clear(st)
+        st.dlg_kind = DLG_SCRIPT
+    }
+    if status == FE_FAILED { report(st, title) }
+}
+
+-- Tells the user why a script stopped: in the console, the log and a message.
+task report(st: AppState, title: word) -> void {
+    pilot why = fe_error
+    script_say(LK_ERROR, why)
+    log_push("Script: " + why)
+    dlg_message(st, trim_ellipsis(title), sentence(why))
+}
+
+-- Does what commands asked of the scripts, and passes canvas input on to script tools. Gives
+-- back whether anything was done.
+task scripts_pump(reg: int, st: AppState) -> bool {
+    if not sr_ready { give back false }
+    pilot mut busy = false
+    pilot mut count = 0
+    pilot mut going = true
+    while going {
+        if scr_req_kind.length() > 0 {
+            -- The others wait for the next frame, which comes at once.
+            if count == MAX_REQUESTS_PER_PUMP { give back true }
+            count = count + 1
+            busy = true
+            pilot kind = scr_req_kind[0]
+            pilot text = scr_req_text[0]
+            drop_request()
+            if kind == REQ_COMMAND {
+                pilot mut title = text
+                pilot c = reg_get(reg, text)
+                if c != 0 { title = cmd_name(c) }
+                finish(st, title, see_through(reg, st, fe_run_command(st.ed, text)))
+            } else {
+                pilot status = see_through(reg, st, fe_eval(st.ed, text))
+                -- The console is where its errors belong; no dialog on top.
+                if status == FE_FAILED { script_say(LK_ERROR, fe_error) } else { finish(st, "Script", status) }
+            }
+        } else {
+            going = pump_tools(reg, st)
+            if going { busy = true }
+        }
+    }
+    give back busy
+}
+
+task drop_request() -> void {
+    pilot mut kinds: List<int> = []
+    pilot mut texts: List<word> = []
+    for each i in 1..scr_req_kind.length() {
+        kinds.push(scr_req_kind[i])
+        texts.push(scr_req_text[i])
+    }
+    scr_req_kind = kinds
+    scr_req_text = texts
+}
+
+-- Passes on what the script tools saw on the canvas. A tool that was switched away from only
+-- has things to tell from before the active one was picked, so the active one comes last.
+task pump_tools(reg: int, st: AppState) -> bool {
+    pilot active = ed_active_tool(st.ed)
+    pilot mut busy = false
+    for each turn in 0..2 {
+        for each i in 0..ed_tool_count(st.ed) {
+            pilot t = ed_tool_at(st.ed, i)
+            if tool_kind(t) == TOOL_CUSTOM and (tool_id(t) == active) == (turn == 1) and hp_len(tool_inbox(t)) > 0 {
+                busy = true
+                pump_tool(reg, st, t)
+            }
+        }
+    }
+    give back busy
+}
+
+task pump_tool(reg: int, st: AppState, t: int) -> void {
+    pilot id = tool_id(t)
+    pilot inbox = tool_inbox(t)
+    pilot mut events: List<int> = []
+    for each i in 0..hp_len(inbox) { events.push(hp_get(inbox, i)) }
+    hp_clear(inbox)
+    pilot mut at = 0
+    while at < events.length() {
+        pilot phase = events[at]
+        pilot mods = events[at + 4]
+        if phase == PHASE_CANCEL {
+            fe_tool_cancel(st.ed)
+            st_sync_active_document(st)
+        } else {
+            pilot status = see_through(reg, st, fe_tool_event(st.ed, id, phase, events[at + 1], events[at + 2], events[at + 3] == BUTTON_PRIMARY, (mods & 1) != 0, (mods & 2) != 0, (mods & 4) != 0))
+            if status == FE_FAILED { report(st, sh_tool_title(id)) }
+        }
+        at = at + INBOX_STRIDE
+    }
+}
+
+-- Gives a script the answer to the dialog it showed: the dialog as the user left it in
+-- sh_dlg_*, or that they cancelled.
+task scripts_answer(reg: int, st: AppState, confirmed: bool) -> void {
+    if not sr_ready { give back }
+    finish(st, "Script", see_through(reg, st, fe_dialog_done(st.ed, confirmed)))
+    scripts_pump(reg, st)
+}
+
+------------------------------------------------------------------------------------------
+-- Loading and registering.
+
+-- Takes the commands and tools of scripts out of the app.
+task unregister(reg: int, st: AppState) -> void {
+    for each i in 0..scr_cmd_id.length() { reg_remove(reg, scr_cmd_id[i]) }
+    scr_cmd_id.clear()
+    for each i in 0..scr_tool_id.length() {
+        reg_remove(reg, "tool." + scr_tool_id[i])
+        ed_remove_tool(st.ed, scr_tool_id[i])
+    }
+    scr_tool_id.clear()
+}
+
+task engine_registrations() -> List<word> {
+    pilot mut out: List<word> = []
+    for each i in 0..sh_cmd_id.length() {
+        out.push(sh_cmd_id[i])
+        out.push(sh_cmd_name[i])
+    }
+    out.push("")
+    for each i in 0..sh_tool_id.length() {
+        out.push(sh_tool_id[i])
+        out.push(sh_tool_name[i])
+    }
+    give back out
+}
+
+task registrations_changed() -> bool {
+    pilot now = engine_registrations()
+    if now.length() != sr_seen.length() { give back true }
+    for each i in 0..now.length() {
+        if now[i] != sr_seen[i] { give back true }
+    }
+    give back false
+}
+
+-- Makes the registry and the editor's tools match what the scripts have registered.
+task register(reg: int, st: AppState) -> void {
+    unregister(reg, st)
+    pilot mut ids: List<word> = []
+    pilot mut names: List<word> = []
+    for each i in 0..sh_cmd_id.length() {
+        ids.push(sh_cmd_id[i])
+        names.push(sh_cmd_name[i])
+    }
+    for each i in 0..ids.length() {
+        pilot r = reg_register(reg, cmd_new(ids[i], names[i], A_SCRIPT_COMMAND_FIRST + scr_cmd_id.length()))
+        if r >= 0 {
+            scr_cmd_id.push(ids[i])
+        } else {
+            script_say(LK_ERROR, "Not added: " + ce_message(r))
+            -- The script must not answer to that id in place of whatever has it.
+            sh_forget_command(ids[i])
+        }
+    }
+    for each i in 0..sh_tool_id.length() {
+        pilot id = sh_tool_id[i]
+        pilot name = sh_tool_name[i]
+        if reg_get(reg, "tool." + id) != 0 or not ed_add_tool(st.ed, tool_custom(id, name, true)) {
+            script_say(LK_ERROR, "Not added: there is a tool `{id}` already")
+        } else {
+            reg_register(reg, cmd_new("tool." + id, "Tool: " + name, A_SCRIPT_TOOL_FIRST + scr_tool_id.length()))
+            scr_tool_id.push(id)
+        }
+    }
+    sr_seen = engine_registrations()
+}
+
+-- The files of a folder with this extension, by name; false (and sf_why) if it cannot be read.
+pilot mut sf_names: List<word> = []
+pilot mut sf_why = ""
+
+task files_in(folder: word, extension: word) -> bool {
+    sf_names.clear()
+    sf_why = ""
+    pilot listing = fs::list_dir_checked(folder)
+    pilot good = fs::result_ok(listing)
+    if good {
+        for each i in 0..fs::result_count(listing) {
+            pilot name = fs::result_entry(listing, i)
+            if name.byte_length() > extension.byte_length() and name.ends_with(extension) and is_file(folder + "/" + name) { sf_names.push(name) }
+        }
+    } else {
+        sf_why = fs::result_error(listing)
+    }
+    fs::result_release(listing)
+    for each i in 1..sf_names.length() {
+        pilot mut j = i
+        while j > 0 and wd_compare(sf_names[j - 1], sf_names[j]) > 0 {
+            pilot tmp = sf_names[j]
+            sf_names[j] = sf_names[j - 1]
+            sf_names[j - 1] = tmp
+            j = j - 1
+        }
+    }
+    give back good
+}
+
+-- Whether there is a file of this name (or a link to one).
+task is_file(path: word) -> bool {
+    pilot real = real_path(path)
+    if real == "" { give back false }
+    pilot stat = fs::stat_checked(real)
+    pilot regular = fs::result_ok(stat) and fs::result_kind(stat) == 1
+    fs::result_release(stat)
+    give back regular
+}
+
+-- A script file's text, or "" and sf_why.
+task read_script(path: word) -> word {
+    sf_why = ""
+    pilot bytes = io_read_file(path)
+    if io_status < 0 {
+        sf_why = io_message(io_status)
+        bytes.release()
+        give back ""
+    }
+    if not ase_utf8_ok(bytes, 0, bytes.length()) {
+        sf_why = "it is not UTF-8 text"
+        bytes.release()
+        give back ""
+    }
+    pilot text = bytes.to_word()
+    bytes.release()
+    give back text
+}
+
+-- Throws every script away and loads them again: the examples that come with the app, then
+-- the files in the user's scripts folder (st.p_scripts). A file there with the name of an
+-- example takes its place.
+task scripts_reload(reg: int, st: AppState) -> void {
+    unregister(reg, st)
+    -- A stroke a script tool was in the middle of is taken back before its script goes.
+    if sr_ready { fe_tool_cancel(st.ed) }
+    scr_req_kind.clear()
+    scr_req_text.clear()
+    if st.dlg_kind == DLG_SCRIPT { dlg_clear(st) }
+    sh_reset()
+    sr_ready = fe_start()
+    if not sr_ready { script_say(LK_ERROR, "Scripting could not be started: " + fe_error) }
+    -- Only the app's own commands are in the registry now: scripts may not take their ids.
+    for each i in 0..reg_len(reg) { sh_reserved.push(cmd_id(reg_at(reg, i))) }
+
+    pilot folder = st.p_scripts
+    pilot mut user_files: List<word> = []
+    pilot mut lua_files = 0
+    if folder != "" {
+        -- The folder is made so that there is somewhere to put scripts.
+        make_dirs(folder)
+        if files_in(folder, ".fks") {
+            for each i in 0..sf_names.length() { user_files.push(sf_names[i]) }
+            files_in(folder, ".lua")
+            lua_files = sf_names.length()
+        } else {
+            script_say(LK_ERROR, "Could not read {folder}: {sf_why}")
+        }
+    }
+
+    pilot mut names: List<word> = []
+    pilot mut sources: List<word> = []
+    for each i in 0..FKS_EXAMPLES {
+        if not user_files.contains(fks_example_name(i)) {
+            names.push(fks_example_name(i))
+            sources.push(fks_example_source(i))
+        }
+    }
+    for each i in 0..user_files.length() {
+        pilot path = folder + "/" + user_files[i]
+        pilot text = read_script(path)
+        if sf_why == "" {
+            names.push(user_files[i])
+            sources.push(text)
+        } else {
+            script_say(LK_ERROR, "Could not read {path}: {sf_why}")
+        }
+    }
+
+    pilot mut loaded = 0
+    if sr_ready {
+        -- While they load, scripts register things; they cannot run commands yet.
+        pilot empty = reg_new()
+        for each i in 0..names.length() {
+            if see_through(empty, st, fe_load(st.ed, names[i], sources[i])) == FE_FAILED {
+                script_say(LK_ERROR, fe_error)
+                log_push("Script: " + fe_error)
+            } else {
+                loaded = loaded + 1
+            }
+        }
+        reg_free(empty)
+        register(reg, st)
+    }
+    pilot count = names.length()
+    pilot mut from = ""
+    if folder != "" { from = " Your own go in {folder}" }
+    script_say(LK_OUTPUT, "Loaded {loaded} of {count} scripts.{from}")
+    if lua_files > 0 { script_say(LK_OUTPUT, "Lua scripts are not run yet: {lua_files} there left out.") }
+}
+
+-- The part of scripting that changes the registry, so it cannot happen inside a command:
+-- reloading, and taking in what a line in the console registered. Called once per frame.
+task scripts_maintain(reg: int, st: AppState) -> void {
+    if scr_reload_requested {
+        scr_reload_requested = false
+        scripts_reload(reg, st)
+    } else if sr_ready and registrations_changed() {
+        register(reg, st)
+    }
+}
+
+-- As before an app is started: nothing loaded, nothing registered.
+task scripts_forget() -> void {
+    sr_ready = false
+    sr_seen.clear()
+    sr_picks_given = false
+    sr_pick = ""
+}

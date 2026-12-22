@@ -22,6 +22,9 @@ task console_reset() -> void {
     con_input = ""
 }
 
+-- What the empty input line says.
+pilot mut con_hint = "FreakScript, for example: app::active_sprite()?.width()"
+
 -- The trimmed text is empty (str::trim().is_empty()).
 task blank(text: word) -> bool {
     for each i in 0..text.byte_length() {
@@ -59,7 +62,7 @@ task console_panel(u: Ui, reg: int, st: AppState, theme: int) -> void {
     on_hover_text(row, reload, "Load every script again, without restarting")
     if reload.clicked { run = "script.reload" }
     pilot run_clicked = ui_button(row, "Run").clicked
-    pilot field = te_font(te_hint(te_desired_width(te_singleline(con_input), inf()), "Lua, for example: app.active_sprite.width"), TS_MONOSPACE)
+    pilot field = te_font(te_hint(te_desired_width(te_singleline(con_input), inf()), con_hint), TS_MONOSPACE)
     pilot edit = te_show(row, field)
     con_input = field.text
     pilot entered = lost_focus(edit.id) and key_pressed(KEY_ENTER)

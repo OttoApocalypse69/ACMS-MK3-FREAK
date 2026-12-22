@@ -1,17 +1,26 @@
--- acms::scripting: the scripting side of the app (acms-app scripting.rs) as far as it goes
--- without the Lua interpreter (milestone 4, kotodama): the Script Console's lines, the
--- requests scripts would answer, and the three commands of register_commands.
+-- acms::scripting: the scripting side of the app state (acms-app scripting.rs ScriptState):
+-- the Script Console's lines, the commands and tools scripts added to the app, and what
+-- commands ask of the scripts.
 --
--- Nothing runs scripts yet: script.run only echoes its line into the console and queues it,
--- and script.reload only asks for a reload (as Rust does; its maintain step does the work).
+-- A script never touches the app directly. Its commands are entries in the registry that ask
+-- for the script to be run (scr_req_*); acms::scriptrun then runs it, so that everything the
+-- script does is a command or a transaction.
 use self::command::{PARAM_TEXT, cmd_new, cmd_param, cmd_enabled_when, reg_register, params_text}
+use self::editor::{ed_set_active_tool}
 use self::appstate::{AppState}
 
 pilot A_SCRIPT_RELOAD = 901
 pilot A_SCRIPT_RUN = 902
 pilot A_SCRIPT_CLEAR_CONSOLE = 903
+-- A command a script registered: this plus its place in scr_cmd_id. A script tool's
+-- tool.<id> command: this plus its place in scr_tool_id.
+pilot A_SCRIPT_COMMAND_FIRST = 100000
+pilot A_SCRIPT_TOOL_FIRST = 200000
 
 pilot EN_HAS_CONSOLE = 901
+
+-- Most lines the console keeps.
+pilot MAX_CONSOLE_LINES = 1000
 
 -- LineKind.
 pilot LK_INPUT = 0
@@ -21,19 +30,77 @@ pilot LK_ERROR = 2
 -- The Script Console: its lines and their kinds.
 pilot mut scr_lines: List<word> = []
 pilot mut scr_kinds: List<int> = []
--- Request::Eval lines waiting for the interpreter.
-pilot mut scr_requests: List<word> = []
+
+-- Request: something a command asked the scripts to do, with the id of the script command
+-- to run or the line typed into the console.
+pilot REQ_COMMAND = 0
+pilot REQ_EVAL = 1
+pilot mut scr_req_kind: List<int> = []
+pilot mut scr_req_text: List<word> = []
 -- script.reload was run: everything should be loaded again.
 pilot mut scr_reload_requested = false
 
+-- The script commands that are in the registry now, in the order they were registered, and
+-- the script tools that are in the editor.
+pilot mut scr_cmd_id: List<word> = []
+pilot mut scr_tool_id: List<word> = []
+
+-- As in a new app: no lines, no requests, nothing registered.
+task script_state_reset() -> void {
+    scr_lines.clear()
+    scr_kinds.clear()
+    scr_req_kind.clear()
+    scr_req_text.clear()
+    scr_reload_requested = false
+    scr_cmd_id.clear()
+    scr_tool_id.clear()
+}
+
 task script_owns(action: int) -> bool {
-    give back action >= 901 and action <= 903
+    give back (action >= 901 and action <= 903) or action >= A_SCRIPT_COMMAND_FIRST
 }
 
 -- ScriptState::say.
-task script_say(kind: int, line: word) -> void {
-    scr_lines.push(line)
-    scr_kinds.push(kind)
+task script_say(kind: int, text: word) -> void {
+    script_add(kind, text)
+    script_trim()
+}
+
+-- Adds a message; one of several lines is several lines of the console (str::lines).
+task script_add(kind: int, text: word) -> void {
+    pilot n = text.byte_length()
+    pilot mut start = 0
+    for each i in 0..n + 1 {
+        if i == n or text.byte_at(i) == 10 {
+            -- What ends in a line break has no empty line after it.
+            if i < n or start < n {
+                pilot mut end = i
+                if i < n and end > start and text.byte_at(end - 1) == 13 { end = end - 1 }
+                scr_lines.push(text.substring(start, end - start))
+                scr_kinds.push(kind)
+            }
+            start = i + 1
+        }
+    }
+}
+
+-- Drops the oldest lines past the most the console keeps.
+task script_trim() -> void {
+    pilot extra = scr_lines.length() - MAX_CONSOLE_LINES
+    if extra <= 0 { give back }
+    pilot mut lines: List<word> = []
+    pilot mut kinds: List<int> = []
+    for each i in extra..scr_lines.length() {
+        lines.push(scr_lines[i])
+        kinds.push(scr_kinds[i])
+    }
+    scr_lines = lines
+    scr_kinds = kinds
+}
+
+task script_ask(kind: int, text: word) -> void {
+    scr_req_kind.push(kind)
+    scr_req_text.push(text)
 }
 
 task script_enabled(st: AppState, code: int) -> bool {
@@ -42,6 +109,14 @@ task script_enabled(st: AppState, code: int) -> bool {
 }
 
 task script_run(st: AppState, action: int, p: int) -> int {
+    if action >= A_SCRIPT_TOOL_FIRST {
+        ed_set_active_tool(st.ed, scr_tool_id[action - A_SCRIPT_TOOL_FIRST])
+        give back 0
+    }
+    if action >= A_SCRIPT_COMMAND_FIRST {
+        script_ask(REQ_COMMAND, scr_cmd_id[action - A_SCRIPT_COMMAND_FIRST])
+        give back 0
+    }
     if action == A_SCRIPT_RELOAD {
         scr_reload_requested = true
         give back 0
@@ -49,7 +124,7 @@ task script_run(st: AppState, action: int, p: int) -> int {
     if action == A_SCRIPT_RUN {
         pilot code = params_text(p, "code", "")
         script_say(LK_INPUT, "> " + code)
-        scr_requests.push(code)
+        script_ask(REQ_EVAL, code)
         give back 0
     }
     if action == A_SCRIPT_CLEAR_CONSOLE {

@@ -16,7 +16,7 @@ use self::scroll::{scroll_begin, scroll_end, scroll_vertical, scroll_max_height}
 use self::popup::{modal_begin_at, modal_end, mo_should_close}
 use self::keymap::{shortcuts_text}
 use self::appstate::{AppState, DLG_NONE}
-use self::commands::{cmd_is_enabled}
+use self::cmd_app::{cmd_is_enabled}
 
 pilot PL_WIDTH = 520.0
 pilot PL_ROW_HEIGHT = 30.0

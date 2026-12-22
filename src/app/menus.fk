@@ -14,9 +14,11 @@ use self::command::{params_new, params_with_text, params_free}
 use self::containers::{menubar_begin, menubar_end}
 use self::menu::{menu_begin, menu_ui, menu_end}
 use self::appstate::{AppState}
-use self::commands::{cmd_run, cmd_run0, cmd_is_enabled}
+use self::cmd_app::{cmd_is_enabled}
+use self::commands::{cmd_run, cmd_run0}
 use self::command::{reg_get, cmd_name}
 use self::keymap::{shortcuts_text}
+use self::scripting::{scr_cmd_id}
 
 pilot MENU_TITLES: List<word> = ["File", "Edit", "Select", "Sprite", "Palette", "Layer", "Frame", "View"]
 pilot MENUS: List<word> = [
@@ -30,7 +32,7 @@ pilot MENUS: List<word> = [
     "view.zoom_in|view.zoom_out|view.zoom_fit|view.toggle_grid|view.toggle_tiled|tile.toggle_mode|tool.set_pixel_perfect|-|doc.next|doc.previous|-|view.command_palette|view.toggle_theme|-|view.reset_layout|view.layout_animation|view.layout_drawing|-|view.clear_log"
 ]
 
--- The fixed part of the Scripts menu; the commands of the scripts follow it (not yet).
+-- The fixed part of the Scripts menu; the commands of the scripts follow it.
 pilot SCRIPT_MENU: List<word> = ["script.reload", "script.clear_console"]
 
 -- The entries of one MENUS word.
@@ -106,6 +108,10 @@ task menus_show(u: Ui, reg: int, st: AppState) -> void {
     if menu_begin(bar, "Scripts") {
         pilot m = menu_ui()
         for each k in 0..SCRIPT_MENU.length() { menu_item(m, reg, st, SCRIPT_MENU[k]) }
+        -- The commands scripts registered come and go (by scripts_maintain, never while the
+        -- menu is shown).
+        if scr_cmd_id.length() > 0 { ui_separator(m) }
+        for each k in 0..scr_cmd_id.length() { menu_item(m, reg, st, scr_cmd_id[k]) }
         menu_end(bar)
     }
     menubar_end(u, mb)
